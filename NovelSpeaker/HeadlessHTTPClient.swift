@@ -88,6 +88,12 @@ class HeadlessHttpClient {
     private func releaseCurrentWebView() {
         dispatch_sync_on_main_thread {
             self.webView?.stopLoading()
+            // ErikのハンドラはlayoutEngineを強参照し、layoutEngineはWebViewを持つ。
+            // ページ取得中は維持し、クライアント破棄・WebView交換時にだけ循環参照を切る。
+            let controller = self.webView?.configuration.userContentController
+            controller?.removeScriptMessageHandler(forName: "erikError")
+            controller?.removeScriptMessageHandler(forName: "erikEnd")
+            controller?.removeScriptMessageHandler(forName: HeadlessReadyMessageHandler.name)
             self.webView?.navigationDelegate = nil
             self.webView?.uiDelegate = nil
             self.webView?.removeFromSuperview()
@@ -99,10 +105,11 @@ class HeadlessHttpClient {
     func ReloadWebView(config:WKWebViewConfiguration){
         releaseCurrentWebView()
         self.config = config
-        // smart-wait の ready 通知用ハンドラを登録(冪等: 二重 add は例外になるため一旦 remove)。
-        config.userContentController.removeScriptMessageHandler(forName: HeadlessReadyMessageHandler.name)
-        config.userContentController.add(readyHandler, name: HeadlessReadyMessageHandler.name)
         dispatch_sync_on_main_thread {
+            // ハンドラ操作もWebView生成と同じメインスレッドで行う。
+            // 冪等: 二重addは例外になるため一旦removeする。
+            config.userContentController.removeScriptMessageHandler(forName: HeadlessReadyMessageHandler.name)
+            config.userContentController.add(readyHandler, name: HeadlessReadyMessageHandler.name)
             let frame = CGRect(x: 0, y: 0, width: 1024, height: 1366)
             self.webView = WKWebView(frame: frame, configuration: config)
             if #available(iOS 16.4, *) {
