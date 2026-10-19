@@ -171,6 +171,13 @@ class SpeechViewButtonSettingsViewController: FormViewController {
                         $0.value = setting.isOn
                         $0.cell.textLabel?.numberOfLines = 0
                     }.onChange({_ in self.saveCurrentSetting()})
+                case .manualDialogue:
+                    section <<< SwitchRow(setting.type.rawValue) {
+                        $0.title = NSLocalizedString("SpeechViewButtonType_ManualDialogue", comment: "セリフに話者を割り当てる")
+                        $0.value = setting.isOn
+                        $0.cell.imageView?.image = NovelSpeakerUtility.speechViewButtonImage(.manualDialogue)
+                        $0.cell.textLabel?.numberOfLines = 0
+                    }.onChange({ _ in self.saveCurrentSetting() })
                 case .voicevoxCacheGeneration:
                     // VOICEVOX 公式のアイコンは薄緑地に「V」なので、
                     // SF Symbols の v.circle で見た目の対応を取る(公式素材は使わない)。

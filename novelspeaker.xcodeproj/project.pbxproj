@@ -385,6 +385,12 @@
 		FB9ABC5E6FA631E314E5785D /* VoicevoxTestVoiceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A24C54D8CC9AC56EBA360F3 /* VoicevoxTestVoiceModel.swift */; };
 		FC5D9F103C975C9375485032 /* VoicevoxPrefetchThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7096A312D405A0326E6C436 /* VoicevoxPrefetchThrottle.swift */; };
 		FE4A532FE638418FBCA44D21 /* VoicevoxSynthesisScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50333FAF9C4D45B19DD5D119 /* VoicevoxSynthesisScheduler.swift */; };
+		132443B2A32642C59E81F3D1 /* ManualDialogue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E085F2CB16449B794B3E1B0 /* ManualDialogue.swift */; };
+		D53129B8DEDA4C73A41C22EA /* ManualDialogue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E085F2CB16449B794B3E1B0 /* ManualDialogue.swift */; };
+		02E974AC2875493CAFF3C8E9 /* ManualDialogueStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 90A7E38C60534D2FB3FE466D /* ManualDialogueStore.swift */; };
+		E4009860E4ED4426BCD39BB0 /* ManualDialogueViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2E60D94CC7B43A38EC1C214 /* ManualDialogueViewController.swift */; };
+		B2F3C75B6B2A49D2A3491337 /* ManualDialogueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 315833984A2A47E99D47EA0C /* ManualDialogueTests.swift */; };
+		CB1C3E4BCBA245C0BBD30281 /* ManualDialogueUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35A2024D8EB14BEAB489F275 /* ManualDialogueUITests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -895,6 +901,11 @@
 		F718E05AE23A99C36C6AC15F /* VoicevoxRepeatedSynthesisDetector.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxRepeatedSynthesisDetector.swift; sourceTree = "<group>"; };
 		F7A11E1BFA811FF6B06814D1 /* VoicevoxSilenceReporter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxSilenceReporter.swift; sourceTree = "<group>"; };
 		F8A7FEB0C160633879907522 /* WatchTextSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WatchTextSettings.swift; sourceTree = "<group>"; };
+		8E085F2CB16449B794B3E1B0 /* ManualDialogue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogue.swift; sourceTree = "<group>"; };
+		90A7E38C60534D2FB3FE466D /* ManualDialogueStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueStore.swift; sourceTree = "<group>"; };
+		F2E60D94CC7B43A38EC1C214 /* ManualDialogueViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueViewController.swift; sourceTree = "<group>"; };
+		315833984A2A47E99D47EA0C /* ManualDialogueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueTests.swift; sourceTree = "<group>"; };
+		35A2024D8EB14BEAB489F275 /* ManualDialogueUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueUITests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -992,6 +1003,7 @@
 				210EFEE023C8A92D007C3016 /* Speaker.swift */,
 				21621085247A62C6002EAA61 /* MultiVoiceSpeaker.swift */,
 				210EFEDB23C80694007C3016 /* StoryTextClassifier.swift */,
+				8E085F2CB16449B794B3E1B0 /* ManualDialogue.swift */,
 				210EFEE223C8B623007C3016 /* SpeechBlockSpeaker.swift */,
 				2164800B2290F3F900A183DF /* StorySpeaker.swift */,
 				21AFDF3121664D5B002F34D9 /* DummySoundLooper.swift */,
@@ -1004,6 +1016,7 @@
 			isa = PBXGroup;
 			children = (
 				21C759F92287123500956B73 /* RealmModels.swift */,
+				90A7E38C60534D2FB3FE466D /* ManualDialogueStore.swift */,
 				21C759FD22871D7C00956B73 /* CoreDataToRealmTool.swift */,
 				21A291F222A13CDD000AA58C /* RealmToRealmCopyTool.swift */,
 				217DCC5125119B9A00952A17 /* RealmObserverHandler.swift */,
@@ -1359,6 +1372,7 @@
 				C2F380DAEC93EA2F37A0EF6D /* VoicevoxCoreTest.swift */,
 				A9D18F682E6D582893D3B026 /* VoicevoxSpeakerTest.swift */,
 				4C2B2CD3363998B01E4E4027 /* StoryTextClassifierVoicevoxTest.swift */,
+				315833984A2A47E99D47EA0C /* ManualDialogueTests.swift */,
 				062FAB1C5C7A8DFB5D0EC781 /* VoicevoxPrefetchTest.swift */,
 				958DCEB3268F9B089A8BF27B /* SpeechBlockSpeakerVoicevoxTest.swift */,
 				472A1C58C9BB83466543CE75 /* NiftyUtilityRubyTest.swift */,
@@ -1448,6 +1462,7 @@
 				21648009229092A200A183DF /* SpeechViewController.swift */,
 				21D9C16426524C2500CC5AE9 /* WebSpeechViewController.swift */,
 				212EBDE42287F6EA0063FEC0 /* SpeakerSettingsViewController.swift */,
+				F2E60D94CC7B43A38EC1C214 /* ManualDialogueViewController.swift */,
 				213A76EA1FB66FC400B98C11 /* SettingsViewController.swift */,
 				21515170000000000000F001 /* SiteInfoEditorViewController.swift */,
 				21647FF7228C947C00A183DF /* TextSizeSettingViewControllerSwift.swift */,
@@ -1490,6 +1505,7 @@
 			isa = PBXGroup;
 			children = (
 				DE0994DE76BAD0F28F2B25FD /* NovelSpeakerUITests.swift */,
+				35A2024D8EB14BEAB489F275 /* ManualDialogueUITests.swift */,
 			);
 			path = NovelSpeakerUITests;
 			sourceTree = "<group>";
@@ -2017,6 +2033,7 @@
 				49C5FE8A933F2DC1BE480AA9 /* TextPageView.swift in Sources */,
 				794F67E40BB94B0666745B8E /* WatchTextSettings.swift in Sources */,
 				630CBEF68D26A0F0E98C83A4 /* StoryTextClassifier.swift in Sources */,
+				D53129B8DEDA4C73A41C22EA /* ManualDialogue.swift in Sources */,
 				32DBB4BBDB094DAFCFAED8C6 /* SpeechBlockSpeaker.swift in Sources */,
 				AD09DC8C14D0EC0D547F99D5 /* Speaker.swift in Sources */,
 				67B43BB0FC18A7B3AB5B64B6 /* MultiVoiceSpeaker.swift in Sources */,
@@ -2138,10 +2155,12 @@
 				21E975BA22A06CC60027A0A0 /* MigrationViewController.swift in Sources */,
 				21648000228D5EE000A183DF /* EditBookViewController.swift in Sources */,
 				21C759FA2287123500956B73 /* RealmModels.swift in Sources */,
+				02E974AC2875493CAFF3C8E9 /* ManualDialogueStore.swift in Sources */,
 				21C74F9E1965A5300039A706 /* NarouContentCacheData.m in Sources */,
 				215A668F2AA4C2DF00207383 /* SpeechModCheckViewController.swift in Sources */,
 				210EFEE123C8A92D007C3016 /* Speaker.swift in Sources */,
 				210EFEDC23C80694007C3016 /* StoryTextClassifier.swift in Sources */,
+				132443B2A32642C59E81F3D1 /* ManualDialogue.swift in Sources */,
 				21A291F322A13CDD000AA58C /* RealmToRealmCopyTool.swift in Sources */,
 				2191636C199E65B9003FF7FC /* SpeakPitchConfig.m in Sources */,
 				218E81E92518F0BE0041A1B5 /* AutoSplitStringSettingViewController.swift in Sources */,
@@ -2165,6 +2184,7 @@
 				21E26FEB260E066F009018B6 /* SafeModeViewController.swift in Sources */,
 				214141D01FC0A1C30076DEC2 /* NiftyUtility.swift in Sources */,
 				212EBDE52287F6EA0063FEC0 /* SpeakerSettingsViewController.swift in Sources */,
+				E4009860E4ED4426BCD39BB0 /* ManualDialogueViewController.swift in Sources */,
 				21DFB3FC22ADA1390006A933 /* ActivityIndicatorManager.swift in Sources */,
 				212F35A01A8F8F3A009D0E60 /* SettingDataModelMapping_6to7.xcmappingmodel in Sources */,
 				21F37B7D1EC2379100BE0452 /* CustomUITextView.swift in Sources */,
@@ -2241,6 +2261,7 @@
 				00AD409A746B0F07C88B8A0D /* VoicevoxCoreTest.swift in Sources */,
 				8CC1B5ACF8E4D1F21B79627E /* VoicevoxSpeakerTest.swift in Sources */,
 				6D1274BA6573EFA624CDCFC9 /* StoryTextClassifierVoicevoxTest.swift in Sources */,
+				B2F3C75B6B2A49D2A3491337 /* ManualDialogueTests.swift in Sources */,
 				C2A2E6FEDE90E092AEFFFD65 /* VoicevoxPrefetchTest.swift in Sources */,
 				426B899FD8E420FD3DB5B5AD /* SpeechBlockSpeakerVoicevoxTest.swift in Sources */,
 				2F633CC42C4298E9922FAE1A /* NiftyUtilityRubyTest.swift in Sources */,
@@ -2291,6 +2312,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E862D01B130D4B2D709A582A /* NovelSpeakerUITests.swift in Sources */,
+				CB1C3E4BCBA245C0BBD30281 /* ManualDialogueUITests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

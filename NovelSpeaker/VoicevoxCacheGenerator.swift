@@ -113,11 +113,15 @@ final class VoicevoxCacheGenerator {
     func start(novelID: String, mode: Mode = .manual) {
         stop()
         // 前回の小説の物が残っていると、鍵が食い違って全部作り直しになる。
+        pagePreparationLock.lock()
+        preparedPages.removeAll()
+        loadedStoriesRevision = UUID()
         speechSettings = nil
         speechSettingsNovelID = nil
         speakerCache = StoryTextClassifier.SpeakerSettingCache()
         loadedStories.removeAll()
         loadedStoriesNovelID = nil
+        pagePreparationLock.unlock()
         VoicevoxCacheGenerationState.shared.setEnabled(true, novelID: novelID)
         // 前の生成がまだ止まりきっていない事がある。必ず打ち切っておく。
         task?.cancel()
@@ -143,6 +147,7 @@ final class VoicevoxCacheGenerator {
         // 「生成中」としか出ず「本当に動いているのか」が分からない
         //(1ブロックに数十秒かかる端末があるので、その間ずっと不安になる)。
         // 先に 0% の進捗を出しておく。
+        observeManualSettings(novelID: novelID)
         publishInitialProgress(novelID: novelID)
 
         task = Task(priority: .utility) { [weak self] in
@@ -166,6 +171,11 @@ final class VoicevoxCacheGenerator {
         lock.lock()
         runningNovelIDUnsafe = nil
         lock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.runningNovelID == nil else { return }
+            self.manualSettingTokens.removeAll()
+        }
+        preparedPages.removeAll()
         if wasRunning {
             if wasManual { setIdleTimerDisabled(false) }
             ActivityIndicatorManager.disable(id: Self.activityIndicatorID)
@@ -203,6 +213,11 @@ final class VoicevoxCacheGenerator {
         runningNovelIDUnsafe = nil
         lastStopReasonUnsafe = reason
         lock.unlock()
+        preparedPages.removeAll()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.runningNovelID == nil else { return }
+            self.manualSettingTokens.removeAll()
+        }
         if wasManual { setIdleTimerDisabled(false) }
         ActivityIndicatorManager.disable(id: Self.activityIndicatorID)
         AppInformationLogger.AddLog(message: "[VOICEVOX音声生成] \(reason.message)", isForDebug: true)
@@ -241,14 +256,15 @@ final class VoicevoxCacheGenerator {
             if Task.isCancelled { return .stoppedByUser }
             if let cause = Self.currentStopCause() { return .limitReached(cause) }
 
-            guard let story = story(novelID: novelID, chapterNumber: chapterNumber) else {
+            guard let prepared = preparedPage(novelID: novelID, chapterNumber: chapterNumber) else {
                 // 未ダウンロードの話などは飛ばす(あとから落とされたら次回作られる)。
                 chapterNumber += 1
                 blockIndex = 0
                 continue
             }
 
-            let targets = VoicevoxCacheBlockSource.synthesisTargets(story: story, settings: settings(novelID: novelID))
+            let story = prepared.story
+            let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared: prepared)
             var generatedCount = targets.filter { $0.blockIndex < blockIndex }.count
 
             for target in targets where target.blockIndex >= blockIndex {
@@ -370,11 +386,12 @@ final class VoicevoxCacheGenerator {
             self.lock.lock()
             self.lastChapterNumberUnsafe = lastChapterNumber
             self.lock.unlock()
-            guard let story = self.story(novelID: novelID, chapterNumber: start.chapterNumber) else {
+            guard let prepared = self.preparedPage(novelID: novelID, chapterNumber: start.chapterNumber) else {
                 self.notifyProgressChanged()
                 return
             }
-            let targets = VoicevoxCacheBlockSource.synthesisTargets(story: story, settings: self.settings(novelID: novelID))
+            let story = prepared.story
+            let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared: prepared)
             let generatedCount = targets.filter { $0.blockIndex < start.blockIndex }.count
             self.updateProgress(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
         }
@@ -400,16 +417,17 @@ final class VoicevoxCacheGenerator {
             // 読んでいる途中なら、その位置を含むブロックから作る。
             // 手前を作っても聴き直さないなら無駄になるため。
             let readLocation = story.readLocation(realm: realm)
-            let blockIndex = Self.blockIndex(story: story, displayLocation: readLocation)
+            let blockIndex = blockIndex(story: story, displayLocation: readLocation)
             return VoicevoxCacheGenerationState.Position(chapterNumber: chapterNumber, blockIndex: blockIndex)
         }
     }
 
     /// SpeechBlockSpeaker.SetSpeechLocation() と同じ手順で、表示位置からブロック番号を求める。
-    private static func blockIndex(story: Story, displayLocation: Int) -> Int {
+    private func blockIndex(story: Story, displayLocation: Int) -> Int {
         guard displayLocation > 0 else { return 0 }
         var remaining = displayLocation
-        for (index, block) in VoicevoxCacheBlockSource.blocks(story: story).enumerated() {
+        guard let prepared = preparedPage(novelID: story.novelID, chapterNumber: story.chapterNumber) else { return 0 }
+        for (index, block) in VoicevoxCacheBlockSource.blocks(prepared: prepared).enumerated() {
             let length = block.displayText.unicodeScalars.count
             if remaining >= length {
                 remaining -= length
@@ -435,9 +453,38 @@ final class VoicevoxCacheGenerator {
     /// 読み上げ設定。小説の中では変わらないのに、組み立てには Realm から
     /// 5000件超の読み替え辞書を読む必要があり1回で数百ミリ秒かかる。
     /// ページごとにやり直すと、ページ数に比例して無駄に重くなる。
+    private let pagePreparationLock = NSRecursiveLock()
+    private let preparedPages = ManualDialoguePreparedPageCache()
+    private var loadedStoriesRevision = UUID()
+    private var manualSettingTokens: [NotificationToken] = []
     private var speechSettings: StoryTextClassifier.StorySpeechSettings?
     private var speechSettingsNovelID: String?
     private var speakerCache = StoryTextClassifier.SpeakerSettingCache()
+
+    private func preparedPage(novelID: String, chapterNumber: Int) -> StoryTextClassifier.PreparedStorySpeech? {
+        pagePreparationLock.lock(); defer { pagePreparationLock.unlock() }
+        guard let story = story(novelID: novelID, chapterNumber: chapterNumber) else { return nil }
+        return preparedPages.prepare(story: story, settings: settings(novelID: novelID), sourceRevision: loadedStoriesRevision)
+    }
+
+    private func observeManualSettings(novelID: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.runningNovelID == novelID else { return }
+            func changed() {
+                guard self.runningNovelID == novelID else { return }
+                self.stop(reason: .stoppedAutomatically("人物・セリフの割り当てが変更されたため"))
+            }
+            RealmUtil.RealmBlock { realm in
+                self.manualSettingTokens = [
+                    realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } },
+                    realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } },
+                    realm.objects(RealmSpeakerSetting.self).observe { change in if case .update = change { changed() } },
+                    realm.objects(RealmSpeechSectionConfig.self).observe { change in if case .update = change { changed() } },
+                    realm.objects(RealmStoryBulk.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } }
+                ]
+            }
+        }
+    }
 
     private func settings(novelID: String) -> StoryTextClassifier.StorySpeechSettings {
         if speechSettingsNovelID == novelID, let settings = speechSettings { return settings }
@@ -457,6 +504,8 @@ final class VoicevoxCacheGenerator {
         // その塊(100ページ)ぶんをまとめて読む。
         let bulkFirstChapter = ((chapterNumber - 1) / RealmStoryBulk.bulkCount) * RealmStoryBulk.bulkCount + 1
         let chapterNumbers = Array(bulkFirstChapter..<(bulkFirstChapter + RealmStoryBulk.bulkCount))
+        loadedStoriesRevision = UUID()
+        preparedPages.removeAll()
         loadedStories = VoicevoxCacheBlockSource.stories(novelID: novelID, chapterNumbers: chapterNumbers)
         loadedStoriesNovelID = novelID
         return loadedStories[chapterNumber]

@@ -19,6 +19,8 @@ class NovelSpeakerUtility: NSObject {
     static func speechViewButtonImage(_ type: SpeechViewButtonTypes,
                                       imageNamed: (String) -> UIImage? = { UIImage(systemName: $0) }) -> UIImage? {
         switch type {
+        case .manualDialogue:
+            return imageNamed("person.wave.2") ?? imageNamed("person.crop.circle") ?? imageNamed("person")
         case .detail:
             return imageNamed("book.pages") ?? imageNamed("book")
         case .addPageToOtherNovel:
@@ -2616,6 +2618,14 @@ class NovelSpeakerUtility: NSObject {
         if let bookshelf = toplevelDictionary.object(forKey: "bookshelf") as? NSArray {
             RestoreNovel_V_2_0_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory)
         }
+        if let data = toplevelDictionary.object(forKey: "manual_dialogue") as? [String:Any] {
+            let savedDefault = (toplevelDictionary.object(forKey: "misc_settings") as? NSDictionary)?.object(forKey: "defaultSpeakerID") as? String
+            RealmUtil.Write { realm in
+                var map: [String:String] = [:]
+                if let savedDefault, let current = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID { map[savedDefault] = current }
+                ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: map)
+            }
+        }
         return true
     }
 
@@ -2652,6 +2662,14 @@ class NovelSpeakerUtility: NSObject {
         }
         if let bookshelf = toplevelDictionary.object(forKey: "bookshelf") as? NSArray {
             RestoreNovel_V_2_1_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory)
+        }
+        if let data = toplevelDictionary.object(forKey: "manual_dialogue") as? [String:Any] {
+            let savedDefault = (toplevelDictionary.object(forKey: "misc_settings") as? NSDictionary)?.object(forKey: "defaultSpeakerID") as? String
+            RealmUtil.Write { realm in
+                var map: [String:String] = [:]
+                if let savedDefault, let current = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID { map[savedDefault] = current }
+                ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: map)
+            }
         }
         return true
     }
@@ -3123,11 +3141,13 @@ class NovelSpeakerUtility: NSObject {
             jsonDictionary = [
                 "data_version": "2.1.0",
                 "bookshelf": bookshelfResult.0,
+                "manual_dialogue": RealmUtil.RealmBlock { realm in ManualDialogueStore.export(realm: realm, novelIDs: Set(forNovelIDArray)) },
             ]
         }else{
             jsonDictionary = [
                 "data_version": "2.1.0",
                 "bookshelf": bookshelfResult.0,
+                "manual_dialogue": RealmUtil.RealmBlock { realm in ManualDialogueStore.export(realm: realm, novelIDs: Set(forNovelIDArray)) },
                 "word_replacement_dictionary": CreateBackupDataDictionary_SpeechModSetting(),
                 "speech_wait_config": CreateBackupDataDictionary_SpeechWaitConfig(),
                 "speaker_setting": CreateBackupDataDictionary_SpeakerSetting(),

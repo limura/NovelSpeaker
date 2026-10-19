@@ -12,6 +12,7 @@ import IceCream
 import Eureka
 
 class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserverResetDelegate, UIGestureRecognizerDelegate, UITextViewDelegate {
+    private let manualDialogueNavigationState = ManualDialogueEditorNavigationState()
     
     public var storyID : String? = nil
     public var isNeedResumeSpeech : Bool = false
@@ -420,8 +421,15 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         // 「ここから発話開始」は常に登録しておいて、表示可否は canPerformAction に任せる
         // (発話中 かつ 自動スクロール一時停止中 の時だけ表示される)。
         let speakFromHereMenuItem = UIMenuItem.init(title: NSLocalizedString("SpeechViewController_SpeakFromHere", comment: "ここから発話開始"), action: #selector(speakFromHere(sender:)))
-        let menuItems:[UIMenuItem] = [speechModMenuItem, speechModForThisNovelMenuItem, checkSpeechTextMenuItem, selectAllMenuItem, speakFromHereMenuItem]
+        let manualMenuItem = UIMenuItem(title: NSLocalizedString("SpeechViewButtonType_ManualDialogue", comment: "セリフに話者を割り当てる"), action: #selector(openManualDialogue))
+        let menuItems:[UIMenuItem] = [manualMenuItem, speechModMenuItem, speechModForThisNovelMenuItem, checkSpeechTextMenuItem, selectAllMenuItem, speakFromHereMenuItem]
         menuController.menuItems = menuItems
+    }
+
+    @objc func openManualDialogue() {
+        guard let id = storyID else { return }
+        isNeedResumeSpeech = false
+        ManualDialogueViewController.openFromReader(self, storyID: id, state: manualDialogueNavigationState)
     }
 
     // 本文は非編集の UITextView なので標準の「すべてを選択」が出ない。独自項目として全選択を提供する。
@@ -456,6 +464,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         if action == #selector(self.speakFromHere(sender:)) {
             return false
         }
+        if action == #selector(openManualDialogue) { return storyID != nil }
         if action == #selector(self.selectAllText(sender:)) {
             return shouldShowSelectAllMenuItem()
         }
@@ -623,6 +632,14 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                     action: #selector(self.addPageToOtherNovelButtonClicked(_:)),
                     accessibilityLabel: NSLocalizedString("SpeechViewButtonType_AddPageToOtherNovel", comment: "他の小説にこのページを追加する")
                 )
+                barButtonArray.append(button)
+            case .manualDialogue:
+                let button = createBarButtonItem(
+                    image: NovelSpeakerUtility.speechViewButtonImage(.manualDialogue),
+                    action: #selector(self.openManualDialogue),
+                    accessibilityLabel: NSLocalizedString("SpeechViewButtonType_ManualDialogue", comment: "セリフに話者を割り当てる")
+                )
+                button.accessibilityIdentifier = "ManualDialogueReaderEntry"
                 barButtonArray.append(button)
             case .voicevoxCacheGeneration:
                 // 生成中は塗り潰し(v.circle.fill)にして、どの画面からでも

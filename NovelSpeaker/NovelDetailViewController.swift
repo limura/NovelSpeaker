@@ -12,6 +12,7 @@ import RealmSwift
 import SwiftUI
 
 class NovelDetailViewController: FormViewController, RealmObserverResetDelegate {
+    private let manualDialogueNavigationState = ManualDialogueEditorNavigationState()
     public var novelID = ""
     var speakerSettingObserverToken:NotificationToken? = nil
     var speechSectionConfigObserverToken:NotificationToken? = nil
@@ -604,6 +605,22 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
                     }
                 })
                 settingSection <<< speakerRow
+            }
+            settingSection <<< ButtonRow() {
+                $0.title = "人物・セリフの手動割り当て"
+            }.onCellSelection { [weak self] _, _ in
+                guard let self else { return }
+                let screen = ManualDialogueViewController(style: .insetGrouped)
+                screen.navigationState = self.manualDialogueNavigationState
+                screen.novelID = self.novelID
+                screen.chapterNumber = RealmUtil.RealmBlock { realm in
+                    RealmNovel.SearchNovelWith(realm: realm, novelID: self.novelID).map { RealmStoryBulk.StoryIDToChapterNumber(storyID: $0.m_readingChapterStoryID) } ?? 1
+                }
+                self.navigationController?.pushViewController(screen, animated: true)
+            }.cellUpdate { cell, _ in
+                cell.accessibilityIdentifier = "ManualDialogueEntry"
+                cell.textLabel?.textAlignment = .left
+                cell.accessoryType = .disclosureIndicator
             }
             settingSection <<< ButtonRow() {
                 $0.title = NSLocalizedString("SettingsViewController_SpeechModSettingsButtonTitle", comment:"話者変更設定(会話文等で声質を変えたりする設定)")

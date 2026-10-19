@@ -66,6 +66,15 @@ enum VoicevoxCacheBlockSource {
         return synthesisTargets(blocks: blocks(story: story, settings: settings))
     }
 
+    static func blocks(prepared: StoryTextClassifier.PreparedStorySpeech) -> [CombinedSpeechBlock] {
+        StoryTextClassifier.CategorizeStoryText(prepared: prepared, withMoreSplitTargets: withMoreSplitTargets,
+            moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
+    }
+
+    static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String)] {
+        synthesisTargets(blocks: blocks(prepared: prepared))
+    }
+
     private static func synthesisTargets(blocks: [CombinedSpeechBlock]) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String)] {
         var result: [(blockIndex: Int, text: String, styleId: UInt32, key: String)] = []
         for (index, block) in blocks.enumerated() {

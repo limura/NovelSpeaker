@@ -299,6 +299,7 @@ class RealmToRealmCopyTool: NSObject {
         try CopySpeechWaitConfig(from: from, to: to, progress: progress)
         try CopySpeakerSetting(from: from, to: to, progress: progress)
         try CopySpeechSectionConfig(from: from, to: to, progress: progress)
+        try ManualDialogueStore.copy(from: from, to: to)
         try CopyGlobalState(from: from, to: to, progress: progress)
         try CopyDisplaySetting(from: from, to: to, progress: progress)
         try CopyNovelTag(from: from, to: to, progress: progress)

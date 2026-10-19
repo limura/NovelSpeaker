@@ -2831,3 +2831,5 @@ Version 2.6.3
 "RequiredSettingsRepair_Failed" = "保存先が変わったか、設定の書き込みに失敗しました。現在の保存先を確認して、もう一度お試しください。";
 "RequiredSettingsRepair_DeletedGlobal" = "削除扱いの全体設定が残っています。値の復活や初期化は自動で判断できないため、修復は行いませんでした。";
 "RequiredSettingsRepair_DeletedStandard" = "標準と同じ名前の削除済み設定が残っています。復活や上書きは自動で判断できないため、修復は行いませんでした。";
+
+"SpeechViewButtonType_ManualDialogue" = "セリフに話者を割り当てる";

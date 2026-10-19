@@ -575,9 +575,12 @@ class StoryTextClassifier {
             return novelSpecificModSettings?[novelID] ?? []
         }
 
+        private(set) var realmSpeakerLookupCount = 0
+
         func speakerSetting(realm:Realm, speakerID:String) -> SpeakerSetting? {
             if let cached = speakerSettingBySpeakerID[speakerID] { return cached }
             let start = Date()
+            realmSpeakerLookupCount += 1
             let found = realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false AND name = %@", speakerID).first
             let result = found.map { SpeakerSetting(from: $0) }
             speakerSettingBySpeakerID[speakerID] = result
@@ -854,11 +857,17 @@ class StoryTextClassifier {
     ///
     /// 索引作り(5000件超)はページごとにやると馬鹿にならないので、
     /// 何ページも続けて処理する時は作った物を使い回す。
-    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedSpeechModArray:[Character:[SpeechModSetting]]) -> [CombinedSpeechBlock] {
+    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedSpeechModArray:[Character:[SpeechModSetting]], manualSnapshot: ManualDialogueSnapshot? = nil) -> [CombinedSpeechBlock] {
         guard content.count > 0 else { return [] }
         
         //let startDate = Date()
         var result:[SpeechBlockInfo] = []
+        func emit(_ range: Range<String.Index>, speaker: SpeakerSetting, wait: SpeechWaitConfig?) -> [SpeechBlockInfo] {
+            if let snapshot = manualSnapshot {
+                return snapshot.blocks(in: range, indexedMods: indexedSpeechModArray, fallback: speaker, wait: wait)
+            }
+            return generateBlockFromSpeechMod(text: String(content[range]), indexedSpeechModArray: indexedSpeechModArray, speakerSetting: speaker, waitConfig: wait)
+        }
 
         var speakerList:[SpeechSectionConfig] = [SpeechSectionConfig(startText: "", endText: "", speakerSetting: defaultSpeaker)]
         
@@ -910,7 +919,7 @@ class StoryTextClassifier {
             currentWaitconfig = nil
             if let waitConfigList = indexedWaitConfigList[c] {
                 for waitSetting in waitConfigList {
-                    if let engine = SpeechEngineType(typeString: currentSpeakerSetting.speakerSetting.type),
+                    if let engine = SpeechEngineType(typeString: (manualSnapshot?.speaker(at: index) ?? currentSpeakerSetting.speakerSetting).type),
                        waitSetting.targetSpeechEngineTypeArray.isApplied(to: engine) == false { continue }
                     if waitSetting.delayTimeInSec > 0 && waitSetting.targetText.count > 0 && targetString.starts(with: waitSetting.targetText) {
                         currentWaitconfig = waitSetting
@@ -924,8 +933,7 @@ class StoryTextClassifier {
                     if content.endIndex <= index {
                         index = content.endIndex
                     }
-                    let displayText = String(content[currentTextStartIndex..<index])
-                    let newBlockArray = generateBlockFromSpeechMod(text: displayText, indexedSpeechModArray: indexedSpeechModArray, speakerSetting: currentSpeakerSetting.speakerSetting, waitConfig: currentWaitconfig)
+                    let newBlockArray = emit(currentTextStartIndex..<index, speaker: currentSpeakerSetting.speakerSetting, wait: currentWaitconfig)
                     result.append(contentsOf: newBlockArray)
                     currentTextStartIndex = index
                     speakerList.removeLast()
@@ -946,8 +954,7 @@ class StoryTextClassifier {
                             if content.endIndex <= index {
                                 index = content.endIndex
                             }
-                            let displayText = String(content[currentTextStartIndex..<index])
-                            let newBlockArray = generateBlockFromSpeechMod(text: displayText, indexedSpeechModArray: indexedSpeechModArray, speakerSetting: currentSpeakerSetting.speakerSetting, waitConfig: currentWaitconfig)
+                            let newBlockArray = emit(currentTextStartIndex..<index, speaker: currentSpeakerSetting.speakerSetting, wait: currentWaitconfig)
                             result.append(contentsOf: newBlockArray)
                         }
                         currentTextStartIndex = index
@@ -967,8 +974,7 @@ class StoryTextClassifier {
                         if content.endIndex <= index {
                             index = content.endIndex
                         }
-                        let displayText = String(content[currentTextStartIndex..<index])
-                        let newBlockArray = generateBlockFromSpeechMod(text: displayText, indexedSpeechModArray: indexedSpeechModArray, speakerSetting: currentSpeakerSetting.speakerSetting, waitConfig: currentWaitconfig)
+                        let newBlockArray = emit(currentTextStartIndex..<index, speaker: currentSpeakerSetting.speakerSetting, wait: currentWaitconfig)
                         result.append(contentsOf: newBlockArray)
                         currentTextStartIndex = index
                         continue indexLoop
@@ -980,8 +986,7 @@ class StoryTextClassifier {
                 if content.endIndex <= index {
                     index = content.endIndex
                 }
-                let displayText = String(content[currentTextStartIndex..<index])
-                let newBlockArray = generateBlockFromSpeechMod(text: displayText, indexedSpeechModArray: indexedSpeechModArray, speakerSetting: currentSpeakerSetting.speakerSetting, waitConfig: waitConfig)
+                let newBlockArray = emit(currentTextStartIndex..<index, speaker: currentSpeakerSetting.speakerSetting, wait: waitConfig)
                 result.append(contentsOf: newBlockArray)
                 currentTextStartIndex = index
                 continue indexLoop
@@ -990,8 +995,7 @@ class StoryTextClassifier {
         }
         if currentTextStartIndex < content.endIndex {
             let currentSpeaker = speakerList.last?.speakerSetting ?? defaultSpeaker
-            let displayText = String(content[currentTextStartIndex..<content.endIndex])
-            let newBlockArray = generateBlockFromSpeechMod(text: displayText, indexedSpeechModArray: indexedSpeechModArray, speakerSetting: currentSpeaker, waitConfig: nil)
+            let newBlockArray = emit(currentTextStartIndex..<content.endIndex, speaker: currentSpeaker, wait: nil)
             result.append(contentsOf: newBlockArray)
         }
         let combinedResult = ConcatinateSameVoiceSettingSpeechBlock(speechBlockArray: result, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, splitTargetLastLetters: withMoreSplitTargets)
@@ -1246,6 +1250,8 @@ class StoryTextClassifier {
     ///
     /// ルビ由来の読み替えだけは本文ごとに変わるので、ここには含めずページ単位で足す。
     struct StorySpeechSettings {
+        let revision = UUID()
+        let manualDialogue: ManualDialogueSettings
         let defaultSpeaker:SpeakerSetting
         let sectionConfigList:[SpeechSectionConfig]
         let waitConfigList:[SpeechWaitConfig]
@@ -1262,16 +1268,17 @@ class StoryTextClassifier {
         /// 本文ごとに展開が変わる(正規表現の)読み替え。
         let regexpSpeechModArray:[SpeechModSetting]
 
-        init(defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], speechModSettingList:[SpeechModSetting], isOverrideRubyEnabled:Bool, notRubyCharactorStringArray:String, isDisableNarouRuby:Bool) {
+        init(defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], speechModSettingList:[SpeechModSetting], isOverrideRubyEnabled:Bool, notRubyCharactorStringArray:String, isDisableNarouRuby:Bool, manualDialogue: ManualDialogueSettings = .empty) {
             self.init(defaultSpeaker: defaultSpeaker, sectionConfigList: sectionConfigList, waitConfigList: waitConfigList,
                       indexedSharedNonRegexpModArray: [:],
                       additionalModSettingList: speechModSettingList,
-                      isOverrideRubyEnabled: isOverrideRubyEnabled, notRubyCharactorStringArray: notRubyCharactorStringArray, isDisableNarouRuby: isDisableNarouRuby)
+                      isOverrideRubyEnabled: isOverrideRubyEnabled, notRubyCharactorStringArray: notRubyCharactorStringArray, isDisableNarouRuby: isDisableNarouRuby, manualDialogue: manualDialogue)
         }
 
         /// 全小説で共通の読み替えを「並べ替え・索引済み」で受け取る版。
         /// 何作品も続けて処理する時に、共通部分の作り直しを避けるために使う。
-        init(defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedSharedNonRegexpModArray:[Character:[SpeechModSetting]], additionalModSettingList:[SpeechModSetting], isOverrideRubyEnabled:Bool, notRubyCharactorStringArray:String, isDisableNarouRuby:Bool) {
+        init(defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedSharedNonRegexpModArray:[Character:[SpeechModSetting]], additionalModSettingList:[SpeechModSetting], isOverrideRubyEnabled:Bool, notRubyCharactorStringArray:String, isDisableNarouRuby:Bool, manualDialogue: ManualDialogueSettings = .empty) {
+            self.manualDialogue = manualDialogue
             self.defaultSpeaker = defaultSpeaker
             self.sectionConfigList = sectionConfigList
             self.waitConfigList = waitConfigList
@@ -1431,14 +1438,33 @@ class StoryTextClassifier {
                 additionalModSettingList: speechModSettingList,
                 isOverrideRubyEnabled: isOverrideRubyEnabled,
                 notRubyCharactorStringArray: notRubyCharactorStringArray,
-                isDisableNarouRuby: isDisableNarouRuby
+                isDisableNarouRuby: isDisableNarouRuby,
+                manualDialogue: ManualDialogueSettings.load(realm: realm, novelID: novelID, cache: speakerCache)
             )
         }()
+    }
+
+    struct PreparedStorySpeech {
+        let story: Story
+        let settings: StorySpeechSettings
+        let manualSnapshot: ManualDialogueSnapshot?
+    }
+
+    static func PrepareStorySpeech(story: Story, settings: StorySpeechSettings) -> PreparedStorySpeech {
+        PreparedStorySpeech(story: story, settings: settings,
+            manualSnapshot: settings.manualDialogue.prepare(content: story.content, page: story.chapterNumber,
+                sections: settings.sectionConfigList, fallback: settings.defaultSpeaker))
     }
 
     /// 設定を渡してブロック分割する。まとめて処理する側はこちらを使う
     /// (設定の組み立てを小説ごとに1回で済ませられる)。
     static func CategorizeStoryText(story:Story, settings:StorySpeechSettings, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
+        return CategorizeStoryText(prepared: PrepareStorySpeech(story: story, settings: settings), withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
+    }
+
+    static func CategorizeStoryText(prepared: PreparedStorySpeech, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
+        let story = prepared.story
+        let settings = prepared.settings
         // 本文に依らない分は settings が並べ替え済みで持っているので、
         // 本文ごとに変わる分(正規表現の展開結果とルビ)だけを並べ替えて併合する。
         // 出来上がるブロックは、全部まとめて並べ替えた場合と同一になる
@@ -1449,7 +1475,7 @@ class StoryTextClassifier {
         if settings.isOverrideRubyEnabled {
             contentDependent.append(contentsOf: GenerateRubyModString(text: story.content, notRubyString: settings.notRubyCharactorStringArray, isDisableNarouRuby: settings.isDisableNarouRuby))
         }
-        return CategorizeStoryText(content: story.content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: settings.defaultSpeaker, sectionConfigList: settings.sectionConfigList, waitConfigList: settings.waitConfigList, indexedPreSortedSpeechModArray: settings.indexedPreSortedSpeechModArray, contentDependentSpeechModArray: contentDependent)
+        return CategorizeStoryText(content: story.content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: settings.defaultSpeaker, sectionConfigList: settings.sectionConfigList, waitConfigList: settings.waitConfigList, indexedPreSortedSpeechModArray: settings.indexedPreSortedSpeechModArray, contentDependentSpeechModArray: contentDependent, manualSnapshot: prepared.manualSnapshot)
     }
 
     static func CategorizeStoryText(story:Story, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
@@ -1493,10 +1519,10 @@ class StoryTextClassifier {
     /// 本文に依らない分を並べ替え済みで受け取る版。
     /// 本文ごとに変わる分(正規表現の展開結果とルビ)だけを並べ替えて併合する。
     /// 結果は上の版と同一になる(StoryTextClassifierSpeechModOrderTest で確認している)。
-    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedPreSortedSpeechModArray:[Character:[SpeechModSetting]], contentDependentSpeechModArray:[SpeechModSetting]) -> [CombinedSpeechBlock] {
+    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedPreSortedSpeechModArray:[Character:[SpeechModSetting]], contentDependentSpeechModArray:[SpeechModSetting], manualSnapshot: ManualDialogueSnapshot? = nil) -> [CombinedSpeechBlock] {
         let expanded = SpeechModArraySort(speechModArray: ExpandSpeechModArray(content: content, speechModArray: contentDependentSpeechModArray))
         let indexed = MergeIntoIndexedSpeechModArray(indexedPreSortedSpeechModArray, sortedContentDependentArray: expanded)
 
-        return CategorizeStoryText(content: content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: defaultSpeaker, sectionConfigList: sectionConfigList, waitConfigList: waitConfigList, indexedSpeechModArray: indexed)
+        return CategorizeStoryText(content: content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: defaultSpeaker, sectionConfigList: sectionConfigList, waitConfigList: waitConfigList, indexedSpeechModArray: indexed, manualSnapshot: manualSnapshot)
     }
 }

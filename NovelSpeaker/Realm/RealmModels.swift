@@ -108,7 +108,8 @@ final class MemoryTraceLogger {
     //            そちらが書き戻した時に中身が消える事がありうる。
     //            消えても「空 = 未指定」となって従来どおりの推測に落ちるだけで、
     //            読み替えが効かなくなったりはしない(次に編集または上書き登録すれば戻る)。
-    static let currentSchemaVersion : UInt64 = 22
+    // 22 -> 23: additive manual dialogue person / assignment models.
+    static let currentSchemaVersion : UInt64 = 23
     static let deleteRealmIfMigrationNeeded: Bool = false
     static let CKContainerIdentifier = "iCloud.com.limuraproducts.novelspeaker"
 
@@ -354,6 +355,8 @@ final class MemoryTraceLogger {
                 for obj in realm.objects(RealmSpeakerSetting.self) {
                     obj.isDeleted = true
                 }
+                for obj in realm.objects(RealmManualDialoguePerson.self) { obj.isDeleted = true }
+                for obj in realm.objects(RealmManualDialogueAssignment.self) { obj.isDeleted = true }
                 for obj in realm.objects(RealmSpeechSectionConfig.self) {
                     obj.isDeleted = true
                 }
@@ -412,6 +415,8 @@ final class MemoryTraceLogger {
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechWaitConfig.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeakerSetting.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechSectionConfig.self),
+            SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialoguePerson.self),
+            SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialogueAssignment.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmGlobalState.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmDisplaySetting.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmNovelTag.self),
@@ -485,6 +490,8 @@ final class MemoryTraceLogger {
             RealmSpeechWaitConfig.self,
             RealmSpeakerSetting.self,
             RealmSpeechSectionConfig.self,
+            RealmManualDialoguePerson.self,
+            RealmManualDialogueAssignment.self,
             RealmGlobalState.self,
             RealmDisplaySetting.self,
             RealmNovelTag.self,
@@ -531,6 +538,8 @@ final class MemoryTraceLogger {
         FetchCloudData(syncObjectType: RealmGlobalState.self, predicate: NSPredicate(format: "id = %@", RealmGlobalState.UniqueID))
         FetchCloudData(syncObjectType: RealmSpeakerSetting.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmSpeechSectionConfig.self, predicate: NSPredicate(value: true))
+        FetchCloudData(syncObjectType: RealmManualDialoguePerson.self, predicate: NSPredicate(value: true))
+        FetchCloudData(syncObjectType: RealmManualDialogueAssignment.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmSpeechWaitConfig.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmSpeechModSetting.self, predicate: NSPredicate(value: true))
 
@@ -2327,6 +2336,7 @@ extension RealmStoryBulk: CanWriteIsDeleted {
         if let bookmark = RealmBookmark.GetSpeechBookmark(realm: realm, novelID: self.novelID) {
             bookmark.delete(realm: realm)
         }
+        ManualDialogueStore.removeNovel(realm: realm, novelID: self.novelID)
         NovelSpeakerUtility.RemoveOuterNovelAttributes(novelID: self.novelID)
         RealmUtil.Delete(realm: realm, model: self)
     }
@@ -2753,6 +2763,7 @@ enum SpeechViewButtonTypes:String, Codable {
     case searchByText = "searchByText"
     case addPageToOtherNovel = "addPageToOtherNovel"
     case voicevoxCacheGeneration = "voicevoxCacheGeneration"
+    case manualDialogue = "manualDialogue"
 }
 
 struct SpeechViewButtonSetting: Codable {
@@ -2762,6 +2773,7 @@ struct SpeechViewButtonSetting: Codable {
     static let defaultSetting:[SpeechViewButtonSetting] = [
         SpeechViewButtonSetting(type: .addPageToOtherNovel, isOn: false),
         SpeechViewButtonSetting(type: .voicevoxCacheGeneration, isOn: false),
+        SpeechViewButtonSetting(type: .manualDialogue, isOn: false),
         SpeechViewButtonSetting(type: .showTableOfContents, isOn: false),
         SpeechViewButtonSetting(type: .skipBackward, isOn: false),
         SpeechViewButtonSetting(type: .skipForward, isOn: false),
@@ -3962,3 +3974,38 @@ extension RealmNovelImportSetting: CKRecordRecoverable {
 }
 extension RealmNovelImportSetting: CanWriteIsDeleted {
 }
+
+// Manual assignment metadata is separate from downloaded Story bulk assets.
+@objc final class RealmManualDialoguePerson: Object {
+    @objc dynamic var id = UUID().uuidString
+    @objc dynamic var novelID = ""
+    @objc dynamic var name = ""
+    @objc dynamic var speakerID = ""
+    @objc dynamic var updatedDate = Date()
+    @objc dynamic var isDeleted = false
+    override class func primaryKey() -> String? { "id" }
+    override static func indexedProperties() -> [String] { ["novelID", "isDeleted", "speakerID"] }
+}
+extension RealmManualDialoguePerson: CKRecordConvertible {}
+extension RealmManualDialoguePerson: CKRecordRecoverable {}
+extension RealmManualDialoguePerson: CanWriteIsDeleted {}
+
+@objc final class RealmManualDialogueAssignment: Object {
+    @objc dynamic var id = UUID().uuidString
+    @objc dynamic var novelID = ""
+    @objc dynamic var chapterNumber = 0
+    @objc dynamic var contentHash = ""
+    @objc dynamic var location = 0
+    @objc dynamic var length = 0
+    // Absence = unassigned; "normal" is an explicit manual choice.
+    @objc dynamic var kind = "normal"
+    @objc dynamic var personID = ""
+    @objc dynamic var speakerID = ""
+    @objc dynamic var updatedDate = Date()
+    @objc dynamic var isDeleted = false
+    override class func primaryKey() -> String? { "id" }
+    override static func indexedProperties() -> [String] { ["novelID", "chapterNumber", "isDeleted"] }
+}
+extension RealmManualDialogueAssignment: CKRecordConvertible {}
+extension RealmManualDialogueAssignment: CKRecordRecoverable {}
+extension RealmManualDialogueAssignment: CanWriteIsDeleted {}

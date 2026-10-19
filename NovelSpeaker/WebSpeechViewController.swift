@@ -23,6 +23,14 @@ import Eureka
  */
 
 class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserverResetDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
+    private let manualDialogueNavigationState = ManualDialogueEditorNavigationState()
+    @objc func openManualDialogue() {
+        // targetStoryID is the initial request; the shared speaker tracks the currently displayed page.
+        let id = StorySpeaker.shared.storyID
+        guard !id.isEmpty else { return }
+        isNeedResumeSpeech = false
+        ManualDialogueViewController.openFromReader(self, storyID: id, state: manualDialogueNavigationState)
+    }
     var targetStoryID:String? = nil
     var isNeedResumeSpeech:Bool = false
     var isNeedUpdateReadDate:Bool = true
@@ -1301,6 +1309,14 @@ body.NovelSpeakerBody {
                     action: #selector(self.addPageToOtherNovelButtonClicked(_:)),
                     accessibilityLabel: NSLocalizedString("SpeechViewButtonType_AddPageToOtherNovel", comment: "他の小説にこのページを追加する")
                 )
+                barButtonArray.append(button)
+            case .manualDialogue:
+                let button = createBarButtonItem(
+                    image: NovelSpeakerUtility.speechViewButtonImage(.manualDialogue),
+                    action: #selector(self.openManualDialogue),
+                    accessibilityLabel: NSLocalizedString("SpeechViewButtonType_ManualDialogue", comment: "セリフに話者を割り当てる")
+                )
+                button.accessibilityIdentifier = "ManualDialogueReaderEntry"
                 barButtonArray.append(button)
             case .voicevoxCacheGeneration:
                 let button = createBarButtonItem(

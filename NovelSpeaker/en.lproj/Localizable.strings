@@ -2791,3 +2791,5 @@ First release.
 "RequiredSettingsRepair_Failed" = "The data source changed or the settings could not be saved. Check the current data source and try again.";
 "RequiredSettingsRepair_DeletedGlobal" = "Deleted global settings still exist. Restoring or resetting their values requires a separate decision. No repair was made.";
 "RequiredSettingsRepair_DeletedStandard" = "A deleted setting has the same name as the standard setting. Restoring or overwriting it requires a separate decision. No repair was made.";
+
+"SpeechViewButtonType_ManualDialogue" = "Assign speakers to dialogue";

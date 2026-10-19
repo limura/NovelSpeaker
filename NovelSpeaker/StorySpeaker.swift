@@ -83,6 +83,7 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     var storyObserverStoryBulkID:String = ""
     var defaultSpeakerSettingObserverToken:NotificationToken? = nil
     var speechSectionConfigArrayObserverToken:NotificationToken? = nil
+    var manualDialogueObserverTokens: [NotificationToken] = []
     var speechModSettingArrayObserverToken:NotificationToken? = nil
     var bookmarkObserverToken:NotificationToken? = nil
     var speakerSettingObserverToken:NotificationToken? = nil
@@ -156,6 +157,8 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         storyObserverToken = nil
         defaultSpeakerSettingObserverToken = nil
         speechSectionConfigArrayObserverToken = nil
+        manualDialogueObserverTokens.removeAll()
+        prevObserveSpeechConfigNovelID = ""
         speechModSettingArrayObserverToken = nil
         bookmarkObserverToken = nil
         speakerSettingObserverToken = nil
@@ -739,10 +742,34 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     }
     
     var prevObserveSpeechConfigNovelID = ""
+    private func manualDialogueChanged(novelID: String) {
+        isNeedApplySpeechConfigs = true
+        if RealmStoryBulk.StoryIDToNovelID(storyID: storyID) == novelID {
+            // Advance existing playback generations so late old synthesis cannot re-enter the queue.
+            // StopSpeech preserves completed WAV caches; resume prepares the edited page again.
+            RealmUtil.RealmBlock { realm in self.StopSpeech(realm: realm, stopAudioSession: true) }
+        }
+        // A running generator owns an immutable revision. Stop it rather than mutate settings
+        // concurrently with synthesis; the next start builds a fresh settings snapshot.
+        if VoicevoxCacheGenerator.shared.runningNovelID == novelID {
+            VoicevoxCacheGenerator.shared.stop(reason: .stoppedAutomatically("人物・セリフの割り当てが変更されたため"))
+        }
+    }
+
     func observeSpeechConfig(novelID:String) {
         if prevObserveSpeechConfigNovelID == novelID { return }
         DispatchQueue.main.async {
             self.prevObserveSpeechConfigNovelID = novelID
+            RealmUtil.RealmBlock { realm in
+                self.manualDialogueObserverTokens = [
+                    realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID).observe { [weak self] change in
+                        if case .update = change { self?.manualDialogueChanged(novelID: novelID) }
+                    },
+                    realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID).observe { [weak self] change in
+                        if case .update = change { self?.manualDialogueChanged(novelID: novelID) }
+                    }
+                ]
+            }
             RealmUtil.RealmBlock { (realm) -> Void in
                 guard let defaultSpeakerSetting = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerWith(realm: realm) else { return }
                 self.defaultSpeakerSettingObserverToken = defaultSpeakerSetting.observe { [weak self] (change) in

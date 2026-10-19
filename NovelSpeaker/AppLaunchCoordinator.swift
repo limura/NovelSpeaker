@@ -12,6 +12,7 @@ import FTLinearActivityIndicator
 final class AppLaunchCoordinator: NSObject {
     @objc(runPreflight)
     static func runPreflight() -> Bool {
+        if ManualDialogueUITestFixture.enabled { return true }
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("-UITestingAllowRotation") {
             NovelSpeakerUtility.supportRotationMask = .all
@@ -31,12 +32,16 @@ final class AppLaunchCoordinator: NSObject {
 
     @objc(createInitialRootViewController)
     static func createInitialRootViewController() -> UIViewController {
+        #if DEBUG && targetEnvironment(simulator)
+        if ManualDialogueUITestFixture.enabled { return ManualDialogueUITestFixture.root() }
+        #endif
         let context = AppLaunchContextBuilder.build()
         return AppRootViewControllerFactory.create(context: context)
     }
 
     @objc(runPostLaunchWithRootViewController:)
     static func runPostLaunch(rootViewController: UIViewController) {
+        if ManualDialogueUITestFixture.enabled { return }
         NiftyUtility.RegisterToplevelViewController(viewController: rootViewController)
         NovelSpeakerUtility.RemoveInvalidKeyDataFromCookieStorage(storage: HTTPCookieStorage.shared)
         UIApplication.configureLinearNetworkActivityIndicatorIfNeeded()
