@@ -394,6 +394,8 @@
 		E4009860E4ED4426BCD39BB0 /* ManualDialogueViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2E60D94CC7B43A38EC1C214 /* ManualDialogueViewController.swift */; };
 		B2F3C75B6B2A49D2A3491337 /* ManualDialogueTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 315833984A2A47E99D47EA0C /* ManualDialogueTests.swift */; };
 		CB1C3E4BCBA245C0BBD30281 /* ManualDialogueUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 35A2024D8EB14BEAB489F275 /* ManualDialogueUITests.swift */; };
+		C0DE26100000000000000011 /* CloudDataRemoval.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE26100000000000000001 /* CloudDataRemoval.swift */; };
+		C0DE26100000000000000012 /* CloudDataRemovalTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE26100000000000000002 /* CloudDataRemovalTest.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -912,6 +914,8 @@
 		F2E60D94CC7B43A38EC1C214 /* ManualDialogueViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueViewController.swift; sourceTree = "<group>"; };
 		315833984A2A47E99D47EA0C /* ManualDialogueTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueTests.swift; sourceTree = "<group>"; };
 		35A2024D8EB14BEAB489F275 /* ManualDialogueUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueUITests.swift; sourceTree = "<group>"; };
+		C0DE26100000000000000001 /* CloudDataRemoval.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudDataRemoval.swift; sourceTree = "<group>"; };
+		C0DE26100000000000000002 /* CloudDataRemovalTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudDataRemovalTest.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1281,6 +1285,7 @@
 		21F054D21917E0F200CC6BA9 /* NovelSpeaker */ = {
 			isa = PBXGroup;
 			children = (
+				C0DE26100000000000000001 /* CloudDataRemoval.swift */,
 				21AED5D419B335CF00CE846D /* ReleaseMemo.md */,
 				21CAC81B21273C0A00F74092 /* UpdateMemo.txt */,
 				21814C581E8CE8970096CB42 /* NovelSpeaker.entitlements */,
@@ -1367,6 +1372,7 @@
 		21F054F11917E0F200CC6BA9 /* NovelSpeakerTests */ = {
 			isa = PBXGroup;
 			children = (
+				C0DE26100000000000000002 /* CloudDataRemovalTest.swift */,
 				21F054F21917E0F200CC6BA9 /* Supporting Files */,
 				210E8CEF2120F1EC005933D7 /* NovelSpeakerTests-Bridging-Header.h */,
 				212323F422B7049E00543543 /* RealmTests.swift */,
@@ -2093,6 +2099,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C0DE26100000000000000011 /* CloudDataRemoval.swift in Sources */,
 				314871F0CA138073EC18AAD9 /* RubyNotationExtractor.swift in Sources */,
 				2C9F5918E9F2FD8DC21C237D /* RubyNotationSpeechModCreateViewController.swift in Sources */,
 				FE4A532FE638418FBCA44D21 /* VoicevoxSynthesisScheduler.swift in Sources */,
@@ -2258,6 +2265,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				C0DE26100000000000000012 /* CloudDataRemovalTest.swift in Sources */,
 				A9CDC81183C0EBDA9C84BB1A /* RubyNotationExtractorTest.swift in Sources */,
 				965A700D346C4946904A989C /* VoicevoxAccentPreviewTest.swift in Sources */,
 				E6C2672C699346ABAAC08AE4 /* VoicevoxSynthesisSchedulerTest.swift in Sources */,
