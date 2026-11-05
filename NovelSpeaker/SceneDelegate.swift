@@ -45,6 +45,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        if ActivityIndicatorManager.isVisualUITesting { return }
         if ManualDialogueUITestFixture.enabled { return }
         NSLog("scene did enter background.")
         GlobalDataSingleton.getInstance()?.saveContext()
@@ -55,6 +56,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
+        if ActivityIndicatorManager.isVisualUITesting { return }
         if ManualDialogueUITestFixture.enabled { return }
         NSLog("scene did become active.")
         #if DEBUG
