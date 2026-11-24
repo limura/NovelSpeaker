@@ -3023,6 +3023,8 @@ First release.
 
 "ReaderAudioColors_Setting" = "Color audio readiness";
 
+"PageSearch_ResultCount" = "%d / %d matches";
+"PageSearch_NotReady" = "Please wait for the text to finish loading, then search again.";
 
 "IrodoriVoice_ModelSetupTitle" = "A main model is needed";
 

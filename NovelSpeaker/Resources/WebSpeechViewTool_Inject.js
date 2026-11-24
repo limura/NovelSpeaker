@@ -78,6 +78,7 @@ highligtElement.style.cssText = "user-select: none; background: rgba(0,255,0,0.3
 document.body.appendChild(highligtElement);
 
 function HighlightSpeechSentence(element, text, index, length){
+  if (typeof NovelSpeakerPageSearch !== "undefined" && NovelSpeakerPageSearch.isActive()) return;
   //element.parentNode.scrollIntoView(true); // TEXT_NODE には scrollIntoView が無いっぽい(´・ω・`)
   let range = new Range();
   //range.selectNodeContents(element); // selectNodeContents() では子要素が無いと駄目
@@ -392,6 +393,8 @@ function CreateElementArray(SiteInfoArray){
         let siteInfo = SiteInfoArray[i];
         let pageElementArray = GetPageElementArray(siteInfo);
         if(pageElementArray){
+            window.novelSpeakerPageSearchRoots = [];
+            for (let j = 0; j < pageElementArray.snapshotLength; j++) window.novelSpeakerPageSearchRoots.push(pageElementArray.snapshotItem(j));
             return extractElementForPageElementArray(pageElementArray);
         }
     }
@@ -447,3 +450,239 @@ function GetReaderAnchorRect(index) {
     const rect = range.getBoundingClientRect();
     return {x: rect.left, y: rect.top};
 }
+
+// Page search owns DOM Ranges, never speech-text offsets. It leaves text nodes and selection intact.
+var NovelSpeakerPageSearch = (function () {
+    var state = null;
+    function connected(range) { return range.startContainer.isConnected && range.endContainer.isConnected; }
+    function result() { return state ? { count: state.matches.length, position: state.index + 1, edge: state.edge } : null; }
+    function rangeFor(match) {
+        var segments = match.channel.segments;
+        function segmentAt(offset) {
+            var lo = 0, hi = segments.length;
+            while (lo < hi) { var mid = (lo + hi) >>> 1; if (segments[mid].end <= offset) lo = mid + 1; else hi = mid; }
+            return segments[lo];
+        }
+        var first = segmentAt(match.start), last = segmentAt(match.end - 1);
+        if (!first || !last || !first.node.isConnected || !last.node.isConnected) return null;
+        var range = document.createRange();
+        range.setStart(first.node, Math.max(0, match.start - first.start));
+        range.setEnd(last.node, Math.min(last.node.length, match.end - last.start));
+        return range;
+    }
+    function scrollImmediately(x, y, relative) {
+        // Generated HTML has * { scroll-behavior:smooth }. Search/restore must not leave
+        // a previous animation moving the viewport after the next result or after close.
+        var elements = [document.documentElement, document.body];
+        var saved = elements.map(function (element) { return { value: element.style.getPropertyValue('scroll-behavior'), priority: element.style.getPropertyPriority('scroll-behavior'), hadStyle: element.hasAttribute('style') }; });
+        elements.forEach(function (element) { element.style.setProperty('scroll-behavior', 'auto', 'important'); });
+        try {
+            getComputedStyle(document.scrollingElement || document.documentElement).scrollBehavior;
+            var options = { left: x, top: y, behavior: 'instant' };
+            try { if (relative) window.scrollBy(options); else window.scrollTo(options); }
+            catch (_) { options.behavior = 'auto'; if (relative) window.scrollBy(options); else window.scrollTo(options); }
+        } finally {
+            elements.forEach(function (element, i) {
+                var old = saved[i];
+                if (old.value) element.style.setProperty('scroll-behavior', old.value, old.priority); else element.style.removeProperty('scroll-behavior');
+                if (!old.hadStyle && !element.style.length) element.removeAttribute('style');
+            });
+        }
+    }
+    function searchViewport() {
+        // Range rectangles use layout-viewport coordinates. On raw HTML
+        // without a viewport meta tag, WebKit may show only a scaled subset.
+        var visual = window.visualViewport;
+        if (visual && visual.width > 0 && visual.height > 0) {
+            return { left: visual.offsetLeft, top: visual.offsetTop, width: visual.width, height: visual.height };
+        }
+        return { left: 0, top: 0, width: innerWidth, height: innerHeight };
+    }
+    function fitsViewport(rect, view) {
+        return rect.right > view.left && rect.left < view.left + view.width &&
+               rect.bottom > view.top && rect.top < view.top + view.height;
+    }
+    function render() {
+        if (!state) return;
+        state.overlay.replaceChildren();
+        if (state.dirty) return;
+        var match = state.matches[state.index], range = match && rangeFor(match);
+        if (!range) return;
+        var origin = state.overlay.getBoundingClientRect();
+        Array.from(range.getClientRects()).forEach(function (rect) {
+            if (!rect.width || !rect.height) return;
+            var mark = document.createElement('span');
+            mark.style.cssText = 'position:absolute;border-radius:2px;background:rgba(255,180,0,.40);outline:1px solid rgba(190,100,0,.8);';
+            mark.style.left = (rect.left - origin.left) + 'px'; mark.style.top = (rect.top - origin.top) + 'px';
+            mark.style.width = rect.width + 'px'; mark.style.height = rect.height + 'px';
+            state.overlay.appendChild(mark);
+        });
+    }
+    function scheduleRender() {
+        var current = state;
+        if (!current || current.frame || current.postScrollFrame) return;
+        current.frame = requestAnimationFrame(function () {
+            if (state !== current) return;
+            current.frame = 0;
+            if (!current.postScrollFrame) render();
+        });
+    }
+    function cancelPostScrollRender(current) {
+        current.renderRevision++;
+        if (current.postScrollFrame) cancelAnimationFrame(current.postScrollFrame);
+        current.postScrollFrame = 0;
+    }
+    function repaintAfterScroll(current) {
+        var revision = current.renderRevision, frame = 0;
+        current.mayCorrectScroll = true;
+        // WKWebView can move the viewport on the other axis after a jump.
+        // Correct at most once for the explicit search action, never when
+        // repainting after an ordinary user scroll.
+        function repaint() {
+            if (state !== current || current.renderRevision !== revision) return;
+            var correcting = false;
+            if (++frame > 1 && frame < 4 && current.mayCorrectScroll) {
+                var hit = current.matches[current.index], range = hit && rangeFor(hit);
+                var rects = range ? Array.from(range.getClientRects()).filter(function (r) { return r.width && r.height; }) : [];
+                var view = searchViewport(), rect = rects[0], scroller = document.scrollingElement;
+                if (rect && scroller && !rects.some(function (r) { return fitsViewport(r, view); })) {
+                    var dx = (scrollX || scroller.scrollWidth > view.width + 1) &&
+                        (rect.right <= view.left || rect.left >= view.left + view.width) ? rect.left - view.left - view.width * .3 : 0;
+                    var dy = (scrollY || scroller.scrollHeight > view.height + 1) &&
+                        (rect.bottom <= view.top || rect.top >= view.top + view.height) ? rect.top - view.top - view.height * .3 : 0;
+                    current.mayCorrectScroll = false;
+                    if (dx || dy) { scrollImmediately(dx, dy, true); correcting = true; }
+                }
+            }
+            if (frame > 1 && !correcting) render();
+            current.postScrollFrame = frame < 4 ? requestAnimationFrame(repaint) : 0;
+        }
+        current.postScrollFrame = requestAnimationFrame(repaint);
+    }
+    function userScrollIntent() {
+        if (state) state.mayCorrectScroll = false;
+    }
+    function buildChannels() {
+        var roots = window.novelSpeakerPageSearchRoots || [];
+        var allowed = new Set();
+        roots.filter(function (root) { return root.isConnected; }).forEach(function (root) {
+            extractElement(root).forEach(function (item) { allowed.add(item.element); });
+        });
+        var channels = [{ text: '', segments: [] }], main = channels[0], ruby = new Map(), hidden = new WeakMap();
+        function invisible(element) {
+            if (!element || element === document.documentElement) return false;
+            if (hidden.has(element)) return hidden.get(element);
+            var css = getComputedStyle(element);
+            var value = /^(SCRIPT|STYLE|NOSCRIPT|IFRAME|CANVAS|RP)$/.test(element.tagName) || css.display === 'none' || css.visibility === 'hidden' || invisible(element.parentElement);
+            hidden.set(element, value); return value;
+        }
+        function append(channel, node) {
+            var text = node.data;
+            if (!text.length) return;
+            var start = channel.text.length; channel.text += text;
+            channel.segments.push({ start: start, end: channel.text.length, node: node });
+        }
+        var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+        var node, lineBreak = false;
+        while ((node = walker.nextNode())) {
+            if (state.overlay.contains(node)) continue;
+            if (node.nodeType === Node.ELEMENT_NODE) {
+                if (node.tagName === 'BR' || /^(P|DIV|LI|H[1-6]|SECTION|ARTICLE|BLOCKQUOTE)$/.test(node.tagName)) lineBreak = true;
+                continue;
+            }
+            if (!allowed.has(node) || invisible(node.parentElement)) continue;
+            var rt = node.parentElement.closest('rt');
+            if (rt) {
+                if (!ruby.has(rt)) { var channel = { text: '', segments: [] }; ruby.set(rt, channel); channels.push(channel); }
+                append(ruby.get(rt), node); continue;
+            }
+            if (lineBreak && main.text.length && !main.text.endsWith('\n')) main.text += '\n';
+            lineBreak = false; append(main, node);
+        }
+        return channels;
+    }
+    function begin(session) {
+        if (state) end(state.session);
+        var selection = window.getSelection(), saved = [];
+        if (selection) for (var i = 0; i < selection.rangeCount; i++) saved.push(selection.getRangeAt(i).cloneRange());
+        var overlay = document.createElement('div'); overlay.setAttribute('data-novelspeaker-page-search', '');
+        overlay.style.cssText = 'position:fixed;inset:0;pointer-events:none;user-select:none;z-index:2147483600;';
+        overlay.setAttribute('aria-hidden', 'true'); document.documentElement.appendChild(overlay);
+        state = { session: session, overlay: overlay, saved: saved, cursor: saved[0] || null, x: scrollX, y: scrollY, matches: [], index: -1, query: null, dirty: true, frame: 0, postScrollFrame: 0, renderRevision: 0, edge: false,
+            speechVisibility: typeof highligtElement === 'undefined' ? '' : highligtElement.style.visibility };
+        if (typeof highligtElement !== 'undefined') highligtElement.style.visibility = 'hidden';
+        state.observer = new MutationObserver(function (records) {
+            if (state && records.some(function (record) { return !state.overlay.contains(record.target); })) {
+                state.dirty = true;
+                cancelPostScrollRender(state);
+                state.overlay.replaceChildren();
+            }
+        });
+        state.observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+        window.addEventListener('scroll', scheduleRender, true); window.addEventListener('resize', scheduleRender);
+        window.addEventListener('touchstart', userScrollIntent, {capture: true, passive: true});
+        window.addEventListener('wheel', userScrollIntent, {capture: true, passive: true});
+        return result();
+    }
+    function search(session, query, direction) {
+        if (!state || state.session !== session) return null;
+        var changed = state.query !== query || state.dirty;
+        if (changed) {
+            if (state.dirty) state.channels = buildChannels();
+            state.query = query; state.dirty = false; state.matches = []; state.index = -1;
+            if (query.length) state.channels.forEach(function (channel) {
+                var offset = 0, found;
+                while ((found = channel.text.indexOf(query, offset)) !== -1) {
+                    state.matches.push({ channel: channel, start: found, end: found + query.length }); offset = found + 1;
+                }
+            });
+            state.matches.sort(function (a, b) { return rangeFor(a).compareBoundaryPoints(Range.START_TO_START, rangeFor(b)); });
+        }
+        state.edge = false;
+        if (!query.length || !state.matches.length) { cancelPostScrollRender(state); render(); return result(); }
+        var candidate;
+        if (changed || state.index < 0) {
+            var anchor = state.cursor, candidates = state.matches.map(function (_, i) { return i; });
+            if (direction < 0) candidates.reverse();
+            candidate = candidates.find(function (i) { return !anchor || !connected(anchor) || (direction > 0 ? rangeFor(state.matches[i]).compareBoundaryPoints(Range.START_TO_START, anchor) > 0 : rangeFor(state.matches[i]).compareBoundaryPoints(Range.START_TO_START, anchor) < 0); });
+        } else candidate = state.index + (direction < 0 ? -1 : 1);
+        if (candidate === undefined || candidate < 0 || candidate >= state.matches.length) { state.edge = true; return result(); }
+        state.index = candidate;
+        var range = rangeFor(state.matches[state.index]), rect = range.getClientRects()[0];
+        state.cursor = range.cloneRange();
+        cancelPostScrollRender(state);
+        if (rect) {
+            var view = searchViewport();
+            var dx = rect.left < view.left || rect.right > view.left + view.width ? rect.left - view.left - view.width * .3 : 0;
+            var dy = rect.top < view.top || rect.bottom > view.top + view.height ? rect.top - view.top - view.height * .3 : 0;
+            if (dx || dy) {
+                state.overlay.replaceChildren();
+                scrollImmediately(dx, dy, true);
+                repaintAfterScroll(state);
+                return result();
+            }
+        }
+        render(); return result();
+    }
+    function clear(session) {
+        if (!state || state.session !== session) return null;
+        cancelPostScrollRender(state);
+        state.query = null; state.matches = []; state.index = -1; state.edge = false; render(); return result();
+    }
+    function end(session) {
+        if (!state || state.session !== session) return null;
+        var old = state; state = null; old.observer.disconnect();
+        if (old.frame) cancelAnimationFrame(old.frame);
+        cancelPostScrollRender(old);
+        window.removeEventListener('scroll', scheduleRender, true); window.removeEventListener('resize', scheduleRender);
+        window.removeEventListener('touchstart', userScrollIntent, true);
+        window.removeEventListener('wheel', userScrollIntent, true);
+        old.overlay.remove();
+        if (typeof highligtElement !== 'undefined') highligtElement.style.visibility = old.speechVisibility;
+        var selection = window.getSelection();
+        if (selection) { selection.removeAllRanges(); old.saved.filter(connected).forEach(function (r) { selection.addRange(r); }); }
+        scrollImmediately(old.x, old.y, false); return { closed: true };
+    }
+    return { begin: begin, search: search, clear: clear, end: end, isActive: function () { return state !== null; } };
+})();
+"OK";

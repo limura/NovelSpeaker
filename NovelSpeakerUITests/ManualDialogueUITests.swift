@@ -1562,6 +1562,58 @@ final class PreGeneratedAudioSettingsUITests: XCTestCase {
 }
 
 extension IrodoriVoiceRegistrationUITests {
+    func testWebPageSearchJapaneseNarrow() { checkWebPageSearch(english: false, extra: []) }
+    func testWebPageSearchEnglishVertical() { checkWebPageSearch(english: true, extra: ["-WebSearchVertical"]) }
+    func testWebPageSearchUpperOverflow() { checkWebPageSearch(english: false, extra: ["-WebSearchTopOverflow"]) }
+    func testWebPageSearchBottomOverflow() { checkWebPageSearch(english: false, extra: ["-WebSearchBottomOverflow"]) }
+    private func checkWebPageSearch(english: Bool, extra: [String]) {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-WebPageSearchTesting", "-AppleLanguages", english ? "(en)" : "(ja)"] + extra
+        app.launch()
+        XCTAssertTrue(app.navigationBars["Search ready"].waitForExistence(timeout: 15))
+        let top = app.buttons["PageSearchToggle"], bottom = app.buttons["PageSearchBottomToggle"]
+        let overflowTop = extra.contains("-WebSearchTopOverflow"), overflowBottom = extra.contains("-WebSearchBottomOverflow")
+        func open(bottomBar: Bool) {
+            if bottomBar ? overflowBottom : overflowTop {
+                let more = bottomBar ? app.buttons["ReaderBottomOverflow"] :
+                    app.buttons[english ? "Show hidden menu items" : "隠れたメニュー項目を表示する"]
+                // The fixture has exactly one overflowing bar in these cases.
+                XCTAssertTrue(more.firstMatch.waitForExistence(timeout: 5)); more.firstMatch.tap()
+                let menuAction = app.buttons.matching(NSPredicate(format: "label == %@ AND identifier != %@ AND identifier != %@", english ? "Search within the page" : "ページ内を検索", "PageSearchToggle", "PageSearchBottomToggle")).firstMatch
+                XCTAssertTrue(menuAction.waitForExistence(timeout: 5)); menuAction.tap()
+            } else { (bottomBar ? bottom : top).tap() }
+            XCTAssertTrue(app.textFields["PageSearchField"].waitForExistence(timeout: 5))
+        }
+        open(bottomBar: false)
+        let field = app.textFields["PageSearchField"]
+        field.tap(); field.typeText("needle")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.buttons["PageSearchNext"].tap()
+        let status = app.staticTexts["PageSearchStatus"]
+        func count(_ text: String) {
+            let predicate = NSPredicate(format: "label BEGINSWITH %@", text)
+            expectation(for: predicate, evaluatedWith: status); waitForExpectations(timeout: 5)
+        }
+        count("1 / 2"); XCTAssertFalse(app.keyboards.firstMatch.exists)
+        screenshot("web-page-search-first" + (english ? "-en" : "-ja") + extra.joined())
+        app.buttons["PageSearchNext"].tap(); count("2 / 2")
+        app.buttons["PageSearchPrevious"].tap(); count("1 / 2")
+        XCTAssertTrue(app.buttons["PageSearchClose"].isHittable)
+        app.buttons["PageSearchClose"].tap(); XCTAssertFalse(field.exists)
+        open(bottomBar: true); XCTAssertEqual(field.value as? String, "needle")
+        app.buttons["PageSearchNext"].tap(); count("1 / 2")
+        app.buttons["PageSearchFixtureChapter"].tap()
+        XCTAssertFalse(field.exists)
+        XCTAssertTrue(app.navigationBars["New chapter ready"].waitForExistence(timeout: 5))
+        open(bottomBar: false); app.buttons["PageSearchNext"].tap(); count("0 / 0")
+        app.buttons["PageSearchClose"].tap()
+        screenshot("web-page-search-new-chapter" + extra.joined())
+    }
+}
+
+
+extension IrodoriVoiceRegistrationUITests {
     func testFTShowsWhileNativeTokenActiveAndSurvivesOverlappingJobs() {
         continueAfterFailure = false
         let app = XCUIApplication(); app.launchArguments = ["-ActivityIndicatorVisualUITesting", "-UITestingAllowRotation"]; app.launch()

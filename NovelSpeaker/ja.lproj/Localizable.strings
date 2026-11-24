@@ -3064,6 +3064,8 @@ Version 2.6.3
 
 "ReaderAudioColors_Setting" = "音声の生成状況を色で表示";
 
+"PageSearch_ResultCount" = "%d / %d 件";
+"PageSearch_NotReady" = "本文の読み込みが完了してから検索してください。";
 
 "IrodoriVoice_ModelSetupTitle" = "主モデルの準備が必要です";
 

@@ -100,6 +100,33 @@ public class CustomWKWebView: WKWebView {
 
 class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     var wkWebView:CustomWKWebView? = nil
+    private(set) var pageSearchDocumentGeneration: UInt64 = 0
+    private(set) var isPageSearchReady = false
+    private var contentNavigation: WKNavigation?
+    var pageSearchDocumentWillChange: (() -> Void)?
+    struct PageSearchResult {
+        let count: Int
+        let position: Int
+        let edge: Bool
+    }
+    // JSON arguments are data, never raw query source. No speech offset conversion is involved.
+    func pageSearch(_ action: String, session: String, query: String = "", direction: Int = 1,
+                    completion: ((PageSearchResult?) -> Void)? = nil) {
+        guard ["begin", "search", "clear", "end"].contains(action), isPageSearchReady,
+              let web = wkWebView,
+              let data = try? JSONSerialization.data(withJSONObject: [session, query, direction]),
+              let json = String(data: data, encoding: .utf8) else { completion?(nil); return }
+        let generation = pageSearchDocumentGeneration
+        let escaped = json.replacingOccurrences(of: "\u{2028}", with: "\\u2028").replacingOccurrences(of: "\u{2029}", with: "\\u2029")
+        let script = "(function(a){return NovelSpeakerPageSearch.\(action)(a[0],a[1],a[2]);})(\(escaped))"
+        web.evaluateJavaScript(script) { [weak self, weak web] value, error in
+            guard let self, let web, self.wkWebView === web, self.pageSearchDocumentGeneration == generation,
+                  error == nil, let result = value as? [String: Any],
+                  let count = result["count"] as? Int, let position = result["position"] as? Int else { completion?(nil); return }
+            completion?(PageSearchResult(count: count, position: position, edge: result["edge"] as? Bool ?? false))
+        }
+    }
+
     // WebView側で8ptを確保するため、生成した本文だけの標準body余白を全画面時に取り除く。
     // WebViewOriginalで読み込む外部サイトのCSSには適用しない。
     var isReaderFullscreen = false
@@ -133,6 +160,7 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     }
     
     public func applyFromHtmlString(webView:CustomWKWebView, html:String, baseURL: URL?, siteInfoArray:[StorySiteInfo] = [], completionHandler:(() -> Void)?){
+        pageSearchDocumentGeneration &+= 1; isPageSearchReady = false
         removeDelegate()
         loadCompletionHandler = completionHandler
         self.wkWebView = webView
@@ -140,7 +168,7 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         webView.allowsLinkPreview = false
         webView.allowsBackForwardNavigationGestures = false
         webView.navigationDelegate = self
-        webView.loadHTMLString(html, baseURL: baseURL)
+        contentNavigation = webView.loadHTMLString(html, baseURL: baseURL)
     }
     
     public func applyFromNovelSpeakerString(webView:CustomWKWebView, content: String, foregroundColor: UIColor, backgroundColor: UIColor, font:UIFont?, viewType:RealmDisplaySetting.ViewType?, lineSpacingDisplayValue: CGFloat?, baseURL: URL?, siteInfoArray:[StorySiteInfo] = [], completionHandler:(() -> Void)?){
@@ -149,13 +177,14 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     }
     
     public func loadUrl(webView:CustomWKWebView, request:URLRequest, siteInfoArray:[StorySiteInfo] = [], completionHandler:(() -> Void)?){
+        pageSearchDocumentGeneration &+= 1; isPageSearchReady = false
         removeDelegate()
         loadCompletionHandler = completionHandler
         self.wkWebView = webView
         self.siteInfoArray = siteInfoArray
         self.allowUrl = request.url
         webView.navigationDelegate = self
-        webView.load(request)
+        contentNavigation = webView.load(request)
     }
     
     func loadInjectScript() -> String? {
@@ -174,8 +203,17 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         return .cancel
     }
     
+    // Same-URL site reloads are also new documents, not only app-initiated chapter loads.
+    func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        guard webView === wkWebView, navigation !== contentNavigation else { return }
+        contentNavigation = navigation
+        pageSearchDocumentGeneration &+= 1; isPageSearchReady = false
+        pageSearchDocumentWillChange?()
+    }
+
     // WKWebView の読み込み完了ハンドラ
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        guard navigation === contentNavigation else { return }
         if webView.canBecomeFirstResponder {
             print("can become first responder")
             webView.becomeFirstResponder()
@@ -192,7 +230,10 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         let jsFunctions = loadInjectScript() ?? "";
         let jsString = jsFunctions.replacingOccurrences(of: "var elementArray = CreateElementArray();", with: "var elementArray = CreateElementArray(\(siteInfoJSONString));")
         // JavaScript関数群を色々注入しておく
-        evaluateJsToString(jsString: jsString) { (result) in
+        let generation = pageSearchDocumentGeneration
+        evaluateJsToString(jsString: jsString) { [weak self] result in
+            guard let self, self.pageSearchDocumentGeneration == generation else { return }
+            self.isPageSearchReady = result != nil
             if let completionHandler = self.loadCompletionHandler {
                 completionHandler()
             }

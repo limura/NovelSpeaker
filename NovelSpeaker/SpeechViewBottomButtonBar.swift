@@ -23,6 +23,19 @@ class SpeechViewBottomButtonBar: UIView {
     // 今 stackView に並べているボタンの数(「…」を含む)。
     // 同じ数になる限り並べ直さない(layoutSubviews から呼ばれるのでループさせないため)。
     private var appliedVisibleButtonCount:Int = -1
+    private struct OverflowSource {
+        let button: UIButton
+        let identifier: UIAction.Identifier
+    }
+    private struct OverflowPresentation: Equatable {
+        let title: String
+        let image: UIImage?
+        let enabled: Bool
+        let selected: Bool
+    }
+    private var overflowButton: UIButton?
+    private var overflowSources: [OverflowSource] = []
+    private var overflowPresentation: [OverflowPresentation] = []
     // ボタン1個の幅。createSpeechViewButtonArray(buttonSize: 28) と合わせてある。
     private let buttonWidth:CGFloat = 28
 
@@ -78,9 +91,9 @@ class SpeechViewBottomButtonBar: UIView {
         applyButtonsForCurrentWidth()
     }
 
-    // Rebuild only overflow snapshots from their actual source buttons, not the reader.
+    // Playback/upper-toolbar updates can arrive during the same touch.
+    // Keep the mounted controls when only their presentation may have changed.
     func refreshStateMenus() {
-        appliedVisibleButtonCount = -1
         applyButtonsForCurrentWidth()
     }
 
@@ -109,10 +122,16 @@ class SpeechViewBottomButtonBar: UIView {
     private func applyButtonsForCurrentWidth() {
         if allButtons.isEmpty { return }
         let visibleCount = min(allButtons.count, maxVisibleButtonCount())
-        if visibleCount == appliedVisibleButtonCount { return }
+        let spacing = CGFloat(NovelSpeakerUtility.GetBarButtonItemSpacing())
+        if stackView.spacing != spacing { stackView.spacing = spacing }
+        if visibleCount == appliedVisibleButtonCount {
+            updateOverflowMenuIfNeeded()
+            return
+        }
         appliedVisibleButtonCount = visibleCount
-
-        stackView.spacing = CGFloat(NovelSpeakerUtility.GetBarButtonItemSpacing())
+        overflowButton = nil
+        overflowSources.removeAll()
+        overflowPresentation.removeAll()
         for view in stackView.arrangedSubviews {
             stackView.removeArrangedSubview(view)
             view.removeFromSuperview()
@@ -129,31 +148,49 @@ class SpeechViewBottomButtonBar: UIView {
         let capacityForOthers = visibleCount - 2
         let keptOthers = capacityForOthers > 0 ? Array(others.suffix(capacityForOthers)) : []
         let overflowButtons = Array(others.prefix(others.count - keptOthers.count))
-        stackView.addArrangedSubview(createMoreButton(overflowButtons: overflowButtons))
+        overflowSources = overflowButtons.map { button in
+            let id: String
+            switch button.accessibilityIdentifier {
+            case "ReaderAudioColorsBottomToggle": id = "reader.audioColors"
+            case "ReaderGenerationBottom": id = "reader.generation"
+            case let value?: id = value
+            case nil: id = UUID().uuidString
+            }
+            return OverflowSource(button: button, identifier: UIAction.Identifier(id))
+        }
+        let more = createMoreButton()
+        overflowButton = more
+        updateOverflowMenuIfNeeded()
+        stackView.addArrangedSubview(more)
         for button in keptOthers + [lastButton] {
             stackView.addArrangedSubview(button)
         }
     }
 
-    private func createMoreButton(overflowButtons:[UIButton]) -> UIButton {
-        let actions = overflowButtons.map { button -> UIAction in
-            let action = UIAction(title: button.accessibilityLabel ?? "",
-                                  image: button.image(for: .normal),
-                                  identifier: UIAction.Identifier(button.accessibilityIdentifier == "ReaderAudioColorsBottomToggle" ? "reader.audioColors" : button.accessibilityIdentifier == "ReaderGenerationBottom" ? "reader.generation" : button.accessibilityIdentifier ?? UUID().uuidString),
-                                  state: button.accessibilityTraits.contains(.selected) ? .on : .off) { _ in
-                button.sendActions(for: .touchUpInside)
-            }
-            // 発話中でないと押せないボタン(少し戻す/少し進める)は、メニュー側でも押せないようにしておく
-            if button.isEnabled == false {
-                action.attributes = .disabled
-            }
-            return action
+    private func updateOverflowMenuIfNeeded() {
+        guard let overflowButton else { return }
+        let current = overflowSources.map { source in
+            let button = source.button
+            return OverflowPresentation(title: button.accessibilityLabel ?? "", image: button.image(for: .normal),
+                                        enabled: button.isEnabled, selected: button.accessibilityTraits.contains(.selected))
         }
+        guard current != overflowPresentation else { return }
+        overflowPresentation = current
+        let actions = zip(overflowSources, current).map { source, state in
+            UIAction(title: state.title, image: state.image, identifier: source.identifier,
+                     attributes: state.enabled ? [] : [.disabled], state: state.selected ? .on : .off) { _ in
+                source.button.sendActions(for: .touchUpInside)
+            }
+        }
+        overflowButton.menu = UIMenu(children: actions)
+    }
+
+    private func createMoreButton() -> UIButton {
         let moreButton = UIButton(type: .system)
         moreButton.setImage(UIImage(systemName: "ellipsis"), for: .normal)
-        moreButton.menu = UIMenu(children: actions)
         moreButton.showsMenuAsPrimaryAction = true
         moreButton.accessibilityLabel = NSLocalizedString("SpeechViewController_moreButton_AccessibilityLabel", comment: "隠れたメニュー項目を表示する")
+        moreButton.accessibilityIdentifier = "ReaderBottomOverflow"
         // 他のボタンと同じ幅にしておく(でないと「…」だけ intrinsic 幅になり幅の見積もりとズレる)
         moreButton.translatesAutoresizingMaskIntoConstraints = false
         let widthConstraint = moreButton.widthAnchor.constraint(equalToConstant: buttonWidth)

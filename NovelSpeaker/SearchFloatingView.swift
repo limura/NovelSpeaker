@@ -16,6 +16,17 @@ class SearchFloatingView: UIView, UITextFieldDelegate {
     var leftButtonClickHandler:((String?)->Void)? = nil
     var rightButtonClickHandler:((String?)->Void)? = nil
     var isDeletedHandler:(()->Void)? = nil
+    var searchTextDidChangeHandler: (() -> Void)?
+    let resultLabel = UILabel()
+    private var compactHeight: NSLayoutConstraint?
+    private var resultBottom: NSLayoutConstraint?
+    func setResultStatus(_ text: String?) {
+        resultLabel.text = text; resultLabel.isHidden = text == nil
+        resultBottom?.isActive = false
+        compactHeight?.isActive = text == nil; resultBottom?.isActive = text != nil
+    }
+    @objc private func searchTextChanged() { searchTextDidChangeHandler?() }
+
     
     @objc public static func generate(parentView:UIView, firstText:String, leftButtonClickHandler:((String?)->Void)?, rightButtonClickHandler:((String?)->Void)?, isDeletedHandler:(()->Void)?) -> SearchFloatingView? {
         guard let leftButtonImage = UIImage(systemName: "arrowtriangle.left"), let rightButtonImage = UIImage(systemName: "arrowtriangle.right"), let closeButtonImage = UIImage(systemName: "xmark") else {
@@ -34,6 +45,21 @@ class SearchFloatingView: UIView, UITextFieldDelegate {
         view.addSubview(leftButton)
         view.addSubview(rightButton)
         view.addSubview(closeButton)
+        view.addSubview(view.resultLabel)
+        view.resultLabel.translatesAutoresizingMaskIntoConstraints = false
+        view.resultLabel.numberOfLines = 0
+        view.resultLabel.font = UIFont.preferredFont(forTextStyle: .caption1)
+        view.resultLabel.adjustsFontForContentSizeCategory = true
+        view.resultLabel.textColor = .label
+        view.resultLabel.isHidden = true
+        view.resultLabel.accessibilityIdentifier = "PageSearchStatus"
+        NSLayoutConstraint.activate([
+            view.resultLabel.topAnchor.constraint(equalTo: searchTextField.bottomAnchor, constant: 4),
+            view.resultLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            view.resultLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+        ])
+        view.resultBottom = view.bottomAnchor.constraint(equalTo: view.resultLabel.bottomAnchor, constant: 8)
+
         
         view.translatesAutoresizingMaskIntoConstraints = false
         searchTextField.translatesAutoresizingMaskIntoConstraints = false
@@ -74,6 +100,12 @@ class SearchFloatingView: UIView, UITextFieldDelegate {
 
         view.leftButton = leftButton
         view.rightButton = rightButton
+        view.closeButton = closeButton
+        searchTextField.accessibilityIdentifier = "PageSearchField"
+        leftButton.accessibilityIdentifier = "PageSearchPrevious"
+        rightButton.accessibilityIdentifier = "PageSearchNext"
+        closeButton.accessibilityIdentifier = "PageSearchClose"
+        searchTextField.addTarget(view, action: #selector(searchTextChanged), for: .editingChanged)
         view.leftButtonClickHandler = leftButtonClickHandler
         view.rightButtonClickHandler = rightButtonClickHandler
         view.isDeletedHandler = isDeletedHandler
@@ -83,12 +115,13 @@ class SearchFloatingView: UIView, UITextFieldDelegate {
         view.layer.shadowOffset = CGSize(width: 5, height: 5)
         view.layer.shadowOpacity = 0.7
         view.layer.shadowRadius = 5
-        view.backgroundColor = UIColor.white
+        view.backgroundColor = UIColor.systemBackground
         
         view.topAnchor.constraint(equalTo: parentView.safeAreaLayoutGuide.topAnchor, constant: 0).isActive = true
         view.leftAnchor.constraint(equalTo: parentView.leftAnchor, constant: 8).isActive = true
         view.rightAnchor.constraint(equalTo: parentView.rightAnchor, constant: -8).isActive = true
-        view.heightAnchor.constraint(equalTo: searchTextField.heightAnchor, constant: 8*2).isActive = true
+        view.compactHeight = view.heightAnchor.constraint(equalTo: searchTextField.heightAnchor, constant: 8*2)
+        view.compactHeight?.isActive = true
         
         parentView.bringSubviewToFront(view)
         searchTextField.becomeFirstResponder()

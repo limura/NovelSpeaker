@@ -430,6 +430,54 @@ enum IrodoriVoiceRegistrationUITestFixture {
                 try! realm.write {RealmGlobalState.GetInstanceWith(realm:realm)!.defaultSpeakerID=otherID}
             })
         }
+        if args.contains("-WebPageSearchTesting") {
+            final class SearchReader: WebSpeechViewController {
+                var overflowTop = false, overflowBottom = false, vertical = false
+                var configured = false
+                override func viewDidLoad() {
+                    view.backgroundColor = .systemBackground
+                    let web = CustomWKWebView(frame: .zero); textWebView = web
+                    webSpeechTool.pageSearchDocumentWillChange = { [weak self] in self?.clearSearchView() }
+                    view.addSubview(web); web.translatesAutoresizingMaskIntoConstraints = false
+                    let chapter = UIButton(type: .system); chapter.setTitle("Fixture chapter", for: .normal)
+                    chapter.accessibilityIdentifier = "PageSearchFixtureChapter"
+                    chapter.addAction(UIAction { [weak self] _ in self?.loadFixture(changed: true) }, for: .touchUpInside)
+                    view.addSubview(chapter); chapter.translatesAutoresizingMaskIntoConstraints = false
+                    NSLayoutConstraint.activate([
+                        web.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor), web.leadingAnchor.constraint(equalTo: view.leadingAnchor), web.trailingAnchor.constraint(equalTo: view.trailingAnchor), web.bottomAnchor.constraint(equalTo: chapter.topAnchor, constant: -55),
+                        chapter.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor), chapter.centerXAnchor.constraint(equalTo: view.centerXAnchor), chapter.heightAnchor.constraint(equalToConstant: 44)
+                    ])
+                    let bar = SpeechViewBottomButtonBar(); view.addSubview(bar); bottomButtonBar = bar
+                    let types: [SpeechViewButtonTypes] = overflowBottom ? [.searchByText] + Array(repeating: .detail, count: 12) + [.speechStop] : [.searchByText, .speechStop]
+                    bar.setButtons(createSpeechViewButtonArray(novelID: "search-fixture", novelType: .UserCreated, aliveButtonSettings: types.map { SpeechViewButtonSetting(type: $0, isOn: true) }, buttonSize: 28, isForBottomBar: true))
+                    NSLayoutConstraint.activate([bar.centerXAnchor.constraint(equalTo: view.centerXAnchor), bar.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 8), bar.trailingAnchor.constraint(lessThanOrEqualTo: view.trailingAnchor, constant: -8), bar.bottomAnchor.constraint(equalTo: chapter.topAnchor, constant: -4)])
+                    loadFixture(changed: false)
+                }
+                func loadFixture(changed: Bool) {
+                    clearSearchView(); title = "Loading fixture"
+                    let text = changed ? "New chapter only." : "First needle. A |花婿(はなむこ) and 😀.\n" + String(repeating: "Filler text. ", count: 120) + "Second needle."
+                    webSpeechTool.applyFromNovelSpeakerString(webView: textWebView!, content: text, foregroundColor: .label, backgroundColor: .systemBackground, font: .systemFont(ofSize: 20), viewType: vertical ? .webViewVertical : .webViewHorizontal, lineSpacingDisplayValue: 4, baseURL: nil) { [weak self] in self?.title = changed ? "New chapter ready" : "Search ready" }
+                }
+                override func viewWillAppear(_ animated: Bool) {}
+                override func viewWillDisappear(_ animated: Bool) { clearSearchView() }
+                override func viewDidDisappear(_ animated: Bool) { clearSearchView() }
+                override func viewDidLayoutSubviews() {
+                    if configured { forceUpdateUpperButtons(); scheduleUpperButtonTrim() }
+                }
+                override func forceUpdateUpperButtons() {
+                    let types: [SpeechViewButtonTypes] = overflowTop ? [.searchByText] + Array(repeating: .detail, count: 12) + [.speechStop] : [.searchByText, .speechStop]
+                    assignUpperButtons(novelID: "search-fixture", novelType: .UserCreated, aliveButtonSettings: types.map { SpeechViewButtonSetting(type: $0, isOn: true) })
+                }
+                override func assignBottomButtons() {}
+                override func viewDidAppear(_ animated: Bool) {
+                    guard !configured else { return }; configured = true
+                    let types: [SpeechViewButtonTypes] = overflowTop ? [.searchByText] + Array(repeating: .detail, count: 12) + [.speechStop] : [.searchByText, .speechStop]
+                    assignUpperButtons(novelID: "search-fixture", novelType: .UserCreated, aliveButtonSettings: types.map { SpeechViewButtonSetting(type: $0, isOn: true) })
+                }
+            }
+            let reader = SearchReader(); reader.overflowTop = args.contains("-WebSearchTopOverflow"); reader.overflowBottom = args.contains("-WebSearchBottomOverflow"); reader.vertical = args.contains("-WebSearchVertical")
+            return UINavigationController(rootViewController: reader)
+        }
         if args.contains("-ReaderAudioColorsTesting") {
             final class ColorReader: SpeechViewController {
                 var cleanup: (() -> Void)?

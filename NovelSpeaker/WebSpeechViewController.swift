@@ -19,7 +19,6 @@ import Eureka
  - 読む部分を全画面表示にする
    - 表示に関する設定項目をまとめた物がダイアログ的に表示できると良いかもしれん
  - ダークモード・ライトモードの切り替えに追従できてないかも？(traitCollectionDidChange 辺りを確認しよう)
- - 「このページ内で検索」の機能が未実装
  */
 
 class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserverResetDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
@@ -108,6 +107,10 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     
     var searchView:SearchFloatingView? = nil
     var searchTextCache = ""
+    var pageSearchSession: String?
+    var pageSearchBegan = false
+    var pageSearchSerial: UInt64 = 0
+
 
     let myScriptNamespace = "NovelSpeaker_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
     
@@ -160,6 +163,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
 
         let webView = WebSpeechViewController.createWkWebViewWithUserContentController(handler:self, myScriptNamespace:myScriptNamespace)
         self.textWebView = webView
+        webSpeechTool.pageSearchDocumentWillChange = { [weak self] in self?.clearSearchView() }
         createUIComponents(webView: webView)
         RestartObservers()
         RealmUtil.RealmBlock { realm in
@@ -747,6 +751,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     }
 
     func loadStoryWithoutStorySpeakerWith(story:Story, overrideLocation:Int? = nil, scrollRatio: Double? = nil) {
+        NiftyUtility.DispatchSyncMainQueue { self.clearSearchView() }
         guard let webView = self.textWebView else { return }
         RealmUtil.RealmBlock { realm in
             guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: story.novelID) else { return }
@@ -1254,15 +1259,14 @@ body.NovelSpeakerBody {
                     accessibilityLabel: NSLocalizedString("SpeechViewController_SearchButton_AccessibilityLabel", comment: "検索")
                 )
                 barButtonArray.append(button)
-                /*
             case .searchByText:
                 let button = createBarButtonItem(
                     image: UIImage(systemName: "doc.text.magnifyingglass"),
                     action: #selector(self.searchByTextButtonClicked(_:)),
                     accessibilityLabel: NSLocalizedString("SpeechViewController_SearchByTextButton_AccessibilityLabel", comment: "ページ内を検索")
                 )
+                button.accessibilityIdentifier = isForBottomBar ? "PageSearchBottomToggle" : "PageSearchToggle"
                 barButtonArray.append(button)
-                 */
             case .edit:
                 let button = createBarButtonItem(
                     image: UIImage(systemName: "pencil"),
@@ -1667,100 +1671,68 @@ body.NovelSpeakerBody {
         }
     }
 
-    func clearSearchView(){
-        if let searchView = self.searchView {
-            self.searchView = nil
-            DispatchQueue.main.async {
-                searchView.removeFromSuperview()
-            }
-        }
+    func clearSearchView() {
+        searchTextCache = searchView?.searchTextField.text ?? searchTextCache
+        pageSearchSerial &+= 1
+        let session = pageSearchSession
+        pageSearchSession = nil; pageSearchBegan = false
+        searchView?.searchTextField.resignFirstResponder()
+        searchView?.removeFromSuperview(); searchView = nil
+        if let session { webSpeechTool.pageSearch("end", session: session) }
     }
-    
+
+    private func beginPageSearchIfReady() {
+        guard !pageSearchBegan, let session = pageSearchSession, webSpeechTool.isPageSearchReady else { return }
+        pageSearchBegan = true
+        webSpeechTool.pageSearch("begin", session: session)
+    }
+
     func searchResultAnnounceIfVoiceOverEnabled(foundString:String){
         guard UIAccessibility.isVoiceOverRunning == true else { return }
         let announceString = String(format: NSLocalizedString("SpeechViewController_SearchByText_Found_Announce_to_VoiceOverUser_Formated", comment: "%@"), foundString)
         StorySpeaker.shared.AnnounceSpeech(text: announceString)
     }
     
-    func prevSearchByText(searchString:String){
-        let searchStringCount = searchString.unicodeScalars.count
-        self.webSpeechTool.getSelectedLocation { location in
-            let targetText:String
-            if let targetLocation = location, targetLocation > 0 {
-                targetText = self.webViewDisplayWholeText?.NiftySubstring(from: 0, to: targetLocation - 1) ?? ""
-            }else{
-                targetText = ""
-            }
-            guard let nextRange = targetText.range(of: searchString, options: .backwards) else {
-                DispatchQueue.main.async {
-                    NiftyUtility.EasyDialogMessageDialog(viewController: self, message: NSLocalizedString("SpeechViewController_SearchByText_NotFound", comment: "ページ内に検索文字列を発見できませんでした。"))
-                }
-                return
-            }
-            let targetLocation = max((targetText.distance(from: targetText.startIndex, to: nextRange.lowerBound) as Int), 0)
-            self.webSpeechTool.highlightSpeechLocation(location: targetLocation, length: searchStringCount) {
-                self.webSpeechTool.scrollToIndex(location: targetLocation, length: 1, scrollRatio: 0.3)
-            }
+    func prevSearchByText(searchString: String) { searchPage(searchString, direction: -1) }
+    func nextSearchByText(searchString: String) { searchPage(searchString, direction: 1) }
 
-            if let foundString = self.webViewDisplayWholeText?.NiftySubstring(from: targetLocation, to: targetLocation + min(searchStringCount + 20, 30)) {
-                self.searchResultAnnounceIfVoiceOverEnabled(foundString: foundString)
+    private func searchPage(_ query: String, direction: Int) {
+        guard let session = pageSearchSession, let panel = searchView else { return }
+        searchTextCache = query; pageSearchSerial &+= 1
+        let serial = pageSearchSerial
+        beginPageSearchIfReady()
+        webSpeechTool.pageSearch("search", session: session, query: query, direction: direction) { [weak self, weak panel] result in
+            guard let self, let panel, self.pageSearchSession == session,
+                  self.pageSearchSerial == serial, self.searchView === panel else { return }
+            guard let result else {
+                panel.setResultStatus(NSLocalizedString("PageSearch_NotReady", comment: "")); return
             }
+            if query.isEmpty { panel.setResultStatus(nil); return }
+            var status = String(format: NSLocalizedString("PageSearch_ResultCount", comment: ""), result.position, result.count)
+            if result.count == 0 || result.edge { status += "\n" + NSLocalizedString("SpeechViewController_SearchByText_NotFound", comment: "") }
+            panel.setResultStatus(status)
+            if result.position > 0 && !result.edge { self.searchResultAnnounceIfVoiceOverEnabled(foundString: query) }
         }
     }
-    func nextSearchByText(searchString:String){
-        print("nextSearchByText in.")
-        let searchStringCount = searchString.unicodeScalars.count
-        guard let currentText = self.webViewDisplayWholeText else { return }
-        print("currentText.count: \(currentText.count)")
-        self.webSpeechTool.getSelectedLocation { location in
-            print("self.webSpeechTool.getSelectedLocation: \(location)")
-            let targetText:String, currentLocation:Int
-            if location != nil && currentText.unicodeScalars.count > location ?? 0 {
-                currentLocation = location!
-                targetText = currentText.NiftySubstring(from: currentLocation, to: currentText.unicodeScalars.count)
-            }else{
-                currentLocation = 0
-                targetText = currentText
-            }
-            guard let nextRange = targetText.range(of: searchString) else {
-                DispatchQueue.main.async {
-                    NiftyUtility.EasyDialogMessageDialog(viewController: self, message: NSLocalizedString("SpeechViewController_SearchByText_NotFound", comment: "ページ内に検索文字列を発見できませんでした。"))
-                }
-                return
-            }
-            print("nextRange: \(nextRange)")
-            let targetLocation = (targetText.distance(from: targetText.startIndex, to: nextRange.lowerBound) as Int) + currentLocation
-            print("targetLocation: \(targetLocation)")
-            self.webSpeechTool.highlightSpeechLocation(location: targetLocation, length: searchStringCount) {
-                self.webSpeechTool.scrollToIndex(location: targetLocation, length: 1, scrollRatio: 0.3)
-            }
 
-            if let foundString = self.webViewDisplayWholeText?.NiftySubstring(from: targetLocation, to: targetLocation + min(searchStringCount + 20, 30)) {
-                self.searchResultAnnounceIfVoiceOverEnabled(foundString: foundString)
-            }
-        }
-    }
-    
     @objc func searchByTextButtonClicked(_ sender: UIBarButtonItem) {
-        if self.searchView != nil {
-            clearSearchView()
-            return
-        }
+        if searchView != nil { clearSearchView(); return }
         if StorySpeaker.shared.isPlayng {
-            RealmUtil.RealmBlock { realm in
-                StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession:true)
-            }
+            RealmUtil.RealmBlock { realm in StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession: true) }
         }
-        guard let topLevelViewController = self.parent?.parent else { return }
-        self.searchView = SearchFloatingView.generate(parentView: topLevelViewController.view, firstText: searchTextCache, leftButtonClickHandler: { searchString in
-            guard let searchString = searchString else { return }
-            self.prevSearchByText(searchString: searchString)
-        }, rightButtonClickHandler: { searchString in
-            guard let searchString = searchString else { return }
-            self.nextSearchByText(searchString: searchString)
-        }, isDeletedHandler: {
-            self.searchView = nil
-        })
+        pageSearchSession = UUID().uuidString; pageSearchBegan = false
+        beginPageSearchIfReady()
+        let parentView = parent?.parent?.view ?? navigationController?.view ?? view!
+        searchView = SearchFloatingView.generate(parentView: parentView, firstText: searchTextCache,
+            leftButtonClickHandler: { [weak self] query in self?.prevSearchByText(searchString: query ?? "") },
+            rightButtonClickHandler: { [weak self] query in self?.nextSearchByText(searchString: query ?? "") },
+            isDeletedHandler: { [weak self] in self?.clearSearchView() })
+        searchView?.searchTextDidChangeHandler = { [weak self] in
+            guard let self, let session = self.pageSearchSession else { return }
+            self.pageSearchSerial &+= 1
+            self.webSpeechTool.pageSearch("clear", session: session)
+            self.searchView?.setResultStatus(nil)
+        }
     }
 
     @objc func shareButtonClicked(_ sender: UIBarButtonItem) {
@@ -2085,11 +2057,12 @@ body.NovelSpeakerBody {
         self.bottomSkipBackwardButton?.isEnabled = playing
         self.bottomSkipForwardButton?.isEnabled = playing
         self.bottomButtonBar?.refreshStateMenus()
-        if playing { self.clearSearchView(); self.removeCustomUIMenu() } else { self.setCustomUIMenu() }
+        if playing { self.removeCustomUIMenu() } else { self.setCustomUIMenu() }
     }
     func storySpeakerStartSpeechEvent(storyID:String) { syncReaderPlaybackControls() }
     func storySpeakerStopSpeechEvent(storyID:String) { syncReaderPlaybackControls() }
     func storySpeakerUpdateReadingPoint(storyID:String, range:NSRange) {
+        guard pageSearchSession == nil else { return }
         //print("storySpeakerUpdateReadingPoint(range: \(range.location), \(range.length))")
         let location:Int
         if self.isNeedCollectDisplayLocation, let webViewWholeText = self.webViewDisplayWholeText, let speakerWholeText = self.speakerDisplayWholeText, webViewWholeText.count != speakerWholeText.count, speakerWholeText.count > 0 {

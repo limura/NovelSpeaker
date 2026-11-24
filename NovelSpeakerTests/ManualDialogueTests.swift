@@ -1862,6 +1862,272 @@ extension ManualDialogueTests {
     }
 }
 
+extension ManualDialogueTests {
+    @MainActor private func searchFixture(_ html: String, site: [StorySiteInfo] = []) async -> (CustomWKWebView, WebSpeechViewTool, UIWindow) {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 600))
+        let host = UIViewController(); window.rootViewController = host; window.makeKeyAndVisible()
+        let web = CustomWKWebView(frame: host.view.bounds); host.view.addSubview(web)
+        let tool = WebSpeechViewTool(), ready = expectation(description: "search DOM ready")
+        tool.applyFromHtmlString(webView: web, html: html, baseURL: nil, siteInfoArray: site) { ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 15)
+        XCTAssertTrue(tool.isPageSearchReady)
+        return (web, tool, window)
+    }
+    @MainActor private func search(_ tool: WebSpeechViewTool, _ action: String, _ session: String = "fixture", _ query: String = "", _ direction: Int = 1) async -> WebSpeechViewTool.PageSearchResult? {
+        await withCheckedContinuation { continuation in tool.pageSearch(action, session: session, query: query, direction: direction) { continuation.resume(returning: $0) } }
+    }
+    @MainActor func testWebPageSearchDOMRangesRubyEmojiTagsAndLiteralInput() async throws {
+        let html = "<html><body class='NovelSpeakerBody'><p>abc<b>def</b>😀<ruby>花婿<rt>はなむこ</rt></ruby>として</p><p>行<br>次</p><p>&lt;.*&gt; '\" \\</p><script>window.injected=0;</script></body></html>"
+        let (web, tool, window) = await searchFixture(html); defer { window.isHidden = true }
+        _ = await search(tool, "begin")
+        for query in ["cde", "😀", "花婿として", "はなむこ", "行\n次", "<.*>", "'\" \\"] {
+            let value = await search(tool, "search", "fixture", query)
+            XCTAssertEqual(value?.count, 1, query); XCTAssertEqual(value?.position, 1, query)
+        }
+        let injected = await search(tool, "search", "fixture", "\");window.injected=99;//")
+        XCTAssertEqual(injected?.count, 0)
+        let flag = try await web.evaluateJavaScript("window.injected") as? Int; XCTAssertEqual(flag, 0)
+        let count = try await web.evaluateJavaScript("document.querySelectorAll('ruby').length") as? Int; XCTAssertEqual(count, 1)
+    }
+    @MainActor func testWebPageSearchCountsNavigationEmptyEdgesAndMutation() async throws {
+        let (web, tool, window) = await searchFixture("<html><body><p id='content'>hit x hit x hit</p></body></html>"); defer { window.isHidden = true }
+        _ = await search(tool, "begin")
+        let first = await search(tool, "search", "fixture", "hit"); XCTAssertEqual(first?.count, 3); XCTAssertEqual(first?.position, 1)
+        let next = await search(tool, "search", "fixture", "hit"); XCTAssertEqual(next?.position, 2)
+        let back = await search(tool, "search", "fixture", "hit", -1); XCTAssertEqual(back?.position, 1)
+        let edge = await search(tool, "search", "fixture", "hit", -1); XCTAssertEqual(edge?.edge, true); XCTAssertEqual(edge?.position, 1)
+        let empty = await search(tool, "search", "fixture", ""); XCTAssertEqual(empty?.count, 0)
+        _ = try await web.evaluateJavaScript("document.querySelector('#content').firstChild.data='hit hit'; 'OK'")
+        let changed = await search(tool, "search", "fixture", "hit"); XCTAssertEqual(changed?.count, 2)
+        let absent = await search(tool, "search", "fixture", "none"); XCTAssertEqual(absent?.count, 0)
+        _ = try await web.evaluateJavaScript("var t=document.createElement('b'); t.textContent='added'; document.querySelector('#content').appendChild(t); 'OK'")
+        let added = await search(tool, "search", "fixture", "added"); XCTAssertEqual(added?.count, 1)
+
+    }
+    @MainActor func testWebPageSearchOriginalXPathSelectionAndScrollRestore() async throws {
+        let site = StorySiteInfo(id: "fixture", name: "fixture", pageElementV2: "//*[@id='content']", url: ".*", title: "//title", subtitle: nil, firstPageLink: nil, nextLink: nil, tag: nil, author: nil, isNeedHeadless: nil, injectStyle: nil, nextButton: nil, firstPageButton: nil, waitSecondInHeadless: nil, forceClickButton: nil, resourceUrl: nil, overrideUserAgent: nil, forceErrorMessageAndElement: nil, scrollTo: nil, isNeedWhitespaceSplitForTag: nil)
+        let (web, tool, window) = await searchFixture("<html><body><aside>hit outside</aside><article id='content'><p id='anchor'>start</p><div style='height:2500px'></div><p>hit <b>target</b></p></article></body></html>", site: [site]); defer { window.isHidden = true }
+        _ = try await web.evaluateJavaScript("var n=document.querySelector('#anchor').firstChild; var r=document.createRange(); r.setStart(n,0);r.setEnd(n,2);getSelection().removeAllRanges();getSelection().addRange(r);window.scrollTo(0,200);'OK'")
+        // The raw document has no viewport meta tag; wait for its native
+        // viewport to settle, but still require the original exact offset.
+        try await Task.sleep(nanoseconds: 80_000_000)
+        let before = try await web.evaluateJavaScript("window.scrollY") as? Double ?? 0
+        XCTAssertEqual(before, 200, accuracy: 1)
+        _ = await search(tool, "begin")
+        let hit = await search(tool, "search", "fixture", "hit target"); XCTAssertEqual(hit?.count, 1)
+        let offset = try await web.evaluateJavaScript("window.scrollY") as? Double ?? 0; XCTAssertGreaterThan(offset, before + 100)
+        _ = try await web.evaluateJavaScript("HighlightFromIndex(0,1); 'OK'")
+        let unchanged = try await web.evaluateJavaScript("getSelection().toString()") as? String; XCTAssertEqual(unchanged, "st")
+        _ = await search(tool, "end")
+        var restored = try await web.evaluateJavaScript("window.scrollY") as? Double ?? 0
+        let restoreDeadline = ProcessInfo.processInfo.systemUptime + 1
+        while abs(restored - before) > 1 && ProcessInfo.processInfo.systemUptime < restoreDeadline {
+            try await Task.sleep(nanoseconds: 16_000_000)
+            restored = try await web.evaluateJavaScript("window.scrollY") as? Double ?? 0
+        }
+        XCTAssertEqual(restored, before, accuracy: 1)
+        let overlays = try await web.evaluateJavaScript("document.querySelectorAll('[data-novelspeaker-page-search]').length") as? Int; XCTAssertEqual(overlays, 0)
+    }
+    @MainActor func testWebPageSearchVerticalAndSessionIsolation() async throws {
+        let (web, tool, window) = await searchFixture("<html style='writing-mode:vertical-rl'><body><p style='height:150px'>" + String(repeating: "本文。", count: 600) + "終点</p></body></html>"); defer { window.isHidden = true }
+        _ = await search(tool, "begin", "old")
+        _ = await search(tool, "begin", "new")
+        let stale = await search(tool, "search", "old", "本文"); XCTAssertNil(stale)
+        _ = await search(tool, "end", "old")
+        let found = await search(tool, "search", "new", "終点"); XCTAssertEqual(found?.count, 1)
+        let aligned = try await pageSearchMarksAlignWithEndSentinel(web)
+        XCTAssertTrue(aligned, "Vertical document's active Range must get the aligned highlight")
+        let ready = expectation(description: "replacement document")
+        tool.applyFromHtmlString(webView: web, html: "<html><body>new chapter</body></html>", baseURL: nil) { ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 15)
+        let previous = await search(tool, "search", "new", "終点"); XCTAssertNil(previous)
+    }
+    @MainActor func testPageSearchFloatingPanelAndNativeSearchRegression() throws {
+        final class Native: SpeechViewController {
+            override func textViewScrollTo(readLocation: Int) {}
+            override func searchResultAnnounceIfVoiceOverEnabled(foundString: String) {}
+        }
+        let native = Native(), text = UITextView(); text.text = "a hit b hit c"; native.textView = text; text.selectedRange = NSRange(location: 0, length: 0)
+        native.nextSearchByText(searchString: "hit"); XCTAssertEqual(text.selectedRange, NSRange(location: 2, length: 3))
+        native.nextSearchByText(searchString: "hit"); XCTAssertEqual(text.selectedRange, NSRange(location: 8, length: 3))
+        native.prevSearchByText(searchString: "hit"); XCTAssertEqual(text.selectedRange, NSRange(location: 2, length: 3))
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 320, height: 568))
+        var next: String?, closed = false
+        let panel = try XCTUnwrap(SearchFloatingView.generate(parentView: host, firstText: "hit", leftButtonClickHandler: nil, rightButtonClickHandler: { next = $0 }, isDeletedHandler: { closed = true }))
+        panel.setResultStatus("1 / 2"); host.layoutIfNeeded()
+        XCTAssertFalse(panel.resultLabel.isHidden); XCTAssertGreaterThan(panel.searchTextField.frame.width, 40)
+        panel.rightButton?.sendActions(for: .touchUpInside); XCTAssertEqual(next, "hit")
+        panel.closeButton?.sendActions(for: .touchUpInside); XCTAssertTrue(closed); XCTAssertNil(panel.superview)
+        for bottom in [false, true] {
+            let web = WebSpeechViewController()
+            let buttons = web.createSpeechViewButtonArray(novelID: "fixture", novelType: .UserCreated, aliveButtonSettings: [SpeechViewButtonSetting(type: .searchByText, isOn: true)], buttonSize: 28, isForBottomBar: bottom)
+            XCTAssertEqual(buttons.count, 1); XCTAssertEqual(buttons[0].actions(forTarget: web, forControlEvent: .touchUpInside), ["searchByTextButtonClicked:"])
+        }
+    }
+}
+
+extension ManualDialogueTests {
+    @MainActor private func pageSearchMarksAlignWithEndSentinel(_ web: CustomWKWebView) async throws -> Bool {
+        // Rendering is asynchronous to WKWebView's scroll and layer updates. Require
+        // the actual target Range and its overlay to align, not just any visible mark.
+        let alignment = """
+        (() => {
+          const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+          let node, expected;
+          while (node = walker.nextNode()) {
+            const start = node.data.indexOf("終点"); if(start < 0) continue;
+            const range=document.createRange(); range.setStart(node,start); range.setEnd(node,start+2);
+            expected=[...range.getClientRects()].filter(r=>r.width&&r.height); break;
+          }
+          const marks=[...document.querySelectorAll('[data-novelspeaker-page-search] span')].map(x=>x.getBoundingClientRect());
+          const view=window.visualViewport;
+          const x=view?.offsetLeft||0, y=view?.offsetTop||0, width=view?.width||innerWidth, height=view?.height||innerHeight;
+          const visible=r=>r.right>x&&r.left<x+width&&r.bottom>y&&r.top<y+height;
+          return !!expected && expected.some(visible) && expected.length===marks.length && expected.every((r,i)=>
+            ["left","top","width","height"].every(k=>Math.abs(r[k]-marks[i][k])<1));
+        })()
+        """
+        let deadline = ProcessInfo.processInfo.systemUptime + 1.0
+        var aligned = false
+        repeat {
+            aligned = try await web.evaluateJavaScript(alignment) as? Bool == true
+            if aligned { break }
+            try await Task.sleep(nanoseconds: 16_000_000)
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        return aligned
+    }
+
+    @MainActor func testWebPageSearchGeneratedHTMLModesKeepSpeechDOMUnchanged() async throws {
+        for mode in [RealmDisplaySetting.ViewType.webViewHorizontal, .webViewVertical, .webViewVertical2Column] {
+            let (web, tool, window) = await searchFixture("<html><body>initial</body></html>")
+            let ready = expectation(description: "generated mode \(mode)")
+            tool.applyFromNovelSpeakerString(webView: web, content: "|花婿(はなむこ)として😀\n" + String(repeating: "長い本文。", count: 450) + "終点", foregroundColor: .black, backgroundColor: .white, font: .systemFont(ofSize: 20), viewType: mode, lineSpacingDisplayValue: 4, baseURL: nil) { ready.fulfill() }
+            await fulfillment(of: [ready], timeout: 15)
+            let speechBefore = try await web.evaluateJavaScript("GenerateWholeText(elementArray,0)") as? String
+            _ = await search(tool, "begin")
+            let ruby = await search(tool, "search", "fixture", "はなむこ"); XCTAssertEqual(ruby?.count, 1)
+            let end = await search(tool, "search", "fixture", "終点"); XCTAssertEqual(end?.position, 1)
+            let aligned = try await pageSearchMarksAlignWithEndSentinel(web)
+            XCTAssertTrue(aligned, "Selected Range stays out of sync with overlay in \(mode)")
+            _ = await search(tool, "end")
+            let speechAfter = try await web.evaluateJavaScript("GenerateWholeText(elementArray,0)") as? String
+            XCTAssertEqual(speechAfter, speechBefore)
+            window.isHidden = true
+        }
+    }
+    @MainActor func testPageSearchBottomRefreshRetainsMountedButtonsAndUpdatesOnlyChangedMenu() throws {
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 375, height: 300))
+        let bar = SpeechViewBottomButtonBar()
+        host.addSubview(bar)
+        NSLayoutConstraint.activate([
+            bar.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+            bar.topAnchor.constraint(equalTo: host.topAnchor),
+            bar.leadingAnchor.constraint(greaterThanOrEqualTo: host.leadingAnchor, constant: 8),
+            bar.trailingAnchor.constraint(lessThanOrEqualTo: host.trailingAnchor, constant: -8),
+        ])
+        let search = UIButton(type:.system)
+        search.accessibilityIdentifier = "PageSearchBottomToggle"
+        search.accessibilityLabel = "Search"
+        search.setImage(UIImage(systemName:"magnifyingglass"),for:.normal)
+        let play = UIButton(type:.system)
+        play.accessibilityIdentifier = "ReaderPlayback"
+        func mounted(_ view:UIView)->[UIButton] {
+            if let button = view as? UIButton { return [button] }
+            return view.subviews.flatMap(mounted)
+        }
+        bar.setButtons([search, play])
+        host.layoutIfNeeded()
+        for _ in 0..<80 { bar.refreshStateMenus() }
+        XCTAssertTrue(mounted(bar).first === search)
+        XCTAssertNotNil(search.superview)
+
+        bar.setButtons([search] + (0..<15).map { _ in UIButton(type:.system) } + [play])
+        host.layoutIfNeeded()
+        let more = try XCTUnwrap(mounted(bar).first { $0.accessibilityIdentifier=="ReaderBottomOverflow" })
+        let initial = try XCTUnwrap(more.menu)
+        for _ in 0..<80 { bar.refreshStateMenus() }
+        XCTAssertTrue(mounted(bar).first === more)
+        XCTAssertTrue(more.menu === initial)
+        XCTAssertTrue(mounted(bar).last === play)
+        search.accessibilityLabel = "Search changed"
+        search.setImage(UIImage(systemName:"doc.text.magnifyingglass"),for:.normal)
+        search.isEnabled = false
+        search.accessibilityTraits.insert(.selected)
+        bar.refreshStateMenus()
+        XCTAssertTrue(mounted(bar).first === more)
+        XCTAssertFalse(more.menu === initial)
+        let action = try XCTUnwrap(more.menu?.children.first as? UIAction)
+        XCTAssertEqual(action.identifier.rawValue,"PageSearchBottomToggle")
+        XCTAssertEqual(action.title,"Search changed")
+        XCTAssertEqual(action.image,search.image(for:.normal))
+        XCTAssertTrue(action.attributes.contains(.disabled))
+        XCTAssertEqual(action.state,.on)
+    }
+
+    @MainActor func testWebPageSearchDefersOffscreenPaintAndCancelsOldSessionFrames() async throws {
+        let (web, _, window) = await searchFixture("<html><body><p>start</p><div style='height:4000px'></div><p>last target</p></body></html>")
+        defer { window.isHidden = true }
+        let observed = try await web.evaluateJavaScript("""
+        (() => {
+          const savedRequest=window.requestAnimationFrame, savedCancel=window.cancelAnimationFrame;
+          const frames=[];
+          window.requestAnimationFrame=f=>{frames.push(f); return frames.length;};
+          window.cancelAnimationFrame=()=>{}; // Simulate an already-dispatched callback.
+          try {
+            NovelSpeakerPageSearch.begin("old");
+            const position=NovelSpeakerPageSearch.search("old","last target",1).position;
+            const marks=()=>document.querySelectorAll('[data-novelspeaker-page-search] span').length;
+            const premature=marks();
+            const deferred=frames.length;
+            NovelSpeakerPageSearch.end("old");
+            NovelSpeakerPageSearch.begin("new");
+            frames.splice(0).forEach(f=>f(0));
+            const stale=marks();
+            NovelSpeakerPageSearch.end("new");
+            return {position,premature,deferred,stale};
+          } finally {
+            window.requestAnimationFrame=savedRequest; window.cancelAnimationFrame=savedCancel;
+          }
+        })()
+        """) as? [String: Int]
+        XCTAssertEqual(observed?["position"], 1)
+        XCTAssertEqual(observed?["premature"], 0)
+        XCTAssertGreaterThan(observed?["deferred"] ?? 0, 0)
+        XCTAssertEqual(observed?["stale"], 0)
+    }
+
+    @MainActor func testWebPageSearchPendingResultCannotCrossDocumentReplacement() async {
+        let (web, tool, window) = await searchFixture("<html><body>old needle</body></html>"); defer { window.isHidden = true }
+        _ = await search(tool, "begin", "old")
+        let result = expectation(description: "old result discarded"), ready = expectation(description: "replacement ready")
+        tool.pageSearch("search", session: "old", query: "needle") { value in XCTAssertNil(value); result.fulfill() }
+        tool.applyFromHtmlString(webView: web, html: "<html><body>new chapter</body></html>", baseURL: nil) { ready.fulfill() }
+        await fulfillment(of: [result, ready], timeout: 15)
+        _ = await search(tool, "begin", "new")
+        let absent = await search(tool, "search", "new", "needle"); XCTAssertEqual(absent?.count, 0)
+    }
+}
+
+
+extension ManualDialogueTests {
+    @MainActor func testWebPageSearchSameDocumentURLReloadInvalidatesSession() async throws {
+        let (web, tool, window) = await searchFixture("<html><body>needle</body></html>"); defer { window.isHidden = true }
+        _ = await search(tool, "begin", "old")
+        let generation = tool.pageSearchDocumentGeneration
+        var changes = 0
+        tool.pageSearchDocumentWillChange = { changes += 1 }
+        let ready = expectation(description: "same URL reloaded")
+        tool.loadCompletionHandler = { ready.fulfill() }
+        XCTAssertNotNil(web.reload())
+        await fulfillment(of: [ready], timeout: 15)
+        XCTAssertGreaterThan(tool.pageSearchDocumentGeneration, generation)
+        XCTAssertEqual(changes, 1); XCTAssertTrue(tool.isPageSearchReady)
+        let stale = await search(tool, "search", "old", "needle"); XCTAssertNil(stale)
+        let current = await search(tool, "begin", "new"); XCTAssertEqual(current?.count, 0)
+    }
+}
+
+
 private final class StartupBodyTestReader: SpeechViewController {
     var lastScrollLocation:Int?
     var decorated=0
