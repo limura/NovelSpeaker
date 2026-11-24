@@ -236,8 +236,9 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in self?.syncReaderPlaybackControls() }
 
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: VoicevoxCacheGenerator.progressDidChangeNotification, queue: .main) { [weak self] _ in
-             self?.syncPreGeneratedAudioControls(generatingNovelID: VoicevoxCacheGenerator.shared.runningNovelID)
-         }
+            guard let self = self else { return }
+            self.syncPreGeneratedAudioControls(generatingNovelID: VoicevoxCacheGenerator.shared.runningNovelID)
+        }
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: Notification.Name.NovelSpeaker.BarButtonSpacingChanged, queue: .main) { [weak self] (notification) in
             guard let self = self else { return }
             self.upperRightEdgeProbe.restartAfterExternalEvent()
@@ -816,7 +817,10 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     
     func loadNovelWith(realm:Realm, story:Story, webView:WKWebView) {
         webView.loadHTMLString("<html><body class='NovelSpeakerBody'>\(NSLocalizedString("SpeechViewController_NowLoadingText", comment: "本文を読込中……"))</body></html>", baseURL: nil)
+        let started=ProcessInfo.processInfo.systemUptime
         StorySpeaker.shared.SetStory(story: story, withUpdateReadDate: true) { story in
+            let elapsed=ProcessInfo.processInfo.systemUptime-started
+            if elapsed>=1 {AppInformationLogger.AddLog(message:"本文表示前の読み上げ準備に時間がかかりました",appendix:["elapsedMs":String(Int(elapsed*1000)),"page":String(story.chapterNumber),"characters":String(story.content.count)],isForDebug:true)}
             self.loadStoryWithoutStorySpeakerWith(story: story)
         }
     }
@@ -1331,7 +1335,8 @@ body.NovelSpeakerBody {
                 else { self.voicevoxCacheGenerationButtonItem = button }
                 barButtonArray.append(button)
             case .speechStop:
-                let button = createBarButtonItem(image: UIImage(systemName: "play.fill"), action: #selector(self.startStopButtonClicked(_:)), accessibilityLabel: NSLocalizedString("SpeechViewController_Speak", comment: "Speak"))
+                let playing = StorySpeaker.shared.isPlayng
+                let button = createBarButtonItem(image: UIImage(systemName: playing ? "pause.fill" : "play.fill"), action: #selector(self.startStopButtonClicked(_:)), accessibilityLabel: NSLocalizedString(playing ? "SpeechViewController_Stop" : "SpeechViewController_Speak", comment: ""))
                 if isForBottomBar { self.bottomStartStopButton = button } else { self.startStopButton = button }
                 barButtonArray.append(button)
             default:
@@ -1479,6 +1484,7 @@ body.NovelSpeakerBody {
                             self.currentUpperButtonBarLayoutSignature = layoutSignature
                             self.isUpperRightButtonsChanged = false
                         }
+                        self.syncReaderPlaybackControls()
                         return
                     }
                 }
@@ -2016,6 +2022,7 @@ body.NovelSpeakerBody {
 
     
     //MARK: StorySpeakerDeletgate handler
+
     func syncPreGeneratedAudioControls(generatingNovelID: String?) {
         let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: self.targetStoryID ?? StorySpeaker.shared.storyID)
         let active = !novelID.isEmpty && generatingNovelID == novelID

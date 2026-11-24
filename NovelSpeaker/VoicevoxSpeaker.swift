@@ -93,7 +93,13 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
     // 音声モデルが手元に無い時に、代わりに読み上げてもらう端末の音声。
     // ここで諦めて無音のまま次のブロックへ進むと、
     // 「一部だけ読まれない」という一番分かりにくい壊れ方になる。
-    private var fallbackSpeaker: Speaker?
+    private var fallbackSpeaker: SpeechEngineSpeaking?
+    var individualFallbackVoiceIdentifier = ""
+    var fallbackLanguage: String?
+    var allowsStandardFallback = true
+    // Preserve a VOICEVOX-origin fallback chain even when its standard engine is Irodori.
+    var appliesIrodoriFallbackRateCorrection = true
+    var irodoriVoiceIdentifier = "irodori"
     private var isUsingFallbackSpeaker = false
 
     init(styleId: UInt32) {
@@ -240,6 +246,7 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
         // ユーザー操作ではないが、ここでの無音は「作り置きが足りない」せいではないので
         // 無音の計測からは外す(原因の切り分けが濁るため)。
         VoicevoxSilenceReporter.shared.notePlaybackInterrupted()
+        IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "playback_interrupted"])
         stopProgressReporting()
         playerNode.stop()
         // (繋ぎ直しの指示は、この呼び出しの前に済ませてある)
@@ -289,26 +296,61 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
         // 今まさに再生に必要な合成なので、優先度は先行合成(.utility)より高くしておく
         // (actor上での順番待ちが少しでも有利になるように。実行中のC呼び出し自体を
         // 割り込ませることはできないため、完全な保証ではない)。
+        let voiceIdentifier = styleId == IrodoriConfiguration.styleID ? irodoriVoiceIdentifier : nil
+        let audioRequestStart = ProcessInfo.processInfo.systemUptime
+        IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "playback_request", "playback_generation": myGeneration, "characters": text.count])
         Task(priority: .userInitiated) {
             do {
-                let wavData = try await VoicevoxCore.shared.synthesize(text: text, styleId: styleId, session: session)
+                let wavData = try await VoicevoxCore.shared.synthesize(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, session: session)
+                IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "audio_ready", "playback_generation": myGeneration, "audio_fetch_wait_seconds": ProcessInfo.processInfo.systemUptime - audioRequestStart])
                 let buffer = try Self.pcmBuffer(fromWavData: wavData)
                 await MainActor.run {
                     self.playBuffer(buffer, generation: myGeneration, text: text)
                 }
             } catch is CancellationError {
+                #if DEBUG
+                if self.styleId == IrodoriConfiguration.styleID { print("[IrodoriFlow] demand.cancel playback_generation=\(myGeneration) current=\(self.generation)") }
+                #endif
                 await MainActor.run {
                     guard myGeneration == self.generation else { return }
                     self.m_IsUtteranceActive = false
+                    if self.styleId == IrodoriConfiguration.styleID {
+                        #if !targetEnvironment(macCatalyst)
+                        let exhausted = Self.backgroundDemandIsExhausted(error: CancellationError(), canGenerate: IrodoriRuntime.shared.canGenerate, sessionIsCurrent: VoicevoxCore.shared.isSynthesisSessionCurrent(session))
+                        #else
+                        let exhausted = false
+                        #endif
+                        if exhausted { self.stopOrUseSystemForIrodori(text: text, generation: myGeneration, reason: NSLocalizedString("IrodoriSettings_Exhausted", comment: ""), exhausted: true) }
+                        else { self.m_Delegate?.interruptSpeak(reason: "Irodori synthesis was cancelled before playback.") }
+                        return
+                    }
                     self.m_Delegate?.finishSpeak(isCancel: true, speechString: text)
                 }
             } catch {
+                if self.styleId == IrodoriConfiguration.styleID {
+                    #if DEBUG
+                    print("[IrodoriFlow] demand.failure playback_generation=\(myGeneration) current=\(self.generation) action=\(IrodoriConfiguration.current.fallback ? "system" : "stop") type=\(type(of: error))")
+                    #endif
+                    await MainActor.run {
+                        #if !targetEnvironment(macCatalyst)
+                        let exhausted = Self.backgroundDemandIsExhausted(error: error, canGenerate: IrodoriRuntime.shared.canGenerate, sessionIsCurrent: VoicevoxCore.shared.isSynthesisSessionCurrent(session))
+                        #else
+                        let exhausted = false
+                        #endif
+                        self.stopOrUseSystemForIrodori(text: text, generation: myGeneration, reason: error.localizedDescription, exhausted: exhausted)
+                    }
+                    return
+                }
+                if !self.allowsStandardFallback {
+                    await MainActor.run { self.speakWithFallbackSpeaker(text: text, generation: myGeneration) }
+                    return
+                }
                 // ★音声モデルが無いだけなら、端末の音声で代わりに読む。
                 // ここを「失敗」で終わらせると、作成済みの音声がある箇所だけ読まれて
                 // 無い箇所は飛ばされる、という一番分かりにくい壊れ方になる
                 // (ブロックの途中から再生を始めた時は、作ってあるはずの箇所でも
                 //  本文が一致せず合成が必要になるため、これは普通に起きる)。
-                if VoicevoxCore.cachedStyles.contains(where: { $0.styleId == self.styleId }) == false {
+                if self.styleId != IrodoriConfiguration.styleID && VoicevoxCore.cachedStyles.contains(where: { $0.styleId == self.styleId }) == false {
                     VoicevoxMissingModelNotice.post(styleId: self.styleId)
                     await MainActor.run {
                         self.speakWithFallbackSpeaker(text: text, generation: myGeneration)
@@ -322,30 +364,112 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
                 await MainActor.run {
                     guard myGeneration == self.generation else { return }
                     self.m_IsUtteranceActive = false
-                    self.m_Delegate?.finishSpeak(isCancel: true, speechString: text)
+                    if self.styleId == IrodoriConfiguration.styleID {
+                        self.m_Delegate?.interruptSpeak(reason: error.localizedDescription)
+                    } else {
+                        self.m_Delegate?.finishSpeak(isCancel: true, speechString: text)
+                    }
                 }
             }
         }
     }
 
-    /// 音声モデルが無い箇所を、端末の音声で読み上げる。
+    /// 音声モデルが無い箇所は標準設定を一度試し、使えなければシステム音声で読む。
     ///
     /// 進行状況(発話中か・一時停止中か)の問い合わせは、
     /// この間だけ端末側の話者へ委ねる。こちらのフラグで答えると
     /// 「読み上げているのに終わった事になっている」等の食い違いが起きる。
     private func speakWithFallbackSpeaker(text: String, generation myGeneration: Int) {
         guard myGeneration == generation else { return }
-        let speaker = fallbackSpeaker ?? Speaker()
+        fallbackSpeaker?.delegate = nil; fallbackSpeaker?.Stop()
+        let speaker = makeConfiguredFallbackSpeaker()
+        IrodoriPlaybackMetrics.record(style: styleId, values: ["event": speaker is Speaker ? "system_voice_fallback" : "standard_voice_fallback", "playback_generation": myGeneration, "characters": text.count])
         fallbackSpeaker = speaker
-        speaker.SetVoiceWith(identifier: RealmSpeakerSetting.GuessBestVoiceIdentifier(), language: "ja-JP")
-        speaker.pitch = m_Pitch
-        speaker.rate = m_Rate
-        speaker.volume = m_Volume
-        speaker.delay = m_Delay
-        speaker.delegate = m_Delegate
         isUsingFallbackSpeaker = true
         m_IsUtteranceActive = false
         speaker.Speech(text: text)
+    }
+
+    static func backgroundDemandIsExhausted(error: Error, canGenerate: Bool, sessionIsCurrent: Bool) -> Bool {
+        #if !targetEnvironment(macCatalyst)
+        return !canGenerate && sessionIsCurrent && (error is IrodoriBackgroundAudioExhausted || error is CancellationError)
+        #else
+        return false
+        #endif
+    }
+
+    private func stopOrUseSystemForIrodori(text: String, generation current: Int, reason: String, exhausted: Bool) {
+        guard current == generation else { return }
+        if IrodoriConfiguration.current.fallback { speakWithFallbackSpeaker(text: text, generation: current) }
+        else {
+            m_IsUtteranceActive = false
+            #if DEBUG
+            print("[IrodoriFlow] demand.stop generation=\(current) exhausted=\(exhausted)")
+            #endif
+            if exhausted { m_Delegate?.interruptSpeakForIrodoriExhaustion(reason: reason, eventID: UUID()) }
+            else { m_Delegate?.interruptSpeak(reason: reason) }
+        }
+    }
+
+    enum IrodoriFailureAction { case cancel, stop, systemVoice }
+    static func irodoriFailureAction(error: Error, usesSystemVoice: Bool) -> IrodoriFailureAction {
+        if error is CancellationError { return .cancel }
+        return usesSystemVoice ? .systemVoice : .stop
+    }
+
+    func makeConfiguredFallbackSpeaker(standard: SpeakerSetting? = nil) -> SpeechEngineSpeaking {
+        let speaker = makeFallbackSpeaker(standard: standard)
+        speaker.pitch = m_Pitch
+        let requestedType = styleId == IrodoriConfiguration.styleID && appliesIrodoriFallbackRateCorrection ? "IRODORI" : "VOICEVOX"
+        IrodoriFallbackRate.apply(to: speaker, requestedType: requestedType, mainRate: m_Rate)
+        speaker.volume = m_Volume
+        speaker.delay = m_Delay; speaker.delegate = m_Delegate
+        return speaker
+    }
+
+    // A failed standard engine never follows the standard setting again: it resolves to system speech.
+    func makeFallbackSpeaker(standard supplied: SpeakerSetting? = nil) -> SpeechEngineSpeaking {
+        if styleId == IrodoriConfiguration.styleID {
+            let speaker = Speaker()
+            speaker.voice = SystemVoiceSelection.individualFallbackVoice(identifier: individualFallbackVoiceIdentifier, language: fallbackLanguage)
+            return speaker
+        }
+        let standard = supplied ?? RealmUtil.RealmBlock { realm in
+            RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerWith(realm: realm).map { SpeakerSetting(from: $0) }
+        }
+        let requested = SystemVoiceSelection.Identity(engine: styleId == IrodoriConfiguration.styleID ? "IRODORI" : "VOICEVOX",
+                                                      identifier: styleId == IrodoriConfiguration.styleID ? irodoriVoiceIdentifier : String(styleId))
+        let identity = standard.map { SystemVoiceSelection.Identity(engine: $0.type, identifier: $0.voiceIdentifier) }
+        let useStandard = SystemVoiceSelection.shouldTryStandard(requested: requested, standard: identity,
+            alreadyTried: !allowsStandardFallback) { candidate in
+                if candidate.engine == "AVSpeechSynthesizer" { return SystemVoiceSelection.exactVoice(identifier: candidate.identifier) != nil }
+                if candidate.engine == "VOICEVOX", let id = UInt32(candidate.identifier) {
+                    return VoicevoxCore.cachedStyles.contains { $0.styleId == id }
+                }
+                if candidate.engine == "IRODORI", IrodoriConfiguration.supported {
+                    return IrodoriVoiceAssetStore.shared.state(voiceIdentifier: candidate.identifier) == .ready
+                }
+                return false
+            }
+        if useStandard, let standard {
+            if standard.type == "AVSpeechSynthesizer" {
+                if let voice = SystemVoiceSelection.exactVoice(identifier: standard.voiceIdentifier) {
+                    let speaker = Speaker(); speaker.voice = voice; return speaker
+                }
+            } else if let id = standard.type == "IRODORI" ? IrodoriConfiguration.styleID : UInt32(standard.voiceIdentifier) {
+                let speaker = VoicevoxSpeaker(styleId: id)
+                speaker.irodoriVoiceIdentifier = standard.voiceIdentifier
+                speaker.individualFallbackVoiceIdentifier = standard.fallbackVoiceIdentifier
+                speaker.appliesIrodoriFallbackRateCorrection = false
+                speaker.allowsStandardFallback = false; speaker.fallbackLanguage = fallbackLanguage ?? standard.locale
+                speaker.synthesisSession = synthesisSession
+                return speaker
+            }
+        }
+        let speaker = Speaker()
+        speaker.voice = SystemVoiceSelection.voice(language: fallbackLanguage ?? Locale.current.identifier)
+            ?? SystemVoiceSelection.osFallback(language: fallbackLanguage ?? Locale.current.identifier)
+        return speaker
     }
 
     private func playBuffer(_ buffer: AVAudioPCMBuffer, generation myGeneration: Int, text: String) {
@@ -359,7 +483,7 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
             return
         }
 
-        timePitch.rate = Self.timePitchRate(fromUtteranceRate: m_Rate)
+        timePitch.rate = playbackMultiplier
         // 「必要CPU率 = 再生速度倍率 × RTF」なので、実測ログに再生速度も残しておく
         // (VOICEVOX は常に1倍速で合成し、速度はこの timePitch.rate で変えている)。
         // 生成が実時間の何倍速かだけ分かっても、再生がそれより速ければ貯金は減る。
@@ -390,7 +514,10 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
 
         // 直前に鳴らし終えてから、ここで実際に音が出るまでが「意図しない無音」。
         // 話者をまたいでも拾えるよう、起点は VoicevoxSilenceReporter 側で持っている。
-        VoicevoxSilenceReporter.shared.notePlaybackStarting()
+        let playbackDate = Date()
+        let excessGap = VoicevoxSilenceReporter.shared.estimatedExcessGap(at: playbackDate)
+        VoicevoxSilenceReporter.shared.notePlaybackStarting(at: playbackDate)
+        IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "playback_start", "playback_generation": myGeneration, "playback_rate": Double(timePitch.rate), "utterance_rate": Double(m_Rate), "audio_seconds": Double(playbackBuffer.frameLength) / playbackBuffer.format.sampleRate, "estimated_excess_gap_seconds": excessGap as Any? ?? NSNull()])
 
         startProgressReporting(text: text, buffer: playbackBuffer, generation: myGeneration,
                                skippedSeconds: skippedSeconds, totalAudioSeconds: totalAudioSeconds)
@@ -461,6 +588,7 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
                 let delaySeconds = max(0.0, self.m_Delay)
                 // 次のブロックが鳴り始めるまでの間隔を測るための基準点。
                 VoicevoxSilenceReporter.shared.notePlaybackEnded(intentionalDelay: delaySeconds)
+                IrodoriPlaybackMetrics.record(style: self.styleId, values: ["event": "playback_end", "playback_generation": myGeneration, "intentional_delay_seconds": delaySeconds])
                 DispatchQueue.main.asyncAfter(deadline: .now() + delaySeconds) {
                     guard myGeneration == self.generation else { return }
                     self.m_Delegate?.finishSpeak(isCancel: false, speechString: text)
@@ -607,6 +735,7 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
         }
         // ユーザー操作による停止は「意図しない無音」ではないので、計測の基準点を捨てる。
         VoicevoxSilenceReporter.shared.notePlaybackInterrupted()
+        IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "playback_interrupted"])
         stopProgressReporting()
         playerNode.stop()
         let text = currentSpeechText
@@ -631,6 +760,7 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
         }
         // 一時停止中は「意図しない無音」ではないので、計測の基準点を捨てる。
         VoicevoxSilenceReporter.shared.notePlaybackInterrupted()
+        IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "playback_interrupted"])
         stopProgressReporting()
         playerNode.pause()
     }
@@ -715,6 +845,14 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
 
     private func value_ClampedPitch(_ value: Float) -> Float {
         return max(0.5, min(2.0, value))
+    }
+
+    /// Uses the Irodori scale only for Irodori-origin playback. A VOICEVOX fallback
+    /// chain retains its preexisting scale even if its standard engine is Irodori.
+    var playbackMultiplier: Float {
+        styleId == IrodoriConfiguration.styleID && appliesIrodoriFallbackRateCorrection
+            ? IrodoriPlaybackRate.multiplier(from: m_Rate)
+            : Self.timePitchRate(fromUtteranceRate: m_Rate)
     }
 
     // AVSpeechUtterance.rate(0.0...1.0, デフォルト0.5) を AVAudioUnitTimePitch.rate(再生速度倍率)に変換する。

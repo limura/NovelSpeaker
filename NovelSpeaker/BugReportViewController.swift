@@ -635,6 +635,11 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
     }
 
     @discardableResult
+    /// The ordinary report attachment includes debug metadata, but never reads
+    /// the separate opt-in response store.
+    static func applicationLogAttachmentData() -> Data? {
+        AppInformationLogger.LoadLogString(isIncludeDebugLog: true).data(using: .utf8)
+    }
     func sendBugReportMail(log:String?, description:String, procedure:String, date:Date, needResponse:String, targetNovelSet:Set<NovelTitle2ID>, isNeedBackupFile:Bool, isAppendTargetNovelStoryText:Bool, isNeedAppLog:Bool, completion:(() -> Void)? = nil) -> Bool {
         if !MFMailComposeViewController.canSendMail() {
             return false;
@@ -691,7 +696,7 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
                 picker.addAttachmentData(data, mimeType: "text/plain", fileName: "operation_log.txt")
             }
         }
-        if isNeedAppLog, let log = AppInformationLogger.LoadLogString(isIncludeDebugLog: true).data(using: .utf8) {
+        if isNeedAppLog, let log = Self.applicationLogAttachmentData() {
             picker.addAttachmentData(log, mimeType: "text/plain", fileName: "application_log.txt")
         }
         if isNeedBackupFile == true {

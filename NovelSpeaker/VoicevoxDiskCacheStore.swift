@@ -79,6 +79,16 @@ final class VoicevoxDiskCacheStore {
     /// 鍵の式(key(text:styleId:))を変えた時も上げる事。
     static let formatVersion = 1
 
+    // Serialize explicit deletion against late native synthesis results.
+    private let writeFence = NSRecursiveLock()
+    private var writeSerial: UInt64 = 0
+    private var removedAllSerial: UInt64 = 0
+    private var removedTemporarySerial: UInt64 = 0
+    private var removedNovelSerial: [String: UInt64] = [:]
+    var writeGeneration: UInt64 {
+        writeFence.lock(); defer { writeFence.unlock() }
+        return writeSerial
+    }
     private let rootDirectory: URL
     private let fileManager = FileManager.default
     private let lock = NSLock()
@@ -99,6 +109,9 @@ final class VoicevoxDiskCacheStore {
     }
 
     static func defaultRootDirectory() -> URL {
+        if let token = PreGeneratedAudioPreferences.fixtureToken {
+            return FileManager.default.temporaryDirectory.appendingPathComponent("PreGeneratedAudioUITest-" + token).appendingPathComponent("cache")
+        }
         let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true))
             ?? URL(fileURLWithPath: NSTemporaryDirectory())
         return base.appendingPathComponent("VoicevoxAudioCache", isDirectory: true)
@@ -118,12 +131,20 @@ final class VoicevoxDiskCacheStore {
     /// **その本文に実際に効いてくる語だけ**を署名にして混ぜる。
     /// 何も効かない本文では空文字列になるので、辞書を使っていない限り
     /// 鍵はこれまでと同じままである。
-    static func key(text: String, styleId: UInt32) -> String {
+    static func key(text: String, styleId: UInt32, voiceIdentifier: String? = nil) -> String {
+        if styleId == IrodoriConfiguration.styleID {
+            return key(text: text, preparedIrodoriSignature: IrodoriVoiceIdentity.signature(voiceIdentifier: voiceIdentifier))
+        }
         let signature = VoicevoxUserDictionary.shared.signature(forText: text)
         if signature.isEmpty {
             return sha256Hex("\(styleId)::\(text)")
         }
         return sha256Hex("\(styleId)::\(text)::\(signature)")
+    }
+
+    // Identical identity format; callers inspecting readiness must not prepare/hash model files.
+    static func key(text: String, preparedIrodoriSignature: String) -> String {
+        sha256Hex("irodori-v2::\(preparedIrodoriSignature)::\(text)")
     }
 
     private static func sha256Hex(_ string: String) -> String {
@@ -190,7 +211,10 @@ final class VoicevoxDiskCacheStore {
     // MARK: - 保存と取り出し
 
     func store(novelID: String, chapterNumber: Int, key: String, data: Data, durationSeconds: Double,
-               area: Area = .permanent) throws {
+               area: Area = .permanent, expectedWriteGeneration: UInt64? = nil) throws {
+        writeFence.lock(); defer { writeFence.unlock() }
+        if let expected = expectedWriteGeneration,
+           expected < max(removedAllSerial, removedNovelSerial[novelID] ?? 0, area == .temporary ? removedTemporarySerial : 0) { return }
         let directory = chapterDirectory(novelID: novelID, chapterNumber: chapterNumber, area: area)
         try prepareDirectories(novelID: novelID, chapterDirectory: directory, area: area)
 
@@ -215,6 +239,7 @@ final class VoicevoxDiskCacheStore {
         listing[key] = Entry(fileName: fileName, byteCount: data.count, durationSeconds: Double(milliseconds) / 1000)
         listings[directory.path] = listing
         lock.unlock()
+        VoicevoxCacheAvailabilityChanges.changed()
     }
 
     /// 作らせた分と一時分の両方から探す。再生側から見れば区別は無い。
@@ -240,6 +265,7 @@ final class VoicevoxDiskCacheStore {
     /// - Returns: 移したか(元から作らせた分にあった / 一時分にも無かった場合は false)。
     @discardableResult
     func promoteToPermanent(novelID: String, chapterNumber: Int, key: String) -> Bool {
+        writeFence.lock(); defer { writeFence.unlock() }
         let permanentDirectory = chapterDirectory(novelID: novelID, chapterNumber: chapterNumber, area: .permanent)
         let temporaryDirectory = chapterDirectory(novelID: novelID, chapterNumber: chapterNumber, area: .temporary)
 
@@ -282,6 +308,19 @@ final class VoicevoxDiskCacheStore {
     }
 
     /// 中身を読まずに有無だけを判定する(生成の再開時に「どこまで作れているか」を数えるため)。
+    /// One chapter snapshot: build paths/listings once rather than once per displayed block.
+    func availableKeys(novelID: String, chapterNumber: Int, among keys: Set<String>) -> Set<String> {
+        guard !keys.isEmpty else { return [] }
+        lock.lock(); defer { lock.unlock() }
+        var result: Set<String> = []
+        for area in Area.lookupOrder {
+            let directory = chapterDirectory(novelID: novelID, chapterNumber: chapterNumber, area: area)
+            let listing = listingUnsafe(directory: directory)
+            result.formUnion(keys.filter { listing[$0] != nil })
+        }
+        return result
+    }
+
     func contains(novelID: String, chapterNumber: Int, key: String) -> Bool {
         return Area.lookupOrder.contains { area in
             entry(directory: chapterDirectory(novelID: novelID, chapterNumber: chapterNumber, area: area),
@@ -407,6 +446,8 @@ final class VoicevoxDiskCacheStore {
     // MARK: - 削除
 
     func remove(novelID: String) {
+        writeFence.lock(); defer { writeFence.unlock() }
+        writeSerial &+= 1; removedNovelSerial[novelID] = writeSerial
         for area in Area.allCases {
             let directory = novelDirectory(novelID: novelID, area: area)
             try? fileManager.removeItem(at: directory)
@@ -464,6 +505,7 @@ final class VoicevoxDiskCacheStore {
     /// - Returns: 消したバイト数。
     @discardableResult
     func removeTemporary(exceptNovelID novelID: String?) -> Int64 {
+        writeFence.lock(); defer { writeFence.unlock() }
         var freed: Int64 = 0
         let root = areaRoot(.temporary)
         guard let names = try? fileManager.contentsOfDirectory(atPath: root.path) else { return 0 }
@@ -475,6 +517,16 @@ final class VoicevoxDiskCacheStore {
             forgetListings(under: directory)
         }
         return freed
+    }
+
+    /// Explicit UI deletion. Serialize against promotion and reject pre-deletion temporary writes.
+    /// Permanent writes, promoted files and in-memory/playing audio remain untouched.
+    @discardableResult
+    func removeAllTemporary() -> Int64 {
+        writeFence.lock(); defer { writeFence.unlock() }
+        writeSerial &+= 1
+        removedTemporarySerial = writeSerial
+        return removeTemporary(exceptNovelID: nil)
     }
 
     /// ★一時分が予算を超えていたら、**再生位置から遠い所から**捨てる。
@@ -570,10 +622,13 @@ final class VoicevoxDiskCacheStore {
     }
 
     func removeAll() {
+        writeFence.lock(); defer { writeFence.unlock() }
+        writeSerial &+= 1; removedAllSerial = writeSerial; removedNovelSerial.removeAll()
         try? fileManager.removeItem(at: rootDirectory)
         lock.lock()
         listings.removeAll()
         lock.unlock()
+        VoicevoxCacheAvailabilityChanges.changed()
     }
 
     // MARK: - 版の掃除
@@ -640,6 +695,7 @@ final class VoicevoxDiskCacheStore {
         }
         listings[directory.path] = listing
         lock.unlock()
+        VoicevoxCacheAvailabilityChanges.changed()
     }
 
     private func forgetListings(under directory: URL) {
@@ -648,6 +704,7 @@ final class VoicevoxDiskCacheStore {
             listings.removeValue(forKey: path)
         }
         lock.unlock()
+        VoicevoxCacheAvailabilityChanges.changed()
     }
 
     // MARK: - ディレクトリ

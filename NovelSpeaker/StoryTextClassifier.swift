@@ -23,6 +23,7 @@ struct SpeechBlockInfo {
     let delay:TimeInterval
     let isMod:Bool
     let type:String
+    var fallbackVoiceIdentifier: String = ""
 }
 
 struct SpeechSectionConfig {
@@ -41,6 +42,7 @@ struct SpeakerSetting {
     let type : String
     let voiceIdentifier : String
     let locale : String
+    let fallbackVoiceIdentifier: String
     #if !os(watchOS)
     init(from:RealmSpeakerSetting) {
         pitch = from.pitch
@@ -52,10 +54,11 @@ struct SpeakerSetting {
         type = from.type
         voiceIdentifier = from.voiceIdentifier
         locale = from.locale
+        fallbackVoiceIdentifier = from.irodoriFallbackVoiceIdentifier
     }
     #endif
     // 既定値は RealmSpeakerSetting の既定値に合わせてあります(watchOS 等 Realm の無い環境用)
-    init(pitch:Float = 1.0, rate:Float = 0.5, lmd:Float = 1.0, acc:Float = 1.0, base:Int32 = 1, volume:Float = 1.0, type:String = "AVSpeechSynthesizer", voiceIdentifier:String = "", locale:String = "ja-JP") {
+    init(pitch:Float = 1.0, rate:Float = 0.5, lmd:Float = 1.0, acc:Float = 1.0, base:Int32 = 1, volume:Float = 1.0, type:String = "AVSpeechSynthesizer", voiceIdentifier:String = "", locale:String = "ja-JP", fallbackVoiceIdentifier: String = "") {
         self.pitch = pitch
         self.rate = rate
         self.lmd = lmd
@@ -65,6 +68,7 @@ struct SpeakerSetting {
         self.type = type
         self.voiceIdentifier = voiceIdentifier
         self.locale = locale
+        self.fallbackVoiceIdentifier = fallbackVoiceIdentifier
     }
 }
 struct SpeechWaitConfig {
@@ -105,6 +109,7 @@ enum SpeechEngineType: Int, CaseIterable {
     case any = 0
     case avSpeechSynthesizer = 1
     case voicevox = 2
+    case irodori = 3
 
     /// 話者設定の `type` に入っている文字列。`any` は特定のエンジンを指さないので nil。
     var typeString: String? {
@@ -112,6 +117,7 @@ enum SpeechEngineType: Int, CaseIterable {
         case .any: return nil
         case .avSpeechSynthesizer: return "AVSpeechSynthesizer"
         case .voicevox: return "VOICEVOX"
+        case .irodori: return "IRODORI"
         }
     }
 
@@ -119,20 +125,41 @@ enum SpeechEngineType: Int, CaseIterable {
         switch typeString {
         case "AVSpeechSynthesizer": self = .avSpeechSynthesizer
         case "VOICEVOX": self = .voicevox
+        case "IRODORI": self = .irodori
         default: return nil
         }
     }
 
     /// 利用者に選ばせる対象(`any` は「全部選んだ」状態として組み立てるので出さない)。
-    static var selectableTypes: [SpeechEngineType] { return [.avSpeechSynthesizer, .voicevox] }
+    static var selectableTypes: [SpeechEngineType] { return IrodoriConfiguration.supported ? [.avSpeechSynthesizer, .voicevox, .irodori] : [.avSpeechSynthesizer, .voicevox] }
 
     /// 画面に出す名前。
     var localizedName: String {
         switch self {
         case .any: return NSLocalizedString("SpeechEngineType_Any", comment: "すべて")
         case .avSpeechSynthesizer: return NSLocalizedString("SpeechEngineType_AVSpeechSynthesizer", comment: "システムの音声")
+        case .irodori: return "Irodori-TTS"
         case .voicevox: return NSLocalizedString("SpeechEngineType_VOICEVOX", comment: "VOICEVOX")
         }
+    }
+}
+
+/// Extend descriptors when another engine is implemented; unavailable engines are never advertised.
+enum SpeechLanguageEngineCatalog {
+    struct Descriptor {
+        let engine: SpeechEngineType
+        let languages: Set<String> // ISO language prefixes; system uses installed locale inventory.
+    }
+    static let descriptors = [Descriptor(engine: .voicevox, languages: ["ja"]), Descriptor(engine: .irodori, languages: ["ja"])]
+    static func engines(language: String, systemLanguages: Set<String>, voicevox: Bool, irodori: Bool,
+                        descriptors: [Descriptor] = descriptors) -> [SpeechEngineType] {
+        var result: [SpeechEngineType] = systemLanguages.contains(language) ? [.avSpeechSynthesizer] : []
+        let prefix = language.replacingOccurrences(of: "_", with: "-").split(separator: "-").first.map(String.init) ?? language
+        for item in descriptors where item.languages.contains(prefix) {
+            if item.engine == .voicevox && !voicevox || item.engine == .irodori && !irodori { continue }
+            if !result.contains(item.engine) { result.append(item.engine) }
+        }
+        return result
     }
 }
 
@@ -234,6 +261,7 @@ class CombinedSpeechBlock: Identifiable {
     let volume:Float
     var delay:TimeInterval
     let type:String
+    let fallbackVoiceIdentifier: String
 
     init(block:SpeechBlockInfo) {
         voiceIdentifier = block.voiceIdentifier
@@ -243,6 +271,7 @@ class CombinedSpeechBlock: Identifiable {
         volume = block.volume
         delay = block.delay
         type = block.type
+        fallbackVoiceIdentifier = block.fallbackVoiceIdentifier
         let speechText:String?
         if block.displayText == block.speechText {
             speechText = nil
@@ -291,6 +320,7 @@ class CombinedSpeechBlock: Identifiable {
             && checkFloatEqual(a: pitch, b: block.pitch)
             && checkFloatEqual(a: rate, b: block.rate)
             && checkFloatEqual(a: volume, b: block.volume)
+            && fallbackVoiceIdentifier == block.fallbackVoiceIdentifier
             && voiceIdentifier == block.voiceIdentifier
             && type == block.type
             else { return false }
@@ -327,6 +357,7 @@ class CombinedSpeechBlock: Identifiable {
             && checkFloatEqual(a: pitch, b: block.pitch)
             && checkFloatEqual(a: rate, b: block.rate)
             && checkFloatEqual(a: volume, b: block.volume)
+            && fallbackVoiceIdentifier == block.fallbackVoiceIdentifier
             && voiceIdentifier == block.voiceIdentifier
             && type == block.type
             else { return false }
@@ -686,13 +717,13 @@ class StoryTextClassifier {
         let head = String(text[text.startIndex..<cutIndex])
         let tail = String(text[cutIndex...])
         // delay(ピースを読み終えた後の間)は最後のピースにだけ残す。
-        let headBlock = SpeechBlockInfo(speechText: head, displayText: head, voiceIdentifier: block.voiceIdentifier, locale: block.locale, pitch: block.pitch, rate: block.rate, volume: block.volume, delay: 0, isMod: false, type: block.type)
-        let tailBlock = SpeechBlockInfo(speechText: tail, displayText: tail, voiceIdentifier: block.voiceIdentifier, locale: block.locale, pitch: block.pitch, rate: block.rate, volume: block.volume, delay: block.delay, isMod: false, type: block.type)
+        let headBlock = SpeechBlockInfo(speechText: head, displayText: head, voiceIdentifier: block.voiceIdentifier, locale: block.locale, pitch: block.pitch, rate: block.rate, volume: block.volume, delay: 0, isMod: false, type: block.type, fallbackVoiceIdentifier: block.fallbackVoiceIdentifier)
+        let tailBlock = SpeechBlockInfo(speechText: tail, displayText: tail, voiceIdentifier: block.voiceIdentifier, locale: block.locale, pitch: block.pitch, rate: block.rate, volume: block.volume, delay: block.delay, isMod: false, type: block.type, fallbackVoiceIdentifier: block.fallbackVoiceIdentifier)
         return (headBlock, tailBlock)
     }
 
     private static func splitOversizedVoicevoxPieceIfNeeded(block:SpeechBlockInfo) -> [SpeechBlockInfo] {
-        guard block.type == "VOICEVOX",
+        guard IrodoriConfiguration.isBufferedEngine(block.type),
               block.displayText.count > voicevoxHardCapLetterCount,
               block.isMod == false,
               block.displayText == block.speechText else {
@@ -724,7 +755,7 @@ class StoryTextClassifier {
         // delay(「読み上げ時の間の設定」由来のポーズ)はブロックの再生完了「後」に挟まる
         // 待ち時間なので、分割した場合は最後のピースにだけ引き継がせる。
         return pieces.enumerated().map { (i, text) in
-            SpeechBlockInfo(speechText: text, displayText: text, voiceIdentifier: block.voiceIdentifier, locale: block.locale, pitch: block.pitch, rate: block.rate, volume: block.volume, delay: i == pieces.count - 1 ? block.delay : 0, isMod: false, type: block.type)
+            SpeechBlockInfo(speechText: text, displayText: text, voiceIdentifier: block.voiceIdentifier, locale: block.locale, pitch: block.pitch, rate: block.rate, volume: block.volume, delay: i == pieces.count - 1 ? block.delay : 0, isMod: false, type: block.type, fallbackVoiceIdentifier: block.fallbackVoiceIdentifier)
         }
     }
 
@@ -736,7 +767,7 @@ class StoryTextClassifier {
         for block in speechBlockArray {
             let displayText = block.displayText
             let blockDisplayTextCount = displayText.count
-            let isVoicevox = block.type == "VOICEVOX"
+            let isVoicevox = IrodoriConfiguration.isBufferedEngine(block.type)
             let effectiveMinimumLetterCount = isVoicevox ? voicevoxMoreSplitMinimumLetterCount : moreSplitMinimumLetterCount
             var hasValidSuffix = false
             for lastLetter in splitTargetLastLetters {
@@ -1157,13 +1188,13 @@ class StoryTextClassifier {
                     if currentStartIndex != index {
                         let displayText = String(text[currentStartIndex..<index])
                         let speechText = displayText
-                        let blockInfo = SpeechBlockInfo(speechText: speechText, displayText: displayText, voiceIdentifier: speakerSetting.voiceIdentifier, locale: speakerSetting.locale, pitch: speakerSetting.pitch, rate: speakerSetting.rate, volume: speakerSetting.volume, delay: 0.0, isMod: false, type: speakerSetting.type)
+                        let blockInfo = SpeechBlockInfo(speechText: speechText, displayText: displayText, voiceIdentifier: speakerSetting.voiceIdentifier, locale: speakerSetting.locale, pitch: speakerSetting.pitch, rate: speakerSetting.rate, volume: speakerSetting.volume, delay: 0.0, isMod: false, type: speakerSetting.type, fallbackVoiceIdentifier: speakerSetting.fallbackVoiceIdentifier)
                         result.append(blockInfo)
                     }
                     let nextIndex = text.index(index, offsetBy: speechMod.before.count)
                     let displayText = String(text[index..<nextIndex])
                     let speechText = speechMod.after
-                    let blockInfo = SpeechBlockInfo(speechText: speechText, displayText: displayText, voiceIdentifier: speakerSetting.voiceIdentifier, locale: speakerSetting.locale, pitch: speakerSetting.pitch, rate: speakerSetting.rate, volume: speakerSetting.volume, delay: 0.0, isMod: true, type: speakerSetting.type)
+                    let blockInfo = SpeechBlockInfo(speechText: speechText, displayText: displayText, voiceIdentifier: speakerSetting.voiceIdentifier, locale: speakerSetting.locale, pitch: speakerSetting.pitch, rate: speakerSetting.rate, volume: speakerSetting.volume, delay: 0.0, isMod: true, type: speakerSetting.type, fallbackVoiceIdentifier: speakerSetting.fallbackVoiceIdentifier)
                     result.append(blockInfo)
                     index = nextIndex
                     currentStartIndex = nextIndex
@@ -1175,12 +1206,12 @@ class StoryTextClassifier {
         if currentStartIndex != index {
             let displayText = String(text[currentStartIndex..<index])
             let speechText = displayText
-            let blockInfo = SpeechBlockInfo(speechText: speechText, displayText: displayText, voiceIdentifier: speakerSetting.voiceIdentifier, locale: speakerSetting.locale, pitch: speakerSetting.pitch, rate: speakerSetting.rate, volume: speakerSetting.volume, delay: 0.0, isMod: false, type: speakerSetting.type)
+            let blockInfo = SpeechBlockInfo(speechText: speechText, displayText: displayText, voiceIdentifier: speakerSetting.voiceIdentifier, locale: speakerSetting.locale, pitch: speakerSetting.pitch, rate: speakerSetting.rate, volume: speakerSetting.volume, delay: 0.0, isMod: false, type: speakerSetting.type, fallbackVoiceIdentifier: speakerSetting.fallbackVoiceIdentifier)
             result.append(blockInfo)
         }
         // 遅延(間)はこのチャンクの最後のピースに付ける。
         if waitDelayTimeInSec > 0, let last = result.last {
-            result[result.count - 1] = SpeechBlockInfo(speechText: last.speechText, displayText: last.displayText, voiceIdentifier: last.voiceIdentifier, locale: last.locale, pitch: last.pitch, rate: last.rate, volume: last.volume, delay: waitDelayTimeInSec, isMod: last.isMod, type: last.type)
+            result[result.count - 1] = SpeechBlockInfo(speechText: last.speechText, displayText: last.displayText, voiceIdentifier: last.voiceIdentifier, locale: last.locale, pitch: last.pitch, rate: last.rate, volume: last.volume, delay: waitDelayTimeInSec, isMod: last.isMod, type: last.type, fallbackVoiceIdentifier: last.fallbackVoiceIdentifier)
         }
         return result
     }
@@ -1314,7 +1345,7 @@ class StoryTextClassifier {
         }
         return (waitConfigList.map {
             SpeechWaitConfig(targetText: $0.targetText, delayTimeInSec: $0.delayTimeInSec,
-                targetSpeechEngineTypeArray: [.voicevox])
+                targetSpeechEngineTypeArray: [.voicevox, .irodori])
         }, mods)
     }
 
@@ -1326,7 +1357,7 @@ class StoryTextClassifier {
 
     /// 既に開いてある Realm と、話者設定の使い回しを渡す版。
     /// 何作品もまとめて処理する時はこちらを使う(話者の引き直しが作品数ぶん減る)。
-    static func GatherStorySpeechSettings(realm:Realm, novelID:String, speakerCache:SpeakerSettingCache = SpeakerSettingCache()) -> StorySpeechSettings {
+    static func GatherStorySpeechSettings(realm:Realm, novelID:String, speakerCache:SpeakerSettingCache = SpeakerSettingCache(), page:Int?=nil) -> StorySpeechSettings {
         return { () -> StorySpeechSettings in
             let profiling = isGatherStorySpeechSettingsProfilingEnabled
             if profiling && isDataShapeLogged == false {
@@ -1439,7 +1470,7 @@ class StoryTextClassifier {
                 isOverrideRubyEnabled: isOverrideRubyEnabled,
                 notRubyCharactorStringArray: notRubyCharactorStringArray,
                 isDisableNarouRuby: isDisableNarouRuby,
-                manualDialogue: ManualDialogueSettings.load(realm: realm, novelID: novelID, cache: speakerCache)
+                manualDialogue: ManualDialogueSettings.load(realm: realm, novelID: novelID, cache: speakerCache, page:page)
             )
         }()
     }
@@ -1479,7 +1510,7 @@ class StoryTextClassifier {
     }
 
     static func CategorizeStoryText(story:Story, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
-        return CategorizeStoryText(story: story, settings: GatherStorySpeechSettings(novelID: story.novelID), withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
+        return CategorizeStoryText(story: story, settings: RealmUtil.RealmBlock{realm in GatherStorySpeechSettings(realm:realm,novelID:story.novelID,page:story.chapterNumber)}, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
     }
     #endif
 

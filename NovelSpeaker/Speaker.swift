@@ -9,15 +9,170 @@
 import Foundation
 import AVFoundation
 
+/// Availability and quality are objective inputs; quality is not a promise of personal preference.
+enum SystemVoiceSelection {
+    struct Candidate: Equatable {
+        let identifier: String
+        let language: String
+        let quality: Int
+    }
+    struct Identity: Equatable { let engine: String; let identifier: String }
+    static func normalizedLanguage(_ language: String?) -> String {
+        (language ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "@", maxSplits: 1).first.map(String.init)?
+            .replacingOccurrences(of: "_", with: "-").lowercased() ?? ""
+    }
+    static func select(_ voices: [Candidate], preferredIdentifier: String? = nil,
+                       language: String?, systemDefaultIdentifier: String? = nil) -> String? {
+        let available = voices.filter { !$0.identifier.isEmpty }
+        // A valid explicit choice remains authoritative, even when its stored locale differs.
+        if let id = preferredIdentifier, available.contains(where: { $0.identifier == id }) { return id }
+        func matching(_ tag: String) -> [Candidate] {
+            guard !tag.isEmpty else { return [] }
+            let exact = available.filter { normalizedLanguage($0.language) == tag }
+            if !exact.isEmpty { return exact }
+            let parts = tag.split(separator: "-")
+            let base = parts.first
+            if let script = parts.dropFirst().first(where: { $0.count == 4 }) {
+                let scriptMatches = available.filter {
+                    let other = normalizedLanguage($0.language).split(separator: "-")
+                    return other.first == base && other.dropFirst().contains(script)
+                }
+                if !scriptMatches.isEmpty { return scriptMatches }
+            }
+            return available.filter { normalizedLanguage($0.language).split(separator: "-").first == base }
+        }
+        var pool = matching(normalizedLanguage(language))
+        if pool.isEmpty, let system = available.first(where: { $0.identifier == systemDefaultIdentifier }) {
+            pool = matching(normalizedLanguage(system.language))
+        }
+        if pool.isEmpty { pool = available }
+        return pool.sorted {
+            if $0.quality != $1.quality { return $0.quality > $1.quality }
+            return $0.identifier < $1.identifier
+        }.first?.identifier
+    }
+    /// The standard setting is tried at most once. Its own failure goes straight to system speech.
+    static func shouldTryStandard(requested: Identity, standard: Identity?, alreadyTried: Bool,
+                                  isAvailable: (Identity) -> Bool) -> Bool {
+        guard !alreadyTried, let standard, standard != requested else { return false }
+        return isAvailable(standard)
+    }
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var cachedVoices: [AVSpeechSynthesisVoice]?
+    nonisolated(unsafe) private static var cachedAt: TimeInterval = 0
+    nonisolated(unsafe) private static var choices: [String: String] = [:]
+    static func invalidate() {
+        lock.lock(); defer { lock.unlock() }
+        cachedVoices = nil; choices.removeAll()
+    }
+    private static func inventoryLocked() -> [AVSpeechSynthesisVoice] {
+        let now = ProcessInfo.processInfo.systemUptime
+        if cachedVoices == nil || now - cachedAt >= 300 {
+            cachedVoices = AVSpeechSynthesisVoice.speechVoices(); cachedAt = now; choices.removeAll()
+        }
+        return cachedVoices ?? []
+    }
+    static func availableVoices() -> [AVSpeechSynthesisVoice] {
+        lock.lock(); defer { lock.unlock() }
+        return inventoryLocked()
+    }
+    static func exactVoice(identifier: String) -> AVSpeechSynthesisVoice? {
+        lock.lock(); defer { lock.unlock() }
+        return inventoryLocked().first { $0.identifier == identifier }
+    }
+    static func voice(preferredIdentifier: String? = nil, language: String?) -> AVSpeechSynthesisVoice? {
+        lock.lock(); defer { lock.unlock() }
+        let voices = inventoryLocked()
+        let targetLanguage = normalizedLanguage(language).isEmpty ? Locale.current.identifier : language
+        let key = (preferredIdentifier ?? "") + "|" + normalizedLanguage(targetLanguage)
+        let id: String
+        if let cached = choices[key] { id = cached }
+        else {
+            let candidates = voices.map { Candidate(identifier: $0.identifier, language: $0.language, quality: $0.quality.rawValue) }
+            id = select(candidates, preferredIdentifier: preferredIdentifier, language: targetLanguage,
+                        systemDefaultIdentifier: AVSpeechSynthesisVoice().identifier) ?? ""
+            choices[key] = id
+        }
+        // Use the enumerated object; identifier initializers may silently substitute another voice.
+        return voices.first { $0.identifier == id }
+    }
+    static func languageMatches(_ lhs: String?, _ rhs: String?) -> Bool {
+        let a = normalizedLanguage(lhs).split(separator: "-").first
+        let b = normalizedLanguage(rhs).split(separator: "-").first
+        return a != nil && a == b
+    }
+    static func individualFallbackVoice(identifier: String, language: String?) -> AVSpeechSynthesisVoice {
+        let target = normalizedLanguage(language).isEmpty ? "ja-JP" : language!
+        if let exact = exactVoice(identifier: identifier), languageMatches(exact.language, target) { return exact }
+        return voice(language: target) ?? osFallback(language: target)
+    }
+    static func osFallback(language: String?) -> AVSpeechSynthesisVoice {
+        let tag = normalizedLanguage(normalizedLanguage(language).isEmpty ? Locale.current.identifier : language)
+        if !tag.isEmpty, let voice = AVSpeechSynthesisVoice(language: tag),
+           normalizedLanguage(voice.language).split(separator: "-").first == tag.split(separator: "-").first { return voice }
+        return AVSpeechSynthesisVoice()
+    }
+}
+
 protocol SpeakRangeDelegate {
     func willSpeakRange(range:NSRange)
     func finishSpeak(isCancel:Bool, speechString:String)
+    /// 未読のまま中断した通知。読み終わりによるページ送りとは分離する。
+    func interruptSpeak(reason: String)
+    func interruptSpeakForIrodoriExhaustion(reason: String, eventID: UUID)
+}
+
+extension SpeakRangeDelegate {
+    func interruptSpeak(reason: String) {}
+    func interruptSpeakForIrodoriExhaustion(reason: String, eventID: UUID) { interruptSpeak(reason: reason) }
 }
 
 // MultiVoiceSpeaker が AVSpeechSynthesizer(Speaker)/VOICEVOX(VoicevoxSpeaker) のどちらでも
 // 同じように扱えるようにするための、Speaker の実質的なインターフェース切り出し。
 // AVSpeechSynthesisVoice に依存する部分(voice/SetVoiceWith)は各エンジン固有の話者選択方法が
 // 違いすぎるためここには含めず、MultiVoiceSpeaker.getSpeaker() 側でエンジンごとに設定する。
+/// Irodori-only normalized slider -> physical PCM playback multiplier.
+/// Reader temporary-rate adjustment is applied to the slider before this conversion.
+enum IrodoriPlaybackRate {
+    static func multiplier(from rate: Float) -> Float {
+        let safe = rate.isNaN ? AVSpeechUtteranceDefaultSpeechRate : rate
+        let x = min(Float(1), max(Float(0), safe))
+        return max(Float(1.0 / 32.0), x <= 0.5 ? 2 * x : 1 + 6 * (x - 0.5))
+    }
+}
+
+/// Approximate Irodori -> system fallback calibration only. No stored-rate migration.
+/// Lower domain: mean Mac Kyoko/Otoya cubic; upper: measured pooled median knots.
+/// Neither is an O-ren/iOS calibration. Censored high-speed targets cannot be matched.
+enum IrodoriFallbackRate {
+    static func systemRate(from mainRate: Float) -> Float {
+        systemRate(fromMultiplier: IrodoriPlaybackRate.multiplier(from: mainRate))
+    }
+    static func systemRate(fromMultiplier multiplier: Float) -> Float {
+        let safe = multiplier.isNaN ? Float(1) : multiplier
+        let m = min(Float(4), max(Float(1.0 / 32.0), safe))
+        guard m > Float(0.6) else { return AVSpeechUtteranceMinimumSpeechRate }
+        if m <= 2 {
+            let z = min(1.0, max(0.0, (Double(m) / 2 - 0.3) / 0.7))
+            let u = 1.0 - z
+            return Float(3 * 0.538105 * z * u * u + 3 * 0.57986 * z * z * u + 0.62262 * z * z * z)
+        }
+        // 2x anchor retains the accepted cubic. Remaining knots are matched-duration
+        // medians (6 texts x 2 references x 2 Mac voices); 4x includes 5/24 censored
+        // samples capped at AV max, not reported as successful matches.
+        let values: [Float] = [0.62262, 0.6999497, 0.77638996, 0.8596867, 0.93438786]
+        let position = (m - 2) * 2
+        let i = min(3, Int(position))
+        let value = values[i] + (values[i + 1] - values[i]) * (position - Float(i))
+        return min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, value))
+    }
+    /// Buffered Irodori keeps the normalized slider for its own PCM conversion.
+    static func apply(to speaker: SpeechEngineSpeaking, requestedType: String, mainRate: Float) {
+        speaker.rate = requestedType == "IRODORI" && speaker is Speaker ? systemRate(from: mainRate) : mainRate
+    }
+}
+
 protocol SpeechEngineSpeaking: AnyObject {
     func Speech(text:String)
     func Stop()
@@ -325,7 +480,7 @@ class Speaker: NSObject, AVSpeechSynthesizerDelegate, SpeechEngineSpeaking {
     private let completionWait = SpeechCompletionWait()
     private var speechGeneration = 0
     var synthesizer = AVSpeechSynthesizer()
-    var m_Voice:AVSpeechSynthesisVoice = AVSpeechSynthesisVoice(language: "ja-JP") ?? AVSpeechSynthesisVoice()
+    var m_Voice:AVSpeechSynthesisVoice = SystemVoiceSelection.voice(language: Locale.current.identifier) ?? SystemVoiceSelection.osFallback(language: Locale.current.identifier)
     var m_Pitch:Float = 1.0
     var m_Rate:Float = AVSpeechUtteranceDefaultSpeechRate
     var m_Volume:Float = 1.0
@@ -412,19 +567,11 @@ class Speaker: NSObject, AVSpeechSynthesizerDelegate, SpeechEngineSpeaking {
         set(value) { m_Voice = value }
     }
     func SetVoiceWith(identifier:String, language:String) {
-        if let voice = AVSpeechSynthesisVoice(identifier: identifier) {
-            m_Voice = voice
-            return
-        }
-        if let voice = AVSpeechSynthesisVoice(language: language) {
-            m_Voice = voice
-            return
-        }
+        m_Voice = SystemVoiceSelection.voice(preferredIdentifier: identifier, language: language)
+            ?? SystemVoiceSelection.osFallback(language: language)
     }
     func SetVoiceWith(language:String) {
-        if let voice = AVSpeechSynthesisVoice(language: language) {
-            m_Voice = voice
-        }
+        m_Voice = SystemVoiceSelection.voice(language: language) ?? SystemVoiceSelection.osFallback(language: language)
     }
     var pitch:Float {
         get { return m_Pitch }
@@ -527,7 +674,7 @@ class Speaker: NSObject, AVSpeechSynthesizerDelegate, SpeechEngineSpeaking {
 #if false // AVSpeechSynthesizer を開放するとメモリ解放できそうなので必要なくなりました
 class Speaker_WithoutWillSpeakRange: NSObject, AVSpeechSynthesizerDelegate {
     var synthesizer = AVSpeechSynthesizer()
-    var m_Voice:AVSpeechSynthesisVoice = AVSpeechSynthesisVoice(language: "ja-JP") ?? AVSpeechSynthesisVoice()
+    var m_Voice:AVSpeechSynthesisVoice = SystemVoiceSelection.voice(language: Locale.current.identifier) ?? SystemVoiceSelection.osFallback(language: Locale.current.identifier)
     var m_Pitch:Float = 1.0
     var m_Rate:Float = AVSpeechUtteranceDefaultSpeechRate
     var m_Volume:Float = 1.0
@@ -577,19 +724,11 @@ class Speaker_WithoutWillSpeakRange: NSObject, AVSpeechSynthesizerDelegate {
         set(value) { m_Voice = value }
     }
     func SetVoiceWith(identifier:String, language:String) {
-        if let voice = AVSpeechSynthesisVoice(identifier: identifier) {
-            m_Voice = voice
-            return
-        }
-        if let voice = AVSpeechSynthesisVoice(language: language) {
-            m_Voice = voice
-            return
-        }
+        m_Voice = SystemVoiceSelection.voice(preferredIdentifier: identifier, language: language)
+            ?? SystemVoiceSelection.osFallback(language: language)
     }
     func SetVoiceWith(language:String) {
-        if let voice = AVSpeechSynthesisVoice(language: language) {
-            m_Voice = voice
-        }
+        m_Voice = SystemVoiceSelection.voice(language: language) ?? SystemVoiceSelection.osFallback(language: language)
     }
     var pitch:Float {
         get { return m_Pitch }

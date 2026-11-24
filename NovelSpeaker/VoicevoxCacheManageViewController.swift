@@ -155,7 +155,7 @@ class VoicevoxCacheManageViewController: FormViewController, UISearchBarDelegate
         }
         var summary = VoicevoxDiskCacheSummary.empty
         for novelID in targets {
-            summary = summary + VoicevoxDiskCacheStore.shared.summary(novelID: novelID)
+            summary = summary + VoicevoxDiskCacheStore.shared.summary(novelID: novelID) + VoicevoxDiskCacheStore.shared.temporarySummary(novelID: novelID)
         }
         _ = NiftyUtility.EasyDialogTwoButton(
             viewController: self,
@@ -392,10 +392,23 @@ class VoicevoxCacheManageViewController: FormViewController, UISearchBarDelegate
         }
         form +++ summarySection
 
-        form +++ limitSection()
+        form +++ Section(footer: NSLocalizedString("PreGeneratedAudio_RemoveTemporaryHelp", comment: ""))
+        <<< LabelRow() {
+            let temporary = VoicevoxDiskCacheStore.shared.temporaryTotalSummary()
+            $0.title = String(format: NSLocalizedString("PreGeneratedAudio_TemporaryMinutesSize", comment: ""), temporary.audioSeconds / 60, Double(temporary.byteCount) / 1024 / 1024)
+            $0.cell.accessibilityIdentifier = "PreGeneratedTemporarySummary"
+            $0.cell.textLabel?.numberOfLines = 0
+        }
+
+        <<< ButtonRow() {
+            $0.title = NSLocalizedString("PreGeneratedAudio_RemoveAllTemporary", comment: "")
+            $0.cell.textLabel?.numberOfLines = 0
+            $0.cell.accessibilityIdentifier = "RemoveAllTemporaryAudio"
+        }.cellUpdate { cell, _ in cell.textLabel?.textAlignment = .left; cell.textLabel?.textColor = cell.tintColor }
+        .onCellSelection { [weak self] _, _ in self?.confirmRemoveAllTemporary() }
 
         let allNovelIDs = VoicevoxDiskCacheStore.shared.cachedNovelIDs()
-        if allNovelIDs.isEmpty {
+        if allNovelIDs.isEmpty && VoicevoxDiskCacheStore.shared.temporaryTotalSummary().byteCount == 0 {
             let emptySection = Section()
             emptySection <<< LabelRow() {
                 $0.title = NSLocalizedString("VoicevoxCacheManage_Empty", comment: "事前生成音声はありません。")
@@ -446,7 +459,7 @@ class VoicevoxCacheManageViewController: FormViewController, UISearchBarDelegate
                 title: NSLocalizedString("VoicevoxCacheManage_RemoveAllTitle", comment: "事前生成音声を全て削除"),
                 message: String(format: NSLocalizedString(
                     "VoicevoxCacheManage_RemoveAllMessageFormat",
-                    comment: "事前生成音声(%@)を全て削除します。"), Self.sizeText(total)),
+                    comment: "事前生成音声(%@)を全て削除します。"), Self.sizeText(total + VoicevoxDiskCacheStore.shared.temporaryTotalSummary())),
                 button1Title: NSLocalizedString("Cancel_button", comment: "キャンセル"),
                 button1Action: nil,
                 button2Title: NSLocalizedString("OK_button", comment: "OK"),
@@ -460,6 +473,18 @@ class VoicevoxCacheManageViewController: FormViewController, UISearchBarDelegate
                 })
         })
         form +++ allSection
+    }
+
+    private func confirmRemoveAllTemporary() {
+        let temporary = VoicevoxDiskCacheStore.shared.temporaryTotalSummary()
+        let alert = UIAlertController(title: NSLocalizedString("PreGeneratedAudio_RemoveAllTemporary", comment: ""),
+            message: String(format: NSLocalizedString("PreGeneratedAudio_RemoveTemporaryConfirm", comment: ""), Self.sizeText(temporary)), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: NSLocalizedString("Cancel_button", comment: ""), style: .cancel))
+        alert.addAction(UIAlertAction(title: NSLocalizedString("PreGeneratedAudio_DeleteTemporaryConfirmButton", comment: ""), style: .destructive) { [weak self] _ in
+            VoicevoxDiskCacheStore.shared.removeAllTemporary()
+            DispatchQueue.main.async { self?.reload() }
+        })
+        present(alert, animated: true)
     }
 
     /// 並び替え。小説の情報は1回の Realm ブロックでまとめて拾う
@@ -512,68 +537,6 @@ class VoicevoxCacheManageViewController: FormViewController, UISearchBarDelegate
             guard let selected = SortType.allCases.first(where: { $0.title == row.value }) else { return }
             self.sortType = selected
             DispatchQueue.main.async { self.reload() }
-        })
-        return section
-    }
-
-    /// 容量の選択肢(MB)。
-    /// StepperRow だと題目と数値が同じ行で重なって読めなくなったので、選択式にする
-    ///(0.5GB刻みで64GBまで押し続ける、という操作もつらい)。
-    ///
-    /// 上限は 512GB まで用意する。音声1時間ぶんで約15MBなので 512GB は3万時間以上に相当し、
-    /// 「足りない」と言われる事はまず無いはず。
-    /// 空き容量の下限は 4TB まで。Catalyst で Mac 上で動く時は
-    /// 桁違いのストレージが見えるため。
-    private static let totalLimitChoices: [Int] = [
-        0, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
-    ]
-    private static let freeSpaceChoices: [Int] = [
-        0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304,
-    ]
-
-    private static func capacityText(megabytes: Int, zeroText: String) -> String {
-        if megabytes <= 0 { return zeroText }
-        if megabytes >= 1024 * 1024 {
-            let terabytes = Double(megabytes) / 1024 / 1024
-            return terabytes == terabytes.rounded() ? "\(Int(terabytes))TB" : String(format: "%.1fTB", terabytes)
-        }
-        if megabytes >= 1024 {
-            let gigabytes = Double(megabytes) / 1024
-            return gigabytes == gigabytes.rounded() ? "\(Int(gigabytes))GB" : String(format: "%.1fGB", gigabytes)
-        }
-        return "\(megabytes)MB"
-    }
-
-    private func limitSection() -> Section {
-        let unlimitedText = NSLocalizedString("VoicevoxCacheManage_Unlimited", comment: "無制限")
-        let doNotStopText = NSLocalizedString("VoicevoxCacheManage_DoNotStop", comment: "止めない")
-        let section = Section(NSLocalizedString("VoicevoxCacheManage_LimitSectionTitle", comment: "使ってよい容量"))
-        section <<< PickerInputRow<String>() {
-            $0.title = NSLocalizedString("VoicevoxCacheManage_TotalLimitRowTitle", comment: "音声の合計の上限")
-            $0.options = Self.totalLimitChoices.map { Self.capacityText(megabytes: $0, zeroText: unlimitedText) }
-            $0.value = Self.capacityText(megabytes: VoicevoxCacheLimits.maximumTotalMegabytes, zeroText: unlimitedText)
-            $0.cell.textLabel?.numberOfLines = 0
-        }.onChange({ row in
-            guard let value = row.value,
-                  let megabytes = Self.totalLimitChoices.first(where: { Self.capacityText(megabytes: $0, zeroText: unlimitedText) == value }) else { return }
-            VoicevoxCacheLimits.maximumTotalMegabytes = megabytes
-        })
-        section <<< PickerInputRow<String>() {
-            $0.title = NSLocalizedString("VoicevoxCacheManage_FreeSpaceLimitRowTitle", comment: "空き容量がこれを切ったら止める")
-            $0.options = Self.freeSpaceChoices.map { Self.capacityText(megabytes: $0, zeroText: doNotStopText) }
-            $0.value = Self.capacityText(megabytes: VoicevoxCacheLimits.minimumFreeMegabytes, zeroText: doNotStopText)
-            $0.cell.textLabel?.numberOfLines = 0
-        }.onChange({ row in
-            guard let value = row.value,
-                  let megabytes = Self.freeSpaceChoices.first(where: { Self.capacityText(megabytes: $0, zeroText: doNotStopText) == value }) else { return }
-            VoicevoxCacheLimits.minimumFreeMegabytes = megabytes
-        })
-        section <<< SwitchRow() {
-            $0.title = NSLocalizedString("VoicevoxCacheManage_StoresWhilePlayingRowTitle", comment: "読み上げ中に合成した分も貯める")
-            $0.value = VoicevoxCacheLimits.storesWhilePlaying
-            $0.cell.textLabel?.numberOfLines = 0
-        }.onChange({ row in
-            VoicevoxCacheLimits.storesWhilePlaying = row.value ?? true
         })
         return section
     }

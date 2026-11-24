@@ -72,6 +72,8 @@ final class VoicevoxAudioProvider {
     /// あえてメモリ層だけを見る。貯金の計算は「再生が途切れずに進めるか」ではなく
     /// 「先行合成をこれ以上急ぐ必要があるか」の判断材料なので、
     /// ディスクに作り置きがあるかどうかとは別の数字として扱う。
+    func availableMemoryKeys(among keys: Set<String>) -> Set<String> { wavCache.availableKeys(among: keys) }
+
     func memoryByteCount(key: String) -> Int? {
         return wavCache.byteCount(key: key)
     }

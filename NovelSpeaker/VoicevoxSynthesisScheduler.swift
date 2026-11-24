@@ -46,12 +46,28 @@ extension VoicevoxSynthesisEngine {
 
 final class VoicevoxSynthesisScheduler: @unchecked Sendable {
 
+    struct PlaybackContext: Equatable, Sendable {
+        let novelID: String
+        let chapterNumber: Int
+        let blockIndex: Int
+    }
+
     struct Request: Equatable, Sendable {
         /// キャッシュの鍵(メモリ・ディスク共通)。呼び出し側が計算して渡す。
         let key: String
         let text: String
         let styleId: UInt32
         var session: VoicevoxSynthesisSession? = nil
+        var allowsEngineSwitch = true
+        var playbackContext: PlaybackContext? = nil
+        // Entry generation travels across the ownership wait; old speculative work cannot reload.
+        var schedulingGeneration: Int? = nil
+        #if DEBUG
+        var flowIdentifier: String? = nil
+        #endif
+        var voiceIdentifier: String? = nil
+        // Captured when queued, so deleting audio also rejects an older synthesis finishing later.
+        var diskWriteGeneration = VoicevoxDiskCacheStore.shared.writeGeneration
     }
 
     /// 作り足しの1件が持つ「どこへ置くか」。
@@ -110,6 +126,9 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
     // MARK: - 行列の中身
 
     private final class Entry {
+        #if DEBUG
+        let flowID = UUID().uuidString
+        #endif
         let request: Request
         /// 先行合成としての優先度(再生位置からの近さ)。nil なら作り足しのみ。
         var blockIndex: Int?
@@ -168,12 +187,37 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
     }
 
     func checkSession(_ session: VoicevoxSynthesisSession) throws {
-        guard isSessionCurrent(session) else { throw CancellationError() }
+        guard isSessionCurrent(session) else {
+            #if DEBUG
+            lock.lock()
+            print("[IrodoriFlow] scheduler.session_reject requested=\(session.generation) current=\(sessionGeneration) accepting=\(acceptingRequests)")
+            lock.unlock()
+            #endif
+            throw CancellationError()
+        }
+    }
+
+    func isCurrentRecoveryRequest(_ request: Request) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return acceptingRequests && request.session?.generation == sessionGeneration
+            && request.schedulingGeneration == generation
+    }
+
+    func isCurrentPlaybackDemand(_ request: Request) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return acceptingRequests && request.session?.generation == sessionGeneration
+            && request.schedulingGeneration == generation
+            && entries[request.key]?.isNeededForPlaybackNow == true
     }
 
     private func admittedRequestLocked(_ request: Request) -> Request? {
         guard acceptingRequests,
-              request.session == nil || request.session?.generation == sessionGeneration else { return nil }
+              request.session == nil || request.session?.generation == sessionGeneration else {
+            #if DEBUG
+            if request.styleId == IrodoriConfiguration.styleID { print("[IrodoriFlow] scheduler.admission_reject key=\(request.key.prefix(12)) requested=\(String(describing: request.session)) current_session=\(sessionGeneration) accepting=\(acceptingRequests)") }
+            #endif
+            return nil
+        }
         var admitted = request
         admitted.session = VoicevoxSynthesisSession(generation: sessionGeneration)
         return admitted
@@ -286,6 +330,23 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
     /// 合成中でも、完成すれば同じ結果を受け取れる。ここで待った時間が
     /// そのまま無音になるので、行列の中では常に先頭に来る。
     func resultForPlayback(request: Request) async throws -> Data {
+        let demandGeneration = currentSchedulingGeneration()
+        do { return try await enqueuePlayback(request: request) }
+        catch is BufferedSpeculationDeferred {
+            // A new demand may have joined old speculation while its lease was waiting.
+            // Retry once as demand after that entry has resolved. A stopped/old caller
+            // cannot resurrect playback, and completed native audio is never regenerated.
+            try Task.checkCancellation()
+            guard demandGeneration == currentSchedulingGeneration() else { throw CancellationError() }
+            return try await enqueuePlayback(request: request)
+        }
+    }
+
+    private func currentSchedulingGeneration() -> Int {
+        lock.lock(); defer { lock.unlock() }; return generation
+    }
+
+    private func enqueuePlayback(request: Request) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             lock.lock()
             guard let request = admittedRequestLocked(request) else {
@@ -300,6 +361,9 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             }()
             entry.isNeededForPlaybackNow = true
             entry.waiters.append(continuation)
+            #if DEBUG
+            if request.styleId == IrodoriConfiguration.styleID { print("[IrodoriFlow] scheduler.attach id=\(entry.flowID) key=\(request.key.prefix(12)) kind=demand in_flight=\(entry.isInFlight) generation=\(entry.generation)") }
+            #endif
             lock.unlock()
             startWorkerIfNeeded()
         }
@@ -331,6 +395,9 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
                 nextFillOrder += 1
             }
             entry.waiters.append(continuation)
+            #if DEBUG
+            if request.styleId == IrodoriConfiguration.styleID { print("[IrodoriFlow] scheduler.attach id=\(entry.flowID) key=\(request.key.prefix(12)) kind=fill in_flight=\(entry.isInFlight) generation=\(entry.generation)") }
+            #endif
             lock.unlock()
             startWorkerIfNeeded()
         }
@@ -362,6 +429,9 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             guard acceptingRequests && session.generation == sessionGeneration else { return }
         }
         generation += 1
+        #if DEBUG
+        print("[IrodoriFlow] scheduler.prefetch_cancel generation=\(generation) session=\(String(describing: session)) entries=\(entries.count)")
+        #endif
         for (key, entry) in entries {
             guard entry.isInFlight == false, entry.waiters.isEmpty, entry.fillDestination == nil else { continue }
             entries.removeValue(forKey: key)
@@ -455,9 +525,25 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         return next
     }
 
+    #if DEBUG
+    private func flowKind(_ entry: Entry) -> String {
+        lock.lock(); defer { lock.unlock() }
+        return entry.isNeededForPlaybackNow ? "demand" : entry.blockIndex != nil ? "prefetch" : "fill"
+    }
+    #endif
+
     /// 1件を仕上げる。合成するのは「どの置き場所にも無い」と分かった時だけ。
     private func process(_ entry: Entry) async {
-        let request = entry.request
+        var request = entry.request
+        request.schedulingGeneration = entry.generation
+        #if DEBUG
+        request.flowIdentifier = entry.flowID
+        #endif
+        #if DEBUG
+        let flowID = entry.flowID
+        print("[IrodoriFlow] scheduler.begin id=\(flowID) key=\(request.key.prefix(12)) style=\(request.styleId) kind=\(flowKind(entry)) block=\(String(describing: request.playbackContext?.blockIndex)) generation=\(entry.generation) session=\(String(describing: request.session)) t=\(Date().timeIntervalSince1970)")
+        defer { print("[IrodoriFlow] scheduler.end id=\(flowID) key=\(request.key.prefix(12))") }
+        #endif
 
         // 既に出来ている物は作らない(これが「同じ鍵を二度合成しない」の実体)。
         if let wav = storage.peekMemory(request) {
@@ -489,7 +575,11 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         }
 
         do {
+            request.allowsEngineSwitch = allowsEngineSwitch(for: entry)
             let wav = try await engine.synthesizeBlock(request: request)
+            if request.styleId == IrodoriConfiguration.styleID && request.key != VoicevoxDiskCacheStore.key(text: request.text, styleId: request.styleId, voiceIdentifier: request.voiceIdentifier) {
+                throw CancellationError()
+            }
             // 待っている人(再生・作り足し)を先に起こす。置く作業で再生を待たせない。
             let flags = resolve(entry, with: .success(wav))
             if flags.storesToMemory {
@@ -501,11 +591,19 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             // 置く作業は合成の 0.62%(実測)しかかからないので、直列で構わない。
             storage.storeToDisk(request, wav, flags.fillDestination)
         } catch {
+            #if DEBUG
+            print("[IrodoriFlow] scheduler.failure id=\(flowID) type=\(type(of: error)) cancelled=\(error is CancellationError) deferred=\(error is BufferedSpeculationDeferred)")
+            #endif
             let flags = resolve(entry, with: .failure(error))
-            if flags.hadWaiters == false && !(error is CancellationError) {
+            if flags.hadWaiters == false && !(error is CancellationError) && !(error is BufferedSpeculationDeferred) {
                 storage.onUnobservedError(request, error)
             }
         }
+    }
+
+    private func allowsEngineSwitch(for entry: Entry) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return entry.isNeededForPlaybackNow || entry.fillDestination?.isPermanent == true
     }
 
     /// 待ち人がいないままなら行列から外す(いたら false)。
@@ -546,5 +644,222 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             waiter.resume(with: result)
         }
         return (storesToMemory, fillDestination, waiters.isEmpty == false)
+    }
+}
+
+
+struct BufferedSpeculationDeferred: Error {}
+
+struct BufferedPlaybackFrontierState: Sendable {
+    var foreground: Bool
+    var playing: Bool
+    var currentRequest: Bool
+    var sessionMatches: Bool
+    var chapterMatches: Bool
+    var frontierMatches: Bool
+    var permitsHandoff: Bool {
+        foreground && playing && currentRequest && sessionMatches && chapterMatches && frontierMatches
+    }
+    static func matchesFrontier(current: Int, target: Int, key: String,
+                                keyAt: (Int) -> String?, isAvailable: (String) -> Bool) -> Bool {
+        guard current >= 0, target > current else { return false }
+        for index in (current + 1)...target {
+            guard let candidate = keyAt(index) else { continue }
+            if !isAvailable(candidate) { return index == target && candidate == key }
+        }
+        return false
+    }
+}
+
+struct IrodoriPlaybackRecoveryState: Sendable {
+    var foreground: Bool
+    var playing: Bool
+    var currentIrodori: Bool
+    var currentRequest: Bool
+    var playbackSessionMatches: Bool
+    var permitsRecovery: Bool { foreground && playing && currentIrodori && currentRequest && playbackSessionMatches }
+}
+
+/// A lease spans every await in a native synthesis, including CPU-budget waits.
+/// Actor isolation alone is insufficient because actors reenter while awaiting.
+actor BufferedModelOwnership {
+    enum Engine: Equatable, Sendable { case voicevox, irodori }
+    private let unload: @Sendable (Engine) async throws -> Void
+    private var owner: Engine?
+    #if DEBUG
+    private var flowRejection: String?
+    private var flowRejectionCount = 0
+    private func flushFlowRejections() {
+        if let signature = flowRejection, flowRejectionCount > 1 {
+            print("[IrodoriFlow] ownership.reject_summary signature=\(signature) count=\(flowRejectionCount) last_revision=\(revision)")
+        }
+        flowRejection = nil; flowRejectionCount = 0
+    }
+    #endif
+    private var busy = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var idleTask: Task<Void, Never>?
+    private var revision: UInt64 = 0
+    private let idleNanoseconds: UInt64
+    private let automaticallyReleasesVoicevox: Bool
+
+    init(idleNanoseconds: UInt64 = 30_000_000_000,
+         automaticallyReleasesVoicevox: Bool = true,
+         unload: @escaping @Sendable (Engine) async throws -> Void) {
+        self.idleNanoseconds = idleNanoseconds
+        self.automaticallyReleasesVoicevox = automaticallyReleasesVoicevox
+        self.unload = unload
+    }
+
+    private func acquire() async {
+        if !busy { busy = true; return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    private func unlock() {
+        if waiters.isEmpty { busy = false }
+        else { waiters.removeFirst().resume() }
+    }
+    func withEngine<T: Sendable>(_ target: Engine, allowsSwitch: Bool = true,
+                                recoverUnowned: (@Sendable () async -> Bool)? = nil,
+                                authorizeSpeculation: (@Sendable () async -> Bool)? = nil,
+                                operation: @Sendable () async throws -> T) async throws -> T {
+        await acquire()
+        idleTask?.cancel(); idleTask = nil
+        revision &+= 1
+        defer { scheduleIdleRelease(); unlock() }
+        #if DEBUG
+        if Task.isCancelled {
+            print("[IrodoriFlow] ownership.task_cancelled revision=\(revision) target=\(target) owner=\(String(describing: owner)) allowsSwitch=\(allowsSwitch)")
+        }
+        #endif
+        try Task.checkCancellation()
+        // The lease covers validation, unloading, and native work. Speculation may hand off
+        // only at the current playback frontier, never on a stale chapter/session.
+        let frontierAuthorized: Bool
+        if !allowsSwitch, let authorizeSpeculation {
+            guard await authorizeSpeculation() else { throw BufferedSpeculationDeferred() }
+            try Task.checkCancellation()
+            frontierAuthorized = true
+        } else { frontierAuthorized = false }
+        // A resumed active playback may reacquire an unowned Irodori model, never evict.
+        // Keep the lease while checking eligibility: other callers/idle release cannot change owner.
+        let recoveredUnowned: Bool
+        if !allowsSwitch, target == .irodori, owner == nil, let recoverUnowned {
+            recoveredUnowned = await recoverUnowned()
+            try Task.checkCancellation()
+        } else { recoveredUnowned = false }
+        // Only the authorized playback frontier may switch; unrelated speculation cannot.
+        guard allowsSwitch || frontierAuthorized || owner == target || (owner == nil && recoveredUnowned) else {
+            #if DEBUG
+            let signature = "target=\(target) owner=\(String(describing: owner)) allowsSwitch=\(allowsSwitch) taskCancelled=\(Task.isCancelled)"
+            if flowRejection != signature { flushFlowRejections(); flowRejection = signature }
+            flowRejectionCount += 1
+            if flowRejectionCount == 1 {
+                print("[IrodoriFlow] ownership.reject revision=\(revision) \(signature) count=1")
+            } else if flowRejectionCount % 128 == 0 {
+                print("[IrodoriFlow] ownership.reject_summary revision=\(revision) \(signature) count=\(flowRejectionCount)")
+            }
+            #endif
+            throw CancellationError()
+        }
+        #if DEBUG
+        flushFlowRejections()
+        #endif
+        #if !os(watchOS) && !targetEnvironment(macCatalyst)
+        let allocationSwitch = owner != target
+        #endif
+        if owner != target {
+            if let previous = owner {
+                #if DEBUG
+                print("[IrodoriFlow] ownership.release revision=\(revision) owner=\(previous) reason=switch target=\(target)")
+                #endif
+                #if !os(watchOS) && !targetEnvironment(macCatalyst)
+                try await diagnosticUnload(previous, reason: "switch_to_" + String(describing: target))
+                #else
+                try await unload(previous)
+                #endif
+                owner = nil
+            }
+            try Task.checkCancellation()
+            if frontierAuthorized, let authorizeSpeculation {
+                guard await authorizeSpeculation() else { throw BufferedSpeculationDeferred() }
+                try Task.checkCancellation()
+            }
+            owner = target
+            #if DEBUG
+            print("[IrodoriFlow] ownership.acquire revision=\(revision) owner=\(target) allowsSwitch=\(allowsSwitch) reason=\(frontierAuthorized ? "playback_frontier" : recoveredUnowned ? "active_playback_unowned" : "explicit_or_demand")")
+            #endif
+        }
+        do {
+            #if !os(watchOS) && !targetEnvironment(macCatalyst)
+            if allocationSwitch { IrodoriAllocationTrace.emit("engine.acquire", owner: "o" + String(revision), detail: "engine=\(target)") }
+            let result = try await IrodoriAllocationTrace.$ownershipID.withValue("o" + String(revision)) { try await operation() }
+            #else
+            let result = try await operation()
+            #endif
+            try Task.checkCancellation()
+            #if !os(watchOS) && !targetEnvironment(macCatalyst)
+            if allocationSwitch { IrodoriAllocationTrace.emit("engine.operation_end", owner: "o" + String(revision), detail: "engine=\(target)") }
+            #endif
+            return result
+        } catch {
+            // Partial loads must be released before another engine may load.
+            // If release fails, retain ownership so the next switch retries it.
+            #if DEBUG
+            print("[IrodoriFlow] ownership.release revision=\(revision) owner=\(target) reason=operation_error cancelled=\(error is CancellationError) taskCancelled=\(Task.isCancelled)")
+            #endif
+            do {
+                #if !os(watchOS) && !targetEnvironment(macCatalyst)
+                try await diagnosticUnload(target, reason: "operation_error")
+                #else
+                try await unload(target)
+                #endif
+                owner = nil
+            } catch {}
+            throw error
+        }
+    }
+    #if !os(watchOS) && !targetEnvironment(macCatalyst)
+    private func diagnosticUnload(_ target: Engine, reason: String) async throws {
+        let correlation = "o" + String(revision)
+        try await IrodoriAllocationTrace.$ownershipID.withValue(correlation) {
+            IrodoriAllocationTrace.emit("engine.unload_begin", detail: "engine=\(target) reason=\(reason)")
+            do {
+                try await unload(target)
+                IrodoriAllocationTrace.emit("engine.unload_end", detail: "engine=\(target) reason=\(reason)")
+            } catch {
+                IrodoriAllocationTrace.emit("engine.unload_failure", detail: "engine=\(target) reason=\(reason) error_type=\(String(describing: type(of: error)))")
+                throw error
+            }
+        }
+    }
+    #endif
+    private func scheduleIdleRelease() {
+        // VOICEVOX already has session/batch lifetime owners and its own idle timer.
+        if owner == .voicevox && !automaticallyReleasesVoicevox { return }
+        let expected = revision
+        idleTask = Task { [weak self, idleNanoseconds] in
+            do { try await Task.sleep(nanoseconds: idleNanoseconds) } catch { return }
+            await self?.releaseIfIdle(expected)
+        }
+    }
+    private func releaseIfIdle(_ expected: UInt64) async {
+        guard !busy, revision == expected, let current = owner else { return }
+        busy = true
+        defer { unlock() }
+        #if DEBUG
+        flushFlowRejections()
+        print("[IrodoriFlow] ownership.release revision=\(revision) owner=\(current) reason=idle")
+        #endif
+        do {
+            #if !os(watchOS) && !targetEnvironment(macCatalyst)
+            try await diagnosticUnload(current, reason: "idle")
+            #else
+            try await unload(current)
+            #endif
+            owner = nil
+        } catch {
+            // Keep ownership on failure; a later switch must retry release.
+        }
     }
 }

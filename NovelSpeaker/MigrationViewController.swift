@@ -98,6 +98,7 @@ class MigrationViewController: UIViewController {
     
     @discardableResult
     func CopyLocalToCloud() -> Bool {
+        guard RealmUtil.canLeaveLocalRealm() else{return false}
         return autoreleasepool {
             guard let localRealm = try? RealmUtil.GetLocalRealm(), let cloudRealm = try? RealmUtil.GetCloudRealm() else { return false }
             // TODO: ここで localRealm から cloudRealm に上書きコピーをして良いのかの確認プロセスが無い

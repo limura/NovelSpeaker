@@ -109,7 +109,15 @@ final class MemoryTraceLogger {
     //            消えても「空 = 未指定」となって従来どおりの推測に落ちるだけで、
     //            読み替えが効かなくなったりはしない(次に編集または上書き登録すれば戻る)。
     // 22 -> 23: additive manual dialogue person / assignment models.
-    static let currentSchemaVersion : UInt64 = 23
+    // 23 -> 24: immutable-UUID Irodori voice assets; originals remain local files.
+    // 24 -> 25: additive speaker displayName; legacy primary keys and references stay unchanged.
+    // 25 -> 26: optional per-setting Irodori system fallback; empty preserves existing behavior.
+    // 26 -> 27: additive character aliases; empty JSON is serialized even when clearing cloud aliases.
+    // 36 -> 37: additive chapter assignment snapshot table. Old rows are untouched.
+    static let currentSchemaVersion : UInt64 = 37
+    // Fixed chapter assignments add an independent record type; older
+    // releases may ignore that unpublished feature without losing ordinary sync.
+    static let cloudCompatibleSchemaVersion:UInt64 = 31
     static let deleteRealmIfMigrationNeeded: Bool = false
     static let CKContainerIdentifier = "iCloud.com.limuraproducts.novelspeaker"
 
@@ -228,6 +236,30 @@ final class MemoryTraceLogger {
     }
 
     static func MigrateFunc(migration:Migration, oldSchemaVersion:UInt64) {
+        if oldSchemaVersion < 30,
+           let old = migration.oldSchema.objectSchema.first(where: { $0.className == RealmManualDialoguePerson.className() }),
+           !old.properties.contains(where: { $0.name == "avatarStyleJSON" }) {
+            migration.enumerateObjects(ofType: RealmManualDialoguePerson.className()) { _, new in new?["avatarStyleJSON"] = "" }
+        }
+        if oldSchemaVersion < 29 {
+            var legacyNovels = Set<String>()
+            if migration.oldSchema.objectSchema.contains(where: { $0.className == RealmManualDialogueAssignment.className() }) {
+            migration.enumerateObjects(ofType: RealmManualDialogueAssignment.className()) { old, _ in
+                if old?["isDeleted"] as? Bool != true, let id = old?["novelID"] as? String { legacyNovels.insert(id) }
+            }
+            }
+            if migration.oldSchema.objectSchema.contains(where: { $0.className == RealmNovel.className() }) {
+            migration.enumerateObjects(ofType: RealmNovel.className()) { old, new in
+                let id = old?["novelID"] as? String ?? ""
+                new?["dialogueDetectionRuleRaw"] = legacyNovels.contains(id) ? "japanese" : ""
+            }
+            }
+        }
+        if oldSchemaVersion < 27,
+           let old = migration.oldSchema.objectSchema.first(where: { $0.className == RealmManualDialoguePerson.className() }),
+           !old.properties.contains(where: { $0.name == "aliasesJSON" }) {
+            migration.enumerateObjects(ofType: RealmManualDialoguePerson.className()) { _, new in new?["aliasesJSON"] = "[]" }
+        }
         if oldSchemaVersion == 0 {
             Migrate_0_To_1(migration: migration, oldSchemaVersion: oldSchemaVersion)
         }
@@ -276,12 +308,37 @@ final class MemoryTraceLogger {
         let fileManager = FileManager.default
         do {
             let directory = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+            if DeveloperAuthoredProfile.selectedBundle { return directory.appendingPathComponent(DeveloperAuthoredProfile.fileName) }
+        #endif
             return directory.appendingPathComponent("local.realm")
         }catch{
             return nil
         }
     }
+    enum CloudEnableBlock:Error,Equatable {case localReviewData,unreadableLocalStore}
+    enum CloudEnableResult:Equatable {case committed,blocked(CloudEnableBlock)}
+    static func localCloudEnableBlock(realm:Realm)->CloudEnableBlock? {
+        do {try ManualDialogueStore.requireNoLocalAIReviewBeforeCopy(realm);return nil}
+        catch{return .localReviewData}
+    }
+    static func cloudEnableBlock()->CloudEnableBlock? {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return .localReviewData }
+        #endif
+        guard let path=GetLocalRealmFilePath() else{return .unreadableLocalStore}
+        guard FileManager.default.fileExists(atPath:path.path) else{return nil}
+        guard let realm=try? GetLocalRealm() else{return .unreadableLocalStore}
+        return localCloudEnableBlock(realm:realm)
+    }
+    static func canLeaveLocalRealm()->Bool {cloudEnableBlock()==nil}
+    /// All settings/observer/file mutations are behind the same final check.
+    static func commitCloudEnable(preflight:()->CloudEnableBlock?,commit:()->Void)->CloudEnableResult {
+        if let reason=preflight(){return .blocked(reason)}
+        commit();return .committed
+    }
     @objc static func RemoveLocalRealmFile() {
+        guard canLeaveLocalRealm() else{return}
         if let path = GetLocalRealmFilePath() {
             let fileManager = FileManager.default
             do {
@@ -302,6 +359,9 @@ final class MemoryTraceLogger {
         })
     }
     static func GetLocalRealm(queue:DispatchQueue? = nil) throws -> Realm {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        guard !DeveloperAuthoredProfile.selectedBundle || DeveloperAuthoredProfile.localOnly else { throw AIAnalysisError.stale }
+        #endif
         lock.lock()
         defer {
             lock.unlock()
@@ -356,7 +416,8 @@ final class MemoryTraceLogger {
                     obj.isDeleted = true
                 }
                 for obj in realm.objects(RealmManualDialoguePerson.self) { obj.isDeleted = true }
-                for obj in realm.objects(RealmManualDialogueAssignment.self) { obj.isDeleted = true }
+                for obj in realm.objects(RealmManualDialogueChapterAssignments.self) { obj.isDeleted = true }
+                for obj in realm.objects(RealmIrodoriVoiceAsset.self) { obj.isDeleted = true }
                 for obj in realm.objects(RealmSpeechSectionConfig.self) {
                     obj.isDeleted = true
                 }
@@ -413,10 +474,11 @@ final class MemoryTraceLogger {
             SyncObject(realmConfiguration: realmConfiguration, type: RealmNovel.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechModSetting.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechWaitConfig.self),
-            SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeakerSetting.self),
+            SpeakerDisplayNameSyncObject(configuration: realmConfiguration),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechSectionConfig.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialoguePerson.self),
-            SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialogueAssignment.self),
+            SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialogueChapterAssignments.self),
+            IrodoriVoiceSyncObject(configuration: realmConfiguration),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmGlobalState.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmDisplaySetting.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmNovelTag.self),
@@ -426,6 +488,9 @@ final class MemoryTraceLogger {
     }
 
     static func EnableSyncEngine() throws {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        guard !DeveloperAuthoredProfile.selectedBundle else { throw AIAnalysisError.stale }
+        #endif
         lock.lock()
         defer { lock.unlock() }
         #if !os(watchOS)
@@ -453,6 +518,9 @@ final class MemoryTraceLogger {
     }
 
     private static func RunCloudMaintenance(removeData: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { completion(.failure(AIAnalysisError.stale)); return }
+        #endif
         lock.lock()
         guard !cloudDataRemovalInProgress, !IsUseCloudRealm() else {
             let error: CloudDataRemovalError = cloudDataRemovalInProgress ? .busy : .syncEnabled
@@ -496,6 +564,9 @@ final class MemoryTraceLogger {
         container.fetchAllLongLivedOperationIDs(completionHandler: completionHandler)
     }
     static func GetCloudAccountStatus(completionHandler: @escaping (CKAccountStatus, Error?) -> Void) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { completionHandler(.couldNotDetermine, AIAnalysisError.stale); return }
+        #endif
         let container = GetContainer()
         container.accountStatus(completionHandler: completionHandler)
     }
@@ -547,7 +618,8 @@ final class MemoryTraceLogger {
             RealmSpeakerSetting.self,
             RealmSpeechSectionConfig.self,
             RealmManualDialoguePerson.self,
-            RealmManualDialogueAssignment.self,
+            RealmManualDialogueChapterAssignments.self,
+            RealmIrodoriVoiceAsset.self,
             RealmGlobalState.self,
             RealmDisplaySetting.self,
             RealmNovelTag.self,
@@ -595,7 +667,8 @@ final class MemoryTraceLogger {
         FetchCloudData(syncObjectType: RealmSpeakerSetting.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmSpeechSectionConfig.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmManualDialoguePerson.self, predicate: NSPredicate(value: true))
-        FetchCloudData(syncObjectType: RealmManualDialogueAssignment.self, predicate: NSPredicate(value: true))
+        FetchCloudData(syncObjectType: RealmManualDialogueChapterAssignments.self, predicate: NSPredicate(value: true))
+        FetchCloudData(syncObjectType: RealmIrodoriVoiceAsset.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmSpeechWaitConfig.self, predicate: NSPredicate(value: true))
         FetchCloudData(syncObjectType: RealmSpeechModSetting.self, predicate: NSPredicate(value: true))
 
@@ -721,9 +794,15 @@ final class MemoryTraceLogger {
     }
     @objc static func CloudPull() {
         syncEngine?.pull()
+        #if !os(watchOS)
+        if IsUseCloudRealm(){DispatchQueue.main.async{ManualDialogueCropSyncBridge.shared.request()}}
+        #endif
     }
     @objc static func CloudPush() {
         syncEngine?.pushAll()
+        #if !os(watchOS)
+        if IsUseCloudRealm(){DispatchQueue.main.async{ManualDialogueCropSyncBridge.shared.request()}}
+        #endif
     }
     
     // iCloud 上の全てのデータを消します
@@ -739,15 +818,22 @@ final class MemoryTraceLogger {
 
     static let UseCloudRealmKey = "RealmUtil_UseCloudRealm"
     @objc static func IsUseCloudRealm() -> Bool {
+        if IrodoriConfiguration.isRegistrationUITesting { return false }
         if NiftyUtility.isTesting() { return false }
         let defaults = UserDefaults.standard
         defaults.register(defaults: [UseCloudRealmKey: false])
         return defaults.bool(forKey: UseCloudRealmKey)
     }
     static func SetIsUseCloudRealm(isUse:Bool) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if isUse && DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
         let defaults = UserDefaults.standard
         defaults.set(isUse, forKey: UseCloudRealmKey)
         NovelSpeakerNotificationTool.AnnounceRealmSettingChanged()
+        #if !os(watchOS)
+        if !NiftyUtility.isTesting(),!ManualDialogueUITestFixture.enabled{DispatchQueue.main.async{ManualDialogueCropSyncBridge.shared.settingChanged()}}
+        #endif
     }
     // IsUseCloudRealm が true になるように書き換えます。
     // 同時に全ての NotificationToken を作り直させたり、
@@ -757,10 +843,12 @@ final class MemoryTraceLogger {
     // iCloud側 が使えるかを確認する時に呼び出されているはずです。
     // これが呼び出されるのは iCloud側のデータ が正しく入っている
     // (つまり既に SyncEngine が動いている)状態のはずです。
-    static func ChangeToCloudRealm(){
-        SetIsUseCloudRealm(isUse: true)
-        RealmObserverHandler.shared.AnnounceRestartObservers()
-        RemoveLocalRealmFile()
+    static func ChangeToCloudRealm()->CloudEnableResult {
+        commitCloudEnable(preflight:cloudEnableBlock){
+            SetIsUseCloudRealm(isUse:true)
+            RealmObserverHandler.shared.AnnounceRestartObservers()
+            RemoveLocalRealmFile()
+        }
     }
     // IsUseCloudRealm が false になるように書き換えます。
     // 同時に全ての NotificationToken を作り直させたり、
@@ -786,7 +874,15 @@ final class MemoryTraceLogger {
         return try operation()
     }
     #endif
+    #if DEBUG && targetEnvironment(simulator)
+    static var registrationUITestRealmConfiguration: Realm.Configuration?
+    #endif
     static func GetRealm(queue:DispatchQueue? = nil) throws -> Realm {
+        #if DEBUG && targetEnvironment(simulator)
+        if IrodoriConfiguration.isRegistrationUITesting, let configuration = registrationUITestRealmConfiguration {
+            return try Realm(configuration: configuration, queue: queue)
+        }
+        #endif
         #if DEBUG
         if NiftyUtility.isTesting(), let test = Thread.current.threadDictionary["NovelSpeaker.TestRealmConfiguration"] as? TestRealmConfiguration {
             return try Realm(configuration: test.value, queue: queue)
@@ -1115,18 +1211,18 @@ struct Story: Codable {
     static let uniqueID = "NovelSepakerVersionChecker"
     @objc dynamic var id = RealmCloudVersionChecker.uniqueID
     @objc dynamic var isDeleted: Bool = false
-    // 現在利用している RealmUtil.currentSchemaVersion を入れてある、という事にします
+    // 現在利用している RealmUtil.cloudCompatibleSchemaVersion を入れてある、という事にします
     @objc dynamic var currentSchemaVersion:Int = 0
     
     static func CheckCloudDataHasInvalidVersion() -> Bool {
         guard let cloudRealm = try? RealmUtil.GetCloudRealm(), let obj = cloudRealm.object(ofType: RealmCloudVersionChecker.self, forPrimaryKey: uniqueID) else { return false }
-        return obj.currentSchemaVersion > RealmUtil.currentSchemaVersion
+        return obj.currentSchemaVersion > RealmUtil.cloudCompatibleSchemaVersion
     }
     
     static var checkerObserverToken:NotificationToken? = nil
     // RunChecker() に渡した checkHandler が呼び出された時は
     // これに保存されている currentSchemaVersion が
-    // このバイナリの期待している RealmUtil.currentSchemaVersion よりも大きい値だったという意味になります。
+    // このバイナリの期待している RealmUtil.cloudCompatibleSchemaVersion よりも大きい値だったという意味になります。
     static func RunChecker(checkerHandler:((_ newSchemaVersion:Int)->Void)?) {
         if !RealmUtil.IsUseCloudRealm() { return }
         RealmUtil.RealmBlock { (realm) -> Void in
@@ -1135,12 +1231,12 @@ struct Story: Codable {
                 obj = currentObj
             }else{
                 obj = RealmCloudVersionChecker()
-                obj.currentSchemaVersion = Int(RealmUtil.currentSchemaVersion)
+                obj.currentSchemaVersion = Int(RealmUtil.cloudCompatibleSchemaVersion)
                 RealmUtil.WriteWith(realm: realm) { (realm) in
                     realm.add(obj, update: .modified)
                 }
             }
-            if obj.currentSchemaVersion > RealmUtil.currentSchemaVersion {
+            if obj.currentSchemaVersion > RealmUtil.cloudCompatibleSchemaVersion {
                 checkerHandler?(obj.currentSchemaVersion)
                 return
             }
@@ -1149,7 +1245,7 @@ struct Story: Codable {
                 case .change(_, let propertys):
                     for property in propertys {
                         if property.name == "currentSchemaVersion", let newValue = property.newValue as? Int {
-                            if newValue > RealmUtil.currentSchemaVersion {
+                            if newValue > RealmUtil.cloudCompatibleSchemaVersion {
                                 checkerHandler?(newValue)
                             }else{
                                 
@@ -1164,9 +1260,9 @@ struct Story: Codable {
             // このタイミングで現在のバイナリの currentSchemaVersion の方が
             // 保存されている currentSchemaVersion より新しければ、
             // その値で上書きしておきます。
-            if obj.currentSchemaVersion < RealmUtil.currentSchemaVersion {
+            if obj.currentSchemaVersion < RealmUtil.cloudCompatibleSchemaVersion {
                 RealmUtil.WriteWith(realm: realm, withoutNotifying: [checkerObserverToken]) { (realm) in
-                    obj.currentSchemaVersion = Int(RealmUtil.currentSchemaVersion)
+                    obj.currentSchemaVersion = Int(RealmUtil.cloudCompatibleSchemaVersion)
                 }
             }
         }
@@ -1557,6 +1653,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     // なお、同じStoryID(chapterNumber)に既に保存されているものがある場合、そちら(既存のもの)が優先され、指定したStoryは無視されます
     @discardableResult
     static func SetStoryArrayWith_new2(realm:Realm, novelID:String, storyArray:[Story]) -> Story? {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: novelID) { return nil }
+        #endif
         let storyArray = storyArray.filter({$0.novelID == novelID}).sorted { $0.chapterNumber < $1.chapterNumber }
         var bulkStoryArray:[Story] = []
         var currentBulkId = -1
@@ -1635,6 +1734,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     /// Story を一つづつ登録する場合に使いますが、こちらは Realm.write で囲った物から呼び出される事を期待しています。
     /// 逆に言うと、Realm の write transaction を内部で呼び出しませんので、外部で呼び出す必要があります。
     static func SetStoryWith(realm:Realm, story:Story) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: story.novelID) { return }
+        #endif
         let novelID = story.novelID
         if story.chapterNumber <= 0 {
             print("story.chapterNumber <= 0! \(story.chapterNumber)")
@@ -1718,6 +1820,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     }
     // 指定された storyID を含み、それ以降のStoryを全て削除します。
     static func RemoveStoryChapterAndAfterWith(realm: Realm, storyID:String) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: StoryIDToNovelID(storyID: storyID)) { return }
+        #endif
         let novelID = StoryIDToNovelID(storyID: storyID)
         if let cachedStory = storyCache, cachedStory.novelID == novelID {
             storyCache = nil
@@ -1836,6 +1941,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     
     // Write transaction の中で使います
     static func RemoveStoryWith(realm:Realm, story:Story) -> Bool {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: story.novelID) { return false }
+        #endif
         // Read the stored data, not a previously cached chapter or bulk.
         storyCache = nil
         bulkStoryArrayCacheID = nil
@@ -2141,6 +2249,7 @@ extension RealmStoryBulk: CanWriteIsDeleted {
     //@objc dynamic var likeLevel : Int8 = 0
     @objc dynamic var isNeedSpeechAfterDelete : Bool = false
     @objc dynamic var defaultSpeakerID : String = ""
+    @objc dynamic var dialogueDetectionRuleRaw: String = ""
     @objc dynamic var isNotNeedUpdateCheck: Bool = false
 
     // RealmStory等 に保存していて参照時にはそこから生成しようと思ったのだけれどアホみたいに遅いのでこちらに保存するようにします。
@@ -2174,6 +2283,7 @@ extension RealmStoryBulk: CanWriteIsDeleted {
         obj.createdDate = createdDate
         obj.isNeedSpeechAfterDelete = isNeedSpeechAfterDelete
         obj.defaultSpeakerID = defaultSpeakerID
+        obj.dialogueDetectionRuleRaw = dialogueDetectionRuleRaw
         obj.m_lastChapterStoryID = m_lastChapterStoryID
         obj.lastDownloadDate = lastDownloadDate
         obj.m_readingChapterStoryID = m_readingChapterStoryID
@@ -2473,7 +2583,7 @@ func == (lhs: RealmNovel, rhs: RealmNovel) -> Bool {
     ///
     /// **空 = 未指定**。これまでのバージョンで作られたデータは全部これになるので、
     /// 空を「どのエンジンにも適用しない」と読んではいけない。
-    /// 空の時は従来どおり「標準の読み替え辞書と値が一致すれば AVSpeechSynthesizer 専用」
+    /// 空の時は従来どおり「標準の読み替え辞書と値が一致すfれば AVSpeechSynthesizer 専用」
     /// という推測に落とす(StoryTextClassifier 参照)。
     /// 利用者が明示的に「全部に適用する」を選んだ場合は `.any` が入る。
     ///
@@ -2612,7 +2722,141 @@ extension RealmSpeechWaitConfig: CKRecordRecoverable {
 extension RealmSpeechWaitConfig: CanWriteIsDeleted {
 }
 
+/// An additive-field compatibility boundary. IceCream reconstructs missing fields with defaults,
+/// so an old record would otherwise erase a display name on realm.add(update: .modified).
+/// All normal transport, notification suppression, tokens and deletions remain IceCream's.
+final class SpeakerDisplayNameSyncObject: DurablePrivateSyncable {
+    private let base: SyncObject<RealmSpeakerSetting,Object,Object,Object>
+    init(configuration: Realm.Configuration) {
+        base=SyncObject(realmConfiguration:configuration,type:RealmSpeakerSetting.self)
+    }
+    var recordType: String {base.recordType}
+    var zoneID: CKRecordZone.ID {base.zoneID}
+    var zoneChangesToken: CKServerChangeToken? {get {base.zoneChangesToken} set {base.zoneChangesToken=newValue}}
+    var isCustomZoneCreated: Bool {get {base.isCustomZoneCreated} set {base.isCustomZoneCreated=newValue}}
+    var pipeToEngine: (([CKRecord],[CKRecord.ID]) -> Void)? {get {base.pipeToEngine} set {base.pipeToEngine=newValue}}
+    func registerLocalDatabase() {base.registerLocalDatabase()}
+    func cleanUp() {base.cleanUp()}
+    func delete(recordID: CKRecord.ID) {base.delete(recordID:recordID)}
+    func applyDeletion(recordID: CKRecord.ID) throws {try base.applyDeletion(recordID:recordID)}
+    func resolvePendingRelationships() {base.resolvePendingRelationships()}
+    func pushLocalObjectsToCloudKit() {base.pushLocalObjectsToCloudKit()}
+    func add(record: CKRecord) {
+        do { try apply(record:record) } catch { print("Speaker setting receive failed: \(error)") }
+    }
+    func apply(record: CKRecord) throws {
+        let incoming: CKRecord = try autoreleasepool {
+            guard let copy = record.copy() as? CKRecord else {throw CharacterAliasError.stale}
+            let realm = try Realm(configuration:base.realmConfiguration)
+            realm.refresh()
+            let id=copy["name"] as? String ?? copy.recordID.recordName
+            // Only an absent field denotes the old format. Explicit values, including an
+            // empty string requesting the legacy fallback, remain legitimate remote updates.
+            if !copy.allKeys().contains("displayName") {
+                if let existing=realm.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:id),!existing.displayName.isEmpty {
+                    copy["displayName"]=existing.displayName as CKRecordValue
+                }
+            }
+            if !copy.allKeys().contains("irodoriFallbackVoiceIdentifier") {
+                if let existing = realm.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: id) {
+                    copy["irodoriFallbackVoiceIdentifier"] = existing.irodoriFallbackVoiceIdentifier as CKRecordValue
+                }
+            }
+            // Older clients/backups omit these additive fields: preserve local edits.
+            if let existing=realm.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:id) {
+                for key in SpeakerAIProfile.persistedKeys where !copy.allKeys().contains(key) {
+                    if let value=existing.value(forKey:key) as? CKRecordValue {copy[key]=value}
+                }
+            }
+            return copy
+        }
+        incoming["aiGenderImpression"]=SpeakerGenderImpression.normalized(incoming["aiGenderImpression"] as? String ?? "") as CKRecordValue
+        try base.apply(record:incoming)
+    }
+}
+
 @objc final class RealmSpeakerSetting : Object {
+    // Legacy names remain immutable IDs. Only newly created settings use UUIDs.
+    @objc dynamic var displayName = ""
+    @objc dynamic var irodoriFallbackVoiceIdentifier = ""
+    @objc dynamic var aiGenderImpression = ""
+    @objc dynamic var aiAgeImpression = ""
+    @objc dynamic var aiVoiceFeatures = ""
+    @objc dynamic var aiOtherFeatures = ""
+    @objc dynamic var aiVoiceCandidate = false
+    // Only a voice identity acknowledgment, not a second layer of attributes.
+    @objc dynamic var aiVoiceBinding = ""
+
+    var displayTitle: String { displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? name : displayName }
+
+    enum NameFailure: LocalizedError {
+        case empty, duplicate, missing, standard
+        var errorDescription: String? {
+            switch self {
+            case .empty: return NSLocalizedString("IrodoriL10n_Enter_a_display_name", value: "Enter a display name.", comment: "Irodori and AI interface")
+            case .duplicate: return NSLocalizedString("IrodoriL10n_A_speech_setting_with_this_display_name_already_exists", value: "A speech setting with this display name already exists.", comment: "Irodori and AI interface")
+            case .missing: return NSLocalizedString("IrodoriL10n_This_speech_setting_was_deleted", value: "This speech setting was deleted.", comment: "Irodori and AI interface")
+            case .standard: return NSLocalizedString("IrodoriL10n_The_default_speech_setting_display_name_cannot_be_changed", value: "The default speech setting display name cannot be changed.", comment: "Irodori and AI interface")
+            }
+        }
+    }
+    static func checkedDisplayName(_ text: String, realm: Realm, excludingID: String? = nil) throws -> String {
+        let title=text.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        guard !title.isEmpty else {throw NameFailure.empty}
+        guard !realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").contains(where: {
+            $0.name != excludingID && $0.displayTitle.precomposedStringWithCanonicalMapping == title
+        }) else {throw NameFailure.duplicate}
+        return title
+    }
+    static func newSetting(displayName: String) -> RealmSpeakerSetting {
+        let value=RealmSpeakerSetting();value.name=UUID().uuidString;value.aiVoiceCandidate=true
+        value.displayName=displayName.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCanonicalMapping
+        return value
+    }
+    @discardableResult static func create(realm: Realm, displayName: String, inheritingDefaultRate: Bool = false) throws -> RealmSpeakerSetting {
+        let title=try checkedDisplayName(displayName,realm:realm)
+        let value=newSetting(displayName:title)
+        // Explicit creation snapshot only; never put a Realm lookup in persisted field defaults.
+        if inheritingDefaultRate,
+           let rate = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerWith(realm: realm)?.rate,
+           rate.isFinite, rate >= AVSpeechUtteranceMinimumSpeechRate, rate <= AVSpeechUtteranceMaximumSpeechRate {
+            value.rate = rate
+        }
+        if realm.isInWriteTransaction {realm.add(value)} else {try realm.write {realm.add(value)}}
+        return value
+    }
+    static func rename(realm: Realm, id: String, displayName: String) throws {
+        func update() throws {
+            // Recheck inside the write transaction: the default may change while a dialog is open.
+            guard RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerID != id else {throw NameFailure.standard}
+            guard let value=SearchFromWith(realm:realm,name:id) else {throw NameFailure.missing}
+            value.displayName=try checkedDisplayName(displayName,realm:realm,excludingID:id)
+        }
+        if realm.isInWriteTransaction {try update()} else {try realm.write {try update()}}
+    }
+    func markedDisplayTitle(standardID:String?) -> String {
+        name == standardID ? NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface")+displayTitle : displayTitle
+    }
+    static func displayPrecedes(_ lhs: RealmSpeakerSetting, _ rhs: RealmSpeakerSetting) -> Bool {
+        let result=lhs.displayTitle.compare(rhs.displayTitle,options:[.numeric,.caseInsensitive,.widthInsensitive],locale:Locale(identifier:"ja_JP"))
+        return result == .orderedSame ? lhs.name.utf8.lexicographicallyPrecedes(rhs.name.utf8) : result == .orderedAscending
+    }
+    /// Keep selection values as IDs; disambiguate duplicate labels imported or received from other clients.
+    static func selectionLabels(realm: Realm) -> [String:String] {
+        let values=realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").sorted(by:displayPrecedes)
+        let standardID=RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerID
+        let grouped=Dictionary(grouping:values,by: { $0.markedDisplayTitle(standardID:standardID) })
+        var result:[String:String]=[:],used=Set<String>()
+        for value in values {
+            var label=value.markedDisplayTitle(standardID:standardID)
+            if let peers=grouped[label],peers.count > 1 {
+                label += "（同名\(peers.firstIndex(where:{$0.name == value.name})! + 1)）"
+            }
+            while used.contains(label) {label += "・"}
+            used.insert(label);result[value.name]=label
+        }
+        return result
+    }
     // name が primary key です
     @objc dynamic var name = NSLocalizedString("SpeakerSetting_NewSpeakerSetting", comment: "新規話者設定")
     @objc dynamic var isDeleted: Bool = false
@@ -2640,79 +2884,13 @@ extension RealmSpeechWaitConfig: CanWriteIsDeleted {
         return realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false")
     }
     
-    /// 端末に入っている音声の一覧を見て、既定の音声を決める。
-    ///
-    /// この関数は voiceIdentifier の既定値として使われており、**オブジェクトを作るたびに**
-    /// 呼ばれる(Realm から取り出す時も呼ばれる)。中で AVSpeechSynthesisVoice.speechVoices() を
-    /// 呼んでおり実機では100ms級なので、結果を覚える。
-    ///
-    /// ただし覚えっぱなしにはしない。ことせかい を起動したまま「設定」アプリから
-    /// 音声をダウンロードされると AVSpeechSynthesisVoice.speechVoices() の返す値が変わるため。
-    /// しかも「話者が少ないなら設定アプリから追加してください」と案内しているので、
-    /// 追加した人にこそ反映されない、という事になってしまう。
-    /// 前面に戻ってきた時に捨てる(ClearCachedBestVoiceIdentifier)のに加えて、
-    /// 取りこぼしても困らないよう時間でも切る。
-    private static let bestVoiceIdentifierCacheLifetimeSeconds:TimeInterval = 5 * 60
-    nonisolated(unsafe) private static var cachedBestVoiceIdentifier:String? = nil
-    nonisolated(unsafe) private static var cachedBestVoiceIdentifierDate:Date? = nil
+    /// Cache invalidation also refreshes per-language choices after system voices change.
+    static func ClearCachedBestVoiceIdentifier() { SystemVoiceSelection.invalidate() }
 
-    /// 覚えている「既定の音声」を捨てる。前面に戻ってきた時に呼ぶ。
-    static func ClearCachedBestVoiceIdentifier() {
-        cachedBestVoiceIdentifier = nil
-        cachedBestVoiceIdentifierDate = nil
+    static func GuessBestVoiceIdentifier(language: String? = nil) -> String {
+        SystemVoiceSelection.voice(language: language ?? Locale.current.identifier)?.identifier ?? ""
     }
 
-    static func GuessBestVoiceIdentifier() -> String {
-        if let cached = cachedBestVoiceIdentifier, let cachedDate = cachedBestVoiceIdentifierDate,
-           Date().timeIntervalSince(cachedDate) < bestVoiceIdentifierCacheLifetimeSeconds {
-            return cached
-        }
-        let result = CalcBestVoiceIdentifier()
-        cachedBestVoiceIdentifier = result
-        cachedBestVoiceIdentifierDate = Date()
-        return result
-    }
-
-    private static func CalcBestVoiceIdentifier() -> String {
-        let bestVoiceIdentifier:[String:[String]] = [
-            "ja": [
-                "com.apple.ttsbundle.siri_female_ja-JP_premium",
-                "com.apple.ttsbundle.siri_male_ja-JP_premium",
-                "com.apple.ttsbundle.siri_female_ja-JP-premium",
-                "com.apple.ttsbundle.siri_male_ja-JP-premium",
-                "com.apple.ttsbundle.siri_female_ja-JP_compact",
-                "com.apple.ttsbundle.siri_male_ja-JP_compact",
-                "com.apple.ttsbundle.Kyoko-premium",
-                "com.apple.ttsbundle.Otoya-premium",
-                "com.apple.ttsbundle.Kyoko-compact",
-                "com.apple.ttsbundle.Otoya-compact"
-            ]
-        ]
-        let currentLocale = Locale.current.identifier
-        let aliveVoices = AVSpeechSynthesisVoice.speechVoices()
-        // 利用可能な言語は国しかみないことにします。("ja_JP" なら ja しかみないの意味)
-        let currentCountry = currentLocale.components(separatedBy: "_").first ?? "ja"
-        let currentLocaleVoiceArray = aliveVoices.filter({$0.language.range(of: currentCountry)?.lowerBound == $0.language.startIndex})
-        
-        // 事前に定義されている良い話者リストがあるならそこから選ぶ
-        if let targetList = bestVoiceIdentifier[currentCountry] {
-            for identifier in targetList {
-                if currentLocaleVoiceArray.filter({$0.identifier == identifier}).count > 0 {
-                    return identifier
-                }
-            }
-        }
-        // 事前に用意されていないのならテキトーにsortした後、_premium とついている最初のものを選ぶ
-        for voice in currentLocaleVoiceArray.sorted(by: {$0.identifier > $1.identifier}) {
-            if voice.identifier.contains("premium") {
-                return voice.identifier
-            }
-        }
-        // それでも無いならテキトーに作った object の identifier を使う
-        let dummyVoice = AVSpeechSynthesisVoice()
-        return dummyVoice.identifier
-    }
-    
     static func SearchFromWith(realm: Realm, name:String) -> RealmSpeakerSetting? {
         if let result = realm.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: name), result.isDeleted == false {
             return result
@@ -2841,6 +3019,7 @@ extension RealmSpeechSectionConfig: CanWriteIsDeleted {
 }
 
 enum SpeechViewButtonTypes:String, Codable {
+    case audioCacheColors = "audioCacheColors"
     case speechStop = "speechStop"
     case openCurrentWebPage = "openCurrentWebPage"
     case openWebPage = "openWebPage"
@@ -2864,6 +3043,7 @@ struct SpeechViewButtonSetting: Codable {
     var isOn:Bool
     
     static let defaultSetting:[SpeechViewButtonSetting] = [
+        SpeechViewButtonSetting(type: .audioCacheColors, isOn: false),
         SpeechViewButtonSetting(type: .addPageToOtherNovel, isOn: false),
         SpeechViewButtonSetting(type: .voicevoxCacheGeneration, isOn: false),
         SpeechViewButtonSetting(type: .manualDialogue, isOn: false),
@@ -2894,6 +3074,7 @@ struct SpeechViewButtonSetting: Codable {
             result.append(setting)
             aliveSet.remove(setting.type)
         }
+        if aliveSet.remove(.audioCacheColors) != nil { result.insert(SpeechViewButtonSetting(type: .audioCacheColors, isOn: false), at: 0) }
         for setting in bottomDefaultSetting where aliveSet.contains(setting.type) {
             result.append(setting)
         }
@@ -2913,6 +3094,7 @@ struct SpeechViewButtonSetting: Codable {
             result.append(setting)
             aliveSet.remove(setting.type)
         }
+        if aliveSet.remove(.audioCacheColors) != nil { result.insert(SpeechViewButtonSetting(type: .audioCacheColors, isOn: false), at: 0) }
         for type in aliveSet {
             for setting in defaultSetting {
                 if type == setting.type {
@@ -4073,13 +4255,25 @@ extension RealmNovelImportSetting: CanWriteIsDeleted {
     @objc dynamic var id = UUID().uuidString
     @objc dynamic var novelID = ""
     @objc dynamic var name = ""
+    @objc dynamic var aliasesJSON = "[]"
+    @objc dynamic var avatarStyleJSON = ""
     @objc dynamic var speakerID = ""
+    // Empty is the existing/manual state. Pending and rejected are local
+    // AI states, never represented as physical deletion while under review.
+    @objc dynamic var aiReviewState = ""
+    @objc dynamic var aiReviewOrigin = ""
     @objc dynamic var updatedDate = Date()
     @objc dynamic var isDeleted = false
     override class func primaryKey() -> String? { "id" }
     override static func indexedProperties() -> [String] { ["novelID", "isDeleted", "speakerID"] }
 }
-extension RealmManualDialoguePerson: CKRecordConvertible {}
+extension RealmManualDialoguePerson: CKRecordConvertible {
+    var record:CKRecord {
+        let result=CKRecord(recordType:Self.recordType,recordID:recordID)
+        for key in ["id", "novelID", "name", "aliasesJSON", "avatarStyleJSON", "speakerID", "updatedDate", "isDeleted"] {result[key]=self[key] as? CKRecordValue}
+        return result
+    }
+}
 extension RealmManualDialoguePerson: CKRecordRecoverable {}
 extension RealmManualDialoguePerson: CanWriteIsDeleted {}
 
@@ -4094,11 +4288,143 @@ extension RealmManualDialoguePerson: CanWriteIsDeleted {}
     @objc dynamic var kind = "normal"
     @objc dynamic var personID = ""
     @objc dynamic var speakerID = ""
+    // Empty is the existing/manual state. Pending and rejected are local
+    // AI states, never represented as physical deletion while under review.
+    @objc dynamic var aiReviewState = ""
+    @objc dynamic var aiReviewOrigin = ""
     @objc dynamic var updatedDate = Date()
     @objc dynamic var isDeleted = false
     override class func primaryKey() -> String? { "id" }
     override static func indexedProperties() -> [String] { ["novelID", "chapterNumber", "isDeleted"] }
 }
-extension RealmManualDialogueAssignment: CKRecordConvertible {}
+extension RealmManualDialogueAssignment: CKRecordConvertible {
+    var record:CKRecord {
+        let result=CKRecord(recordType:Self.recordType,recordID:recordID)
+        for key in ["id", "novelID", "chapterNumber", "contentHash", "location", "length", "kind", "personID", "speakerID", "updatedDate", "isDeleted"] {result[key]=self[key] as? CKRecordValue}
+        return result
+    }
+}
 extension RealmManualDialogueAssignment: CKRecordRecoverable {}
 extension RealmManualDialogueAssignment: CanWriteIsDeleted {}
+
+/// Current chapter assignment value; hash and list travel together in one
+/// IceCream-compatible field. Only this assignment type is registered;
+/// old per-line rows are read-only compatibility input until the page is written.
+@objc final class RealmManualDialogueChapterAssignments:Object {
+    @objc dynamic var id=""
+    @objc dynamic var novelID=""
+    @objc dynamic var chapterNumber=0
+    @objc dynamic var payload=Data()
+    @objc dynamic var isDeleted=false
+    override class func primaryKey()->String?{"id"}
+    override static func indexedProperties()->[String]{["novelID","chapterNumber"]}
+}
+extension RealmManualDialogueChapterAssignments:CKRecordConvertible {}
+extension RealmManualDialogueChapterAssignments:CKRecordRecoverable {}
+extension RealmManualDialogueChapterAssignments:CanWriteIsDeleted {}
+
+// Local-phase receipt is committed with the playable rows. No CloudKit
+// registration until pending-state conflict resolution is implemented.
+@objc final class RealmManualDialogueAIPhaseReceipt: Object {
+    @objc dynamic var id=""
+    @objc dynamic var runID=""
+    @objc dynamic var novelID=""
+    @objc dynamic var chapter=0
+    @objc dynamic var contentHash=""
+    @objc dynamic var ruleIdentity=""
+    @objc dynamic var phase=""
+    @objc dynamic var disposition="pending"
+    @objc dynamic var personIDsJSON="[]"
+    @objc dynamic var evidenceJSON="[]"
+    @objc dynamic var assignmentIDsJSON="[]"
+    // Verified by the isolated cloud projector, never from a legacy row.
+    @objc dynamic var projectedAssignmentOwnersJSON="{}"
+    override class func primaryKey()->String?{"id"}
+    override static func indexedProperties()->[String]{["novelID","chapter"]}
+}
+
+// Same app transaction as the user choice. Never registered with IceCream.
+@objc final class RealmManualDialogueAIOutboundIntent:Object {
+    @objc dynamic var id=""
+    @objc dynamic var namespace=""
+    @objc dynamic var payload=Data()
+    @objc dynamic var transferred=false
+    override class func primaryKey()->String?{"id"}
+}
+
+// Device-local journal. Never registered with IceCream or included in manual backups.
+@objc final class RealmManualDialogueAutoRun: Object {
+    @objc dynamic var id=""
+    @objc dynamic var novelID=""
+    @objc dynamic var first=0
+    @objc dynamic var last=0
+    @objc dynamic var cancelled=false
+    @objc dynamic var pagesJSON="{}"
+    override class func primaryKey()->String?{"id"}
+}
+@objc final class RealmManualDialogueAutoGuard: Object {
+    @objc dynamic var id=""
+    override class func primaryKey()->String?{"id"}
+}
+
+
+@objc final class RealmIrodoriVoiceAsset: Object {
+    @objc dynamic var id = UUID().uuidString.lowercased()
+    @objc dynamic var displayName = ""
+    @objc dynamic var contentSHA256 = ""
+    @objc dynamic var compatibilityJSON = ""
+    @objc dynamic var voiceFile: CreamAsset?
+    @objc dynamic var isDeleted = false
+    @objc dynamic var updatedDate = Date()
+    override class func primaryKey() -> String? { "id" }
+    override static func indexedProperties() -> [String] { ["isDeleted", "contentSHA256"] }
+}
+extension RealmIrodoriVoiceAsset: CKRecordConvertible {}
+extension RealmIrodoriVoiceAsset: CKRecordRecoverable {}
+extension RealmIrodoriVoiceAsset: CanWriteIsDeleted {}
+
+/// Voice tombstones survive IceCream cleanup so an offline/older client cannot revive a deleted UUID.
+final class IrodoriVoiceSyncObject: DurablePrivateSyncable {
+    private let base: SyncObject<RealmIrodoriVoiceAsset, Object, Object, Object>
+    private let configuration: Realm.Configuration
+    private let store: IrodoriVoiceAssetStore
+    private var output: (([CKRecord], [CKRecord.ID]) -> Void)?
+    init(configuration: Realm.Configuration, store: IrodoriVoiceAssetStore = .shared) {
+        self.configuration = configuration; self.store = store
+        base = SyncObject(realmConfiguration: configuration, type: RealmIrodoriVoiceAsset.self)
+        base.pipeToEngine = { [weak self] records, deleted in self?.forward(records, deleted: deleted) }
+    }
+    private func forward(_ records: [CKRecord], deleted: [CKRecord.ID]) {
+        guard let ids = try? store.deletedVoiceIDs() else { return }
+        let extra = ids.map { CKRecord.ID(recordName: $0, zoneID: zoneID) }
+        output?(records.filter { !ids.contains($0.recordID.recordName) }, Array(Set(deleted + extra)))
+    }
+    var recordType: String { base.recordType }
+    var zoneID: CKRecordZone.ID { base.zoneID }
+    var zoneChangesToken: CKServerChangeToken? { get { base.zoneChangesToken } set { base.zoneChangesToken = newValue } }
+    var isCustomZoneCreated: Bool { get { base.isCustomZoneCreated } set { base.isCustomZoneCreated = newValue } }
+    var pipeToEngine: (([CKRecord], [CKRecord.ID]) -> Void)? { get { output } set { output = newValue } }
+    func registerLocalDatabase() { base.registerLocalDatabase() }
+    func cleanUp() { if let realm = try? Realm(configuration: configuration) { try? store.reconcileDeletions(realm: realm) } }
+    func resolvePendingRelationships() { base.resolvePendingRelationships() }
+    func pushLocalObjectsToCloudKit() {
+        guard let realm = try? Realm(configuration: configuration) else { return }
+        try? store.reconcileDeletions(realm: realm)
+        forward(realm.objects(RealmIrodoriVoiceAsset.self).filter("isDeleted = false").map { $0.record }, deleted: [])
+    }
+    func add(record: CKRecord) {
+        do { try apply(record:record) } catch { print("Irodori voice receive failed: \(error)") }
+    }
+    func apply(record: CKRecord) throws {
+        let realm = try Realm(configuration:configuration)
+        try store.receiveCloudVoice(realm: realm, record: record)
+        if try store.deletedVoiceIDs().contains(record.recordID.recordName) { forward([], deleted: [record.recordID]) }
+    }
+    func delete(recordID: CKRecord.ID) {
+        do { try applyDeletion(recordID:recordID) } catch { print("Irodori voice deletion receive failed: \(error)") }
+    }
+    func applyDeletion(recordID: CKRecord.ID) throws {
+        let realm = try Realm(configuration:configuration)
+        try store.receiveRemoteDeletion(realm: realm, id: recordID.recordName)
+    }
+}

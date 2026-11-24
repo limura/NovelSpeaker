@@ -20,6 +20,24 @@
 
 import Foundation
 
+/// Availability changes only; no audio/text payload and no persistent state.
+enum VoicevoxCacheAvailabilityChanges {
+    static let notification = Notification.Name("NovelSpeaker.cachedAudioAvailabilityChanged")
+    private static let lock = NSLock()
+    private static var pending = false
+    static func changed() {
+        #if !os(watchOS)
+        lock.lock()
+        if pending { lock.unlock(); return }
+        pending = true; lock.unlock()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+            lock.lock(); pending = false; lock.unlock()
+            NotificationCenter.default.post(name: notification, object: nil)
+        }
+        #endif
+    }
+}
+
 final class VoicevoxWavCache {
 
     private struct Entry {
@@ -51,6 +69,11 @@ final class VoicevoxWavCache {
         return entries[key]?.data
     }
 
+    func availableKeys(among keys: Set<String>) -> Set<String> {
+        lock.lock(); defer { lock.unlock() }
+        return Set(keys.filter { entries[$0] != nil })
+    }
+
     func byteCount(key: String) -> Int? {
         lock.lock()
         defer { lock.unlock() }
@@ -59,7 +82,7 @@ final class VoicevoxWavCache {
 
     func store(key: String, data: Data) {
         lock.lock()
-        defer { lock.unlock() }
+        defer { lock.unlock(); VoicevoxCacheAvailabilityChanges.changed() }
         if let old = entries[key] {
             totalBytes -= old.data.count
             // 同じ内容が改めて合成されたという事は、また必要になったという事なので、
@@ -85,7 +108,7 @@ final class VoicevoxWavCache {
 
     func clear() {
         lock.lock()
-        defer { lock.unlock() }
+        defer { lock.unlock(); VoicevoxCacheAvailabilityChanges.changed() }
         entries.removeAll()
         insertionOrder.removeAll()
         totalBytes = 0

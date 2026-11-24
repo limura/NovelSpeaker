@@ -50,6 +50,8 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     var readingChapterStoryUpdateDate:Date = Date()
     var storyTextAttribute:[NSAttributedString.Key: Any] = [:]
     var displayTextCache:String = ""
+    private var initialBodyAwaitingSpeech: (storyID:String, content:String)?
+    var isInitialSpeechPreparationPending:Bool { initialBodyAwaitingSpeech != nil }
     var panRecgnizer:UIPanGestureRecognizer = UIPanGestureRecognizer()
     var speakFromHereLongPressRecognizer:UILongPressGestureRecognizer = UILongPressGestureRecognizer()
 
@@ -69,6 +71,10 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     var searchView:SearchFloatingView? = nil
     var searchTextCache = ""
 
+    var audioColorsEnabled = ReaderAudioColorPreference.enabled
+    var audioColorOverlay: ReaderAudioColorOverlay?
+    var audioColorPreparation: Task<Void, Never>?
+    var audioColorPreparationSerial = 0
     let storySpeaker = StorySpeaker.shared
     
     var lastChapterNumber:Int = -1
@@ -136,6 +142,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                     loadNovel(novelID: novel.novelID, novelTitle: novel.title, novelType: novel.type, aliveButtonSettings: RealmGlobalState.GetInstanceWith(realm: realm)?.GetSpeechViewButtonSetting() ?? SpeechViewButtonSetting.defaultSetting)
                 }
                 if let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) {
+                    self.showInitialBodyBeforeSpeechPreparation(story:story, readLocation:story.readLocation(realm:realm))
                     self.storySpeaker.SetStory(story: story, withUpdateReadDate: isNeedUpdateReadDate)
                 }else{
                     self.applyStoryText(
@@ -296,7 +303,12 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     // 表示される直前に呼ばれる
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        audioColorsEnabled = ReaderAudioColorPreference.enabled
+        audioColorOverlay?.setEnabled(audioColorsEnabled)
+        syncAudioColorControls()
+        audioColorOverlay?.setActive(true)
         syncReaderPlaybackControls()
+        if audioColorsEnabled { prepareAudioColors() }
         configureCompactBackButton()
         self.navigationController?.navigationBar.backgroundColor = UIColor.clear
         applyTheme()
@@ -305,10 +317,12 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     // 非表示になる直前に呼ばれる
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        audioColorPreparationSerial += 1; audioColorPreparation?.cancel()
+        audioColorOverlay?.setActive(false)
         resumeTheme()
         cancelScrollFollowSuspend()
         let range = self.textView.selectedRange
-        if self.storySpeaker.isPlayng == false && range.location >= 0 && range.location < self.textView.text.count {
+        if !isInitialSpeechPreparationPending && self.storySpeaker.isPlayng == false && range.location >= 0 && range.location < self.textView.text.count {
             RealmUtil.RealmBlock { (realm) -> Void in
                 self.storySpeaker.setReadLocationWith(realm: realm, location: range.location)
             }
@@ -423,8 +437,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         // 「ここから発話開始」は常に登録しておいて、表示可否は canPerformAction に任せる
         // (発話中 かつ 自動スクロール一時停止中 の時だけ表示される)。
         let speakFromHereMenuItem = UIMenuItem.init(title: NSLocalizedString("SpeechViewController_SpeakFromHere", comment: "ここから発話開始"), action: #selector(speakFromHere(sender:)))
-        let manualMenuItem = UIMenuItem(title: NSLocalizedString("SpeechViewButtonType_ManualDialogue", comment: "セリフに話者を割り当てる"), action: #selector(openManualDialogue))
-        let menuItems:[UIMenuItem] = [manualMenuItem, speechModMenuItem, speechModForThisNovelMenuItem, checkSpeechTextMenuItem, selectAllMenuItem, speakFromHereMenuItem]
+        let menuItems:[UIMenuItem] = [speechModMenuItem, speechModForThisNovelMenuItem, checkSpeechTextMenuItem, selectAllMenuItem, speakFromHereMenuItem]
         menuController.menuItems = menuItems
     }
 
@@ -466,7 +479,6 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         if action == #selector(self.speakFromHere(sender:)) {
             return false
         }
-        if action == #selector(openManualDialogue) { return storyID != nil }
         if action == #selector(self.selectAllText(sender:)) {
             return shouldShowSelectAllMenuItem()
         }
@@ -637,6 +649,13 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                     accessibilityLabel: NSLocalizedString("SpeechViewButtonType_AddPageToOtherNovel", comment: "他の小説にこのページを追加する")
                 )
                 barButtonArray.append(button)
+            case .audioCacheColors:
+                let button = createBarButtonItem(image: UIImage(systemName: audioColorsEnabled ? "paintpalette.fill" : "paintpalette"), action: #selector(toggleAudioColors), accessibilityLabel: NSLocalizedString("ReaderAudioColors_Toggle", comment: ""))
+                button.accessibilityIdentifier = isForBottomBar ? "ReaderAudioColorsBottomToggle" : "ReaderAudioColorsToggle"
+                button.accessibilityValue = NSLocalizedString(audioColorsEnabled ? "ReaderAudioColors_On" : "ReaderAudioColors_Off", comment: "")
+                button.accessibilityHint = NSLocalizedString("ReaderAudioColors_Legend", comment: "")
+                button.accessibilityTraits = audioColorsEnabled ? [.button, .selected] : [.button]
+                barButtonArray.append(button)
             case .manualDialogue:
                 let button = createBarButtonItem(
                     image: NovelSpeakerUtility.speechViewButtonImage(.manualDialogue),
@@ -777,7 +796,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                 let actions = overflowButtons.map { button in
                     UIAction(title: button.accessibilityLabel ?? "",
                              image: button.image(for: .normal),
-                             identifier: UIAction.Identifier((button.actions(forTarget: self, forControlEvent: .touchUpInside) ?? []).contains(NSStringFromSelector(#selector(self.startStopButtonClicked(_:)))) ? "reader.playback" : button.accessibilityIdentifier == "ReaderGenerationUpper" ? "reader.generation" : button.accessibilityIdentifier ?? UUID().uuidString),
+                             identifier: UIAction.Identifier((button.actions(forTarget: self, forControlEvent: .touchUpInside) ?? []).contains(NSStringFromSelector(#selector(self.startStopButtonClicked(_:)))) ? "reader.playback" : (button.actions(forTarget: self, forControlEvent: .touchUpInside) ?? []).contains(NSStringFromSelector(#selector(self.toggleAudioColors))) ? "reader.audioColors" : button.accessibilityIdentifier == "ReaderGenerationUpper" ? "reader.generation" : button.accessibilityIdentifier ?? UUID().uuidString),
                              attributes: button.isEnabled ? [] : [.disabled]) { _ in
                         button.sendActions(for: .touchUpInside)
                     }
@@ -914,12 +933,14 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
             self.lastChapterNumber = lastChapterNumber
         }
         DispatchQueue.main.async {
-            if chapterNumber <= 1 {
+            guard self.storyID==storyID else{return}
+            self.chapterSlider.isEnabled = !self.isInitialSpeechPreparationPending
+            if chapterNumber <= 1 || self.isInitialSpeechPreparationPending {
                 self.previousChapterButton.isEnabled = false
             }else{
                 self.previousChapterButton.isEnabled = true
             }
-            if chapterNumber < lastChapterNumber {
+            if chapterNumber < lastChapterNumber && !self.isInitialSpeechPreparationPending {
                 self.nextChapterButton.isEnabled = true
             }else{
                 self.nextChapterButton.isEnabled = false
@@ -979,6 +1000,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
             }
         }
         self.textView.attributedText = displayAttributedString
+        self.audioColorOverlay?.baseAttributesDidReload()
         self.applyTheme()
     }
     func applyStoryText(text:String) {
@@ -987,15 +1009,57 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     }
     func reloadStoryText() {
         self.textView.attributedText = NSAttributedString(string: self.displayTextCache, attributes: self.storyTextAttribute)
+        self.audioColorOverlay?.baseAttributesDidReload()
         self.applyTheme()
     }
     
+    // The first body does not require a voice, dictionary, or synthesized blocks.
+    // Speech-dependent decoration is added later without resetting a reader's scroll/selection.
+    func showInitialBodyBeforeSpeechPreparation(story:Story, readLocation:Int) {
+        precondition(Thread.isMainThread)
+        guard self.storyID == story.storyID, !story.content.isEmpty else { return }
+        initialBodyAwaitingSpeech = (story.storyID, story.content)
+        applyStoryText(text:story.content)
+        let length=(story.content as NSString).length
+        let location=min(max(0,readLocation),length)
+        textView.selectedRange=NSRange(location:location,length:location < length ? 1 : 0)
+        textView.layoutIfNeeded()
+        textViewScrollTo(readLocation:location)
+        previousChapterButton?.isEnabled=false;nextChapterButton?.isEnabled=false;chapterSlider?.isEnabled=false
+        syncReaderPlaybackControls()
+    }
+
+    @discardableResult
+    func finishInitialBodyAfterSpeechPreparation(story:Story) -> Bool {
+        precondition(Thread.isMainThread)
+        guard let pending=initialBodyAwaitingSpeech, pending.storyID == story.storyID,
+              pending.content == story.content, self.storyID == story.storyID,
+              textView.textStorage.string == story.content else { return false }
+        initialBodyAwaitingSpeech=nil
+        let selection=textView.selectedRange, offset=textView.contentOffset
+        if NovelSpeakerUtility.IsDisplaySpeechModChange() {
+            UIView.performWithoutAnimation {
+                self.applyStoryTextWithSpeechModAttribute()
+                self.textView.selectedRange=selection
+                self.textView.layoutIfNeeded()
+                self.textView.setContentOffset(offset,animated:false)
+            }
+        }
+        if audioColorsEnabled { prepareAudioColors(story:story) }
+        return true
+    }
+
     func setStoryWithoutSetToStorySpeaker(story:Story) {
-        self.readingChapterStoryUpdateDate = Date()
+        let bodyUpdateDate=Date()
+        self.readingChapterStoryUpdateDate = bodyUpdateDate
         // ページが変わると表示は先頭に戻され、溜めていた発話位置も意味を失うので一時停止は取り消す。
         // (別ページを見ながらの発話継続は対象外なので、ここは追いようがない)
         NiftyUtility.DispatchSyncMainQueue {
-            self.cancelScrollFollowSuspend()
+            // First preparation is not a page change: the user may already be reading
+            // or scrolling the body that was displayed before speech setup finished.
+            if self.initialBodyAwaitingSpeech?.storyID != story.storyID || self.initialBodyAwaitingSpeech?.content != story.content {
+                self.cancelScrollFollowSuspend()
+            }
         }
         RealmUtil.RealmBlock { (realm) -> Void in
             let content = story.content
@@ -1018,7 +1082,13 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
             self.storyID = storyID
             self.applyChapterListChange()
             DispatchQueue.main.async {
+                guard self.storyID == storyID, self.readingChapterStoryUpdateDate == bodyUpdateDate else { return }
+                if self.finishInitialBodyAfterSpeechPreparation(story:story) {
+                    self.applyChapterListChange();self.syncReaderPlaybackControls();return
+                }
                 if let textViewText = self.textView.text, textViewText != content {
+                    self.initialBodyAwaitingSpeech=nil
+                    self.applyChapterListChange();self.syncReaderPlaybackControls()
                     if story.content.count <= 0 {
                         self.applyStoryText(text: NSLocalizedString("SpeechViewController_ContentReadFailed", comment: "文書の読み込みに失敗しました。"))
                         return
@@ -1036,13 +1106,20 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                     //self.textView.select(self)
                     self.textView.selectedRange = NSRange(location: readLocation, length: 1)
                     self.textViewScrollTo(readLocation: readLocation)
+                    if self.audioColorsEnabled { self.prepareAudioColors(story: story) }
                 }
             }
         }
     }
     
     func registNotificationCenter() {
-        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in self?.syncReaderPlaybackControls() }
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in
+            self?.syncReaderPlaybackControls()
+            if self?.viewIfLoaded?.window != nil { self?.audioColorOverlay?.setActive(true) }
+        }
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didEnterBackgroundNotification, queue: .main) { [weak self] _ in
+            self?.audioColorOverlay?.setActive(false)
+        }
 
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: Notification.Name.NovelSpeaker.RealmSettingChanged, queue: .main) { (notification) in
             DispatchQueue.main.async {
@@ -1376,6 +1453,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     // 発話を止めずに、選択されている位置へ読み上げ位置だけを移す。
     // 「少し戻す/少し進める」ボタンと同じ型(音声セッションは切らないので無音は発話ブロック切り替え分だけ)。
     @objc func speakFromHere(sender: UIMenuItem) {
+        guard !isInitialSpeechPreparationPending else { return }
         let location = self.textView.selectedRange.location
         guard location >= 0, location <= self.textView.text.unicodeScalars.count else { return }
         NiftyUtility.DispatchSyncMainQueue {
@@ -1539,7 +1617,8 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
 
     @objc func voicevoxCacheProgressDidChange() {
         DispatchQueue.main.async { [weak self] in
-            self?.syncPreGeneratedAudioControls(generatingNovelID: VoicevoxCacheGenerator.shared.runningNovelID)
+            guard let self = self else { return }
+            self.syncPreGeneratedAudioControls(generatingNovelID: VoicevoxCacheGenerator.shared.runningNovelID)
         }
     }
     @objc func searchButtonClicked(_ sender: UIBarButtonItem) {
@@ -1680,6 +1759,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         }
     }
     func CheckFolderAndStartSpeech() {
+        guard !isInitialSpeechPreparationPending else { return }
         RealmUtil.RealmBlock { realm in
             disableCurrentReadingStoryChangeFloatingButton()
             storySpeaker.setReadLocationWith(realm: realm, location: self.textView.selectedRange.location)
@@ -1736,6 +1816,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     }
     
     @objc func startStopSpeech() {
+        guard !isInitialSpeechPreparationPending else { return }
         RealmUtil.RealmBlock { (realm) -> Void in
             if self.storySpeaker.isPlayng {
                 self.storySpeaker.StopSpeech(realm: realm, stopAudioSession:true)
@@ -1749,6 +1830,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         startStopSpeech()
     }
     @objc func skipBackwardButtonClicked(_ sender: UIBarButtonItem) {
+        guard !isInitialSpeechPreparationPending else { return }
         if self.storySpeaker.isPlayng == false { return }
         NiftyUtility.DispatchSyncMainQueue {
             RealmUtil.RealmBlock { (realm) -> Void in
@@ -1764,6 +1846,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         }
     }
     @objc func skipForwardButtonClicked(_ sender: UIBarButtonItem) {
+        guard !isInitialSpeechPreparationPending else { return }
         if self.storySpeaker.isPlayng == false { return }
         NiftyUtility.DispatchSyncMainQueue {
             RealmUtil.RealmBlock { (realm) -> Void in
@@ -1783,18 +1866,21 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         }
     }
     @objc func leftSwipe(_ sender: UISwipeGestureRecognizer) {
+        guard !isInitialSpeechPreparationPending else { return }
         disableCurrentReadingStoryChangeFloatingButton()
         RealmUtil.RealmBlock { (realm) -> Void in
             self.storySpeaker.LoadNextChapter(realm: realm)
         }
     }
     @objc func rightSwipe(_ sender: UISwipeGestureRecognizer) {
+        guard !isInitialSpeechPreparationPending else { return }
         disableCurrentReadingStoryChangeFloatingButton()
         RealmUtil.RealmBlock { (realm) -> Void in
             self.storySpeaker.LoadPreviousChapter(realm: realm)
         }
     }
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        guard !isInitialSpeechPreparationPending else { return }
         let translation = gesture.translation(in: view)
 
         if gesture.state == .ended {
@@ -1844,6 +1930,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     }
     
     // MARK: StorySpeakerDelegate
+
     func syncPreGeneratedAudioControls(generatingNovelID: String?) {
         let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: self.storyID ?? "")
         let active = !novelID.isEmpty && generatingNovelID == novelID
@@ -1879,7 +1966,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     func applyReaderPlaybackControls(playing: Bool) {
         self.syncPreGeneratedAudioControls(generatingNovelID: VoicevoxCacheGenerator.shared.runningNovelID)
         for button in [self.startStopButton, self.bottomStartStopButton] {
-            button?.isEnabled = true
+            button?.isEnabled = !self.isInitialSpeechPreparationPending
             button?.setImage(UIImage(systemName: playing ? "pause.fill" : "play.fill"), for: .normal)
             button?.accessibilityLabel = NSLocalizedString(playing ? "SpeechViewController_Stop" : "SpeechViewController_Speak", comment: "")
         }
@@ -1907,12 +1994,14 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         self.bottomSkipBackwardButton?.isEnabled = playing
         self.bottomSkipForwardButton?.isEnabled = playing
         self.bottomButtonBar?.refreshStateMenus()
-        if playing { self.clearSearchView(); self.removeCustomUIMenu() } else { self.setCustomUIMenu() }
+        self.syncAudioColorControls()
+        if playing { self.removeCustomUIMenu() } else { self.setCustomUIMenu() }
     }
     func storySpeakerStartSpeechEvent(storyID:String) { syncReaderPlaybackControls() }
     func storySpeakerStopSpeechEvent(storyID:String) { syncReaderPlaybackControls() }
     func storySpeakerUpdateReadingPoint(storyID:String, range:NSRange){
         DispatchQueue.main.async {
+            guard !self.isInitialSpeechPreparationPending, self.storyID==storyID else{return}
             // 自分でスクロールした直後は、強制スクロールも強制範囲選択もしない。
             // (この2つはここでしか行っていないので、まとめて止まる)
             if self.isScrollFollowSuspended {
@@ -1977,6 +2066,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     }
 
     @IBAction func chapterSliderValueChanged(_ sender: Any) {
+        guard !isInitialSpeechPreparationPending else { return }
         disableCurrentReadingStoryChangeFloatingButton()
         guard let storyID = self.storyID else {
             return
@@ -1991,12 +2081,14 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         }
     }
     @IBAction func previousChapterButtonClicked(_ sender: Any) {
+        guard !isInitialSpeechPreparationPending else { return }
         disableCurrentReadingStoryChangeFloatingButton()
         RealmUtil.RealmBlock { (realm) -> Void in
             self.storySpeaker.LoadPreviousChapter(realm: realm)
         }
     }
     @IBAction func nextChapterButtonClicked(_ sender: Any) {
+        guard !isInitialSpeechPreparationPending else { return }
         disableCurrentReadingStoryChangeFloatingButton()
         RealmUtil.RealmBlock { (realm) -> Void in
             self.storySpeaker.LoadNextChapter(realm: realm)

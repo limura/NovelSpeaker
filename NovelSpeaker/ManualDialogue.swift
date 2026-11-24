@@ -1,5 +1,8 @@
 import Foundation
 import CryptoKit
+#if canImport(NaturalLanguage)
+import NaturalLanguage
+#endif
 
 /// UTF-16 ranges always refer to the exact, unmodified page (never speech/ruby-expanded text).
 struct ManualDialogueSpan {
@@ -95,18 +98,22 @@ enum ManualDialogueDetector {
     }
 
     /// Only complete outer dialogue ranges become editable rows. Nested quotes stay in the row.
-    static func candidates(_ content: String) -> [ManualDialogueCandidate] {
-        let pairs: [Character:Character] = ["「":"」", "『":"』"]
+    static func candidates(_ content: String, rule: DialogueDetectionRule = .japanese) -> [ManualDialogueCandidate] {
+        let pairs = rule.pairs
         var stack: [Character] = []
         var start: String.Index?
         var offset = 0
         var startOffset = 0
         var result: [ManualDialogueCandidate] = []
+        var backslashes = 0
         for index in content.indices {
             let c = content[index]
             let width = String(c).utf16.count
+            let escaped = c == "\"" && backslashes % 2 == 1
+            backslashes = c == "\\" ? backslashes + 1 : 0
             defer { offset += width }
-            if let end = pairs[c] {
+            if escaped { continue }
+            if let end = pairs[c], c != stack.last {
                 if stack.isEmpty { start = index; startOffset = offset }
                 stack.append(end)
             } else if c == stack.last {
@@ -116,11 +123,57 @@ enum ManualDialogueDetector {
                     let before = content.index(first, offsetBy: -30, limitedBy: content.startIndex) ?? content.startIndex
                     let after = content.index(end, offsetBy: 30, limitedBy: content.endIndex) ?? content.endIndex
                     result.append(ManualDialogueCandidate(range: NSRange(location: startOffset, length: offset + width - startOffset),
-                        text: String(content[first..<end]), context: String(content[before..<first]) + "【セリフ】" + String(content[end..<after])))
+                        text: String(content[first..<end]), context: String(content[before..<first]) + NSLocalizedString("ManualDialogue_ContextMarker", value: "[Dialogue]", comment: "Marker replacing dialogue in the surrounding context preview") + String(content[end..<after])))
                     start = nil
                 }
             }
         }
         return result
+    }
+}
+
+/// Persisted per novel, independently of the app's display language.
+enum DialogueDetectionRule: String, CaseIterable {
+    case japanese, doubleQuotes, combined
+    var title: String {
+        switch self {
+        case .japanese: return NSLocalizedString("DialogueRule_Japanese", value: "Corner brackets: 「…」 / 『…』", comment: "")
+        case .doubleQuotes: return NSLocalizedString("DialogueRule_Double", value: "Double quotes: \"…\" / “…”", comment: "")
+        case .combined: return NSLocalizedString("DialogueRule_Combined", value: "Corner brackets and double quotes", comment: "")
+        }
+    }
+    var pairs: [Character: Character] {
+        switch self {
+        case .japanese: return ["「":"」", "『":"』"]
+        case .doubleQuotes: return ["\"":"\"", "“":"”"]
+        case .combined: return ["「":"」", "『":"』", "\"":"\"", "“":"”"]
+        }
+    }
+}
+
+/// No network, audio selection, or app-locale input. Inject recognition for stable tests.
+enum DialogueRuleInference {
+    struct LanguageScore { let language: String; let confidence: Double }
+    static let pending = "choose"
+    static func initialRule(sample: String, recognize: (String) -> [LanguageScore] = recognize) -> DialogueDetectionRule? {
+        let bounded = String(sample.prefix(6000))
+        guard bounded.unicodeScalars.filter({ CharacterSet.letters.contains($0) }).count >= 120 else { return nil }
+        let scores = recognize(bounded).sorted { $0.confidence > $1.confidence }
+        guard let best = scores.first, best.confidence >= 0.9,
+              best.confidence - (scores.dropFirst().first?.confidence ?? 0) >= 0.25 else { return nil }
+        switch best.language {
+        case "ja": return .japanese
+        case "en", "ko": return .doubleQuotes
+        default: return nil // Chinese and other languages can use several conventions.
+        }
+    }
+    static func recognize(_ text: String) -> [LanguageScore] {
+        #if canImport(NaturalLanguage)
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(text)
+        return recognizer.languageHypotheses(withMaximum: 3).map { LanguageScore(language: $0.key.rawValue, confidence: $0.value) }
+        #else
+        return []
+        #endif
     }
 }

@@ -45,6 +45,7 @@ class RealmToRealmCopyTool: NSObject {
             newObj.createdDate = obj.createdDate
             newObj.isNeedSpeechAfterDelete = obj.isNeedSpeechAfterDelete
             newObj.defaultSpeakerID = obj.defaultSpeakerID
+            newObj.dialogueDetectionRuleRaw = obj.dialogueDetectionRuleRaw
             newObj.isNotNeedUpdateCheck = obj.isNotNeedUpdateCheck
             newObj.m_lastChapterStoryID = obj.m_lastChapterStoryID
             newObj.lastDownloadDate = obj.lastDownloadDate
@@ -111,6 +112,10 @@ class RealmToRealmCopyTool: NSObject {
             let newObj = RealmSpeakerSetting()
             newObj.isDeleted = obj.isDeleted
             newObj.name = obj.name
+            newObj.displayName = obj.displayName
+            newObj.irodoriFallbackVoiceIdentifier = obj.irodoriFallbackVoiceIdentifier
+            for key in SpeakerAIProfile.persistedKeys {newObj.setValue(obj.value(forKey:key),forKey:key)}
+            newObj.aiGenderImpression=SpeakerGenderImpression.normalized(obj.aiGenderImpression)
             newObj.pitch = obj.pitch
             newObj.rate = obj.rate
             newObj.lmd = obj.lmd
@@ -295,6 +300,10 @@ class RealmToRealmCopyTool: NSObject {
     }
 
     static func DoCopy(from:Realm, to:Realm, progress:(String)->Void) throws {
+        try ManualDialogueStore.requireNoLocalAIReviewBeforeCopy(from)
+        try ManualDialogueStore.requireLegacyTransferSafe(to)
+        // Reject immutable voice collisions before copying any UUID references.
+        try IrodoriVoiceAssetStore.shared.copy(realm: from, to: to)
         try CopySpeechModSetting(from: from, to: to, progress: progress)
         try CopySpeechWaitConfig(from: from, to: to, progress: progress)
         try CopySpeakerSetting(from: from, to: to, progress: progress)

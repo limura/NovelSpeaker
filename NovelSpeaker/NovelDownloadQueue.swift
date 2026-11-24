@@ -40,6 +40,27 @@ class DownloadQueueHolder: NSObject {
     let lock = NSLock()
     fileprivate var queue:[String:[QueueItem]] = [String:[QueueItem]]()
     var nowDownloading = [String:String]()
+    // Routing state is cleared by Stop, but dispatched callbacks may still be alive.
+    // Keep independent leases until each real operation has ended.
+    private var workLeases = Set<UUID>()
+
+    func beginWork() -> UUID {
+        lock.lock(); defer { lock.unlock() }
+        let token = UUID()
+        workLeases.insert(token)
+        return token
+    }
+
+    func endWork(_ token: UUID) {
+        lock.lock(); defer { lock.unlock() }
+        workLeases.remove(token)
+    }
+
+    var hasDownloadWork: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !workLeases.isEmpty || !nowDownloading.isEmpty || queue.values.contains { !$0.isEmpty }
+    }
+
     
     func addQueue(novelArray:ThreadSafeReference<Results<RealmNovel>>) {
         RealmUtil.RealmBlock { (realm) -> Void in
@@ -592,6 +613,8 @@ class NovelDownloader : NSObject {
 class NovelDownloadQueue : NSObject {
     @objc static let shared = NovelDownloadQueue()
     private let queueHolder = DownloadQueueHolder()
+    /// Actual queued, preparing, or dispatched work; independent of the icon badge.
+    var hasDownloadWork: Bool { queueHolder.hasDownloadWork }
     var throttleSettings = NovelDownloadThrottleSettings()
     private(set) var currentThrottleParameters = NovelDownloadThrottleParameters(maxSimultaneousDownloadCount: 5, queueDelayTime: 1.05)
     private var throttleOverride:NovelDownloadThrottleParameters? = nil
@@ -614,6 +637,9 @@ class NovelDownloadQueue : NSObject {
             self.ReloadThrottleSettings()
         }
         startQueueWatcher()
+        #if !os(watchOS) && !targetEnvironment(macCatalyst)
+        IrodoriAllocationTrace.observe(downloads: self)
+        #endif
     }
     
     func ReloadThrottleSettings() {
@@ -696,12 +722,18 @@ class NovelDownloadQueue : NSObject {
     
     func dispatch() {
         let maxSimultaneousDownloadCount = self.currentMaxSimultaneousDownloadCount
-        while self.isDownloadStop == false && self.queueHolder.GetCurrentDownloadingNovelIDArray().count < maxSimultaneousDownloadCount, let nextTargetNovelID = self.queueHolder.getNextQueue() {
+        while self.isDownloadStop == false && self.queueHolder.GetCurrentDownloadingNovelIDArray().count < maxSimultaneousDownloadCount {
+            let workToken = self.queueHolder.beginWork()
+            guard let nextTargetNovelID = self.queueHolder.getNextQueue() else {
+                self.queueHolder.endWork(workToken)
+                break
+            }
             StoryHtmlDecoder.shared.WaitLoadSiteInfoReady { errorString in
                 // TODO: SiteInfo の load に失敗した時用の処理が書かれていない
                 if let errorString = errorString {
                     AppInformationLogger.AddLog(message: NSLocalizedString("NovelDownloadQueue_DownloadFailedByErrorSiteInfo", comment: "SiteInfo の読み込みが失敗しているようなのでダウンロードを諦めます"), appendix: ["novelID": nextTargetNovelID, "errorString": errorString], isForDebug: true)
                     self.downloadStop()
+                    self.queueHolder.endWork(workToken)
                     self.updateNetworkActivityIndicatorStatus()
                     NovelSpeakerNotificationTool.AnnounceDownloadStatusChanged()
                     return
@@ -712,6 +744,7 @@ class NovelDownloadQueue : NSObject {
                 let fetcher = StoryFetcher()
                 NovelDownloader.startDownload(novelID: nextTargetNovelID, fetcher: fetcher, successAction: { (novelID, downloadCount) in
                     self.queueHolder.downloadDone(novelID: nextTargetNovelID)
+                    self.queueHolder.endWork(workToken)
                     self.lock.lock()
                     defer { self.lock.unlock() }
                     if downloadCount > 0 {
@@ -726,6 +759,7 @@ class NovelDownloadQueue : NSObject {
                     })
                 }, failedAction: { (novelID, downloadCount, errorMessage) in
                     self.queueHolder.downloadDone(novelID: nextTargetNovelID)
+                    self.queueHolder.endWork(workToken)
                     self.lock.lock()
                     defer { self.lock.unlock() }
                     self.downloadEndedNovelIDSet.insert(nextTargetNovelID)
@@ -752,6 +786,8 @@ class NovelDownloadQueue : NSObject {
     }
     
     func addQueue(novelID:String) {
+        let workToken = queueHolder.beginWork()
+        defer { queueHolder.endWork(workToken) }
         NovelSpeakerUtility.CheckAndRecoverStoryCount(novelID: novelID)
         #if !os(watchOS)
         if NovelSpeakerUtility.IsRegisteredOuterNovel(novelID: novelID) {
@@ -765,6 +801,8 @@ class NovelDownloadQueue : NSObject {
 
     var AddQueueIsActive = false
     func addQueueArray(novelArray:ThreadSafeReference<Results<RealmNovel>>) {
+        let workToken = queueHolder.beginWork()
+        defer { queueHolder.endWork(workToken) }
         if AddQueueIsActive { return }
         AddQueueIsActive = true
         defer { AddQueueIsActive = false }
@@ -775,6 +813,8 @@ class NovelDownloadQueue : NSObject {
     }
     
     func addQueueArray(novelIDArray:[String]) {
+        let workToken = queueHolder.beginWork()
+        defer { queueHolder.endWork(workToken) }
         RealmUtil.RealmBlock { realm in
             guard let novelArray = RealmNovel.SearchNovelWith(realm: realm, novelIDArray: novelIDArray) else { return }
             self.addQueueArray(novelArray: ThreadSafeReference(to: novelArray))
@@ -790,11 +830,17 @@ class NovelDownloadQueue : NSObject {
     func downloadStart() {
         self.isDownloadStop = false
         semaphore.signal()
+        #if !os(watchOS) && !targetEnvironment(macCatalyst)
+        IrodoriAllocationTrace.downloadCommand("start_requested")
+        #endif
     }
     
     func downloadStop() {
         self.isDownloadStop = true
         self.queueHolder.ClearAllQueue()
+        #if !os(watchOS) && !targetEnvironment(macCatalyst)
+        IrodoriAllocationTrace.downloadCommand("stop_requested")
+        #endif
     }
     
     @objc static func DownloadFlush() -> Int {

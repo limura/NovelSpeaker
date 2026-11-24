@@ -7,6 +7,7 @@
 //
 
 import XCTest
+import UIKit
 @testable import NovelSpeaker
 
 class VoicevoxCoreTest: XCTestCase {
@@ -350,7 +351,7 @@ final class VoicevoxModelUnloadIntegrationTest: XCTestCase {
         engine.delegate = nil
     }
 
-    func testPlaybackWithPrefetchAndFollowingGenerationUnloadsAfterStopAndResumes() async throws {
+    @MainActor func testPlaybackWithPrefetchAndFollowingGenerationUnloadsAfterStopAndResumes() async throws {
         let style = try await prepare()
         let initial = await record("initial")
         // 以前約1GiB残った入力を先に合成。停止後に同じ領域が実際に戻るか測る。
@@ -368,16 +369,33 @@ final class VoicevoxModelUnloadIntegrationTest: XCTestCase {
         let engine = AudibleSpeaker(styleId: style)
         blockSpeaker.speaker.speakerCache[cacheKey] = engine
         let settings = SpeakerSetting(rate: 0.25, type: "VOICEVOX", voiceIdentifier: String(style))
-        let dialogue = SpeechSectionConfig(startText: "「", endText: "」",
-            speakerSetting: SpeakerSetting(pitch: 1.1, rate: 0.25, type: "VOICEVOX", voiceIdentifier: String(style)))
-        blockSpeaker.SetText(content: String(repeating: body + "「次の本を探します。」", count: 2),
-            withMoreSplitTargets: ["。"], moreSplitMinimumLetterCount: 12,
-            defaultSpeaker: settings, sectionConfigList: [dialogue], waitConfigList: [], speechModArray: [])
+        let novelID = makeGenerationNovel(style: style)
+        // Use the SAME persisted chapter/settings for playback and following generation.
+        // Unique paragraphs keep actual work available during the 35-second observation.
+        var story = Story()
+        story.novelID = novelID; story.chapterNumber = 1
+        story.content = (1...120).map { "これは計測用の第\($0)段落です。" + body }.joined()
+        RealmUtil.Write { realm in
+            RealmStoryBulk.SetStoryWith(realm: realm, story: story)
+            RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.m_readingChapterStoryID = story.storyID
+            realm.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: novelID)?.rate = settings.rate
+        }
+        let oldStoryID = StorySpeaker.shared.storyID
+        StorySpeaker.shared.storyID = story.storyID
+        blockSpeaker.SetStory(story: story, withMoreSplitTargets: VoicevoxCacheBlockSource.withMoreSplitTargets,
+            moreSplitMinimumLetterCount: VoicevoxCacheBlockSource.moreSplitMinimumLetterCount)
+        let targets = VoicevoxCacheBlockSource.synthesisTargets(story: story)
+        XCTAssertGreaterThan(targets.count, 1)
+        for target in targets {
+            let block = blockSpeaker.speechBlockArray[target.blockIndex]
+            XCTAssertEqual(block.speechText, target.text)
+            XCTAssertEqual(VoicevoxCore.cacheKey(text: block.speechText, styleId: style), target.key)
+        }
         let finished = Finished()
         blockSpeaker.delegate = finished
-        let novelID = makeGenerationNovel(style: style)
         defer {
             blockSpeaker.StopSpeech()
+            StorySpeaker.shared.storyID = oldStoryID
             blockSpeaker.delegate = oldDelegate
             blockSpeaker.speaker.speakerCache[cacheKey] = oldEngine
             VoicevoxCacheLead.keepGeneratingBelowMinutes = oldLeadMinutes
@@ -385,14 +403,24 @@ final class VoicevoxModelUnloadIntegrationTest: XCTestCase {
             removeGenerationNovel(novelID)
         }
         VoicevoxCore.shared.setDiskCacheContext(novelID: novelID, chapterNumber: 1)
-        // 生成の実処理が進んだことを先に確認し、そのバッチを継続したまま再生を始める。
+        // followingPlayback requires active playback, its session and current chapter.
+        let initialRangeCount = blockSpeaker.willSpeakRangeCallCount
+        blockSpeaker.StartSpeech()
+        let playbackDeadline = Date().addingTimeInterval(30)
+        while blockSpeaker.willSpeakRangeCallCount == initialRangeCount && Date() < playbackDeadline {
+            try await Task.sleep(nanoseconds: 100_000_000)
+        }
+        XCTAssertTrue(blockSpeaker.isSpeaking)
+        XCTAssertGreaterThan(blockSpeaker.willSpeakRangeCallCount, initialRangeCount)
+        XCTAssertEqual(StorySpeaker.shared.storyID, story.storyID)
+        let session = try XCTUnwrap(blockSpeaker.speaker.voicevoxSynthesisSession)
+        XCTAssertTrue(VoicevoxCore.shared.isSynthesisSessionCurrent(session))
         VoicevoxCacheGenerator.shared.start(novelID: novelID, mode: .followingPlayback)
         let generationDeadline = Date().addingTimeInterval(60)
         while (VoicevoxCacheGenerator.shared.progress?.generatedBlockCount ?? 0) == 0 && Date() < generationDeadline {
             try await Task.sleep(nanoseconds: 200_000_000)
         }
         XCTAssertGreaterThan(VoicevoxCacheGenerator.shared.progress?.generatedBlockCount ?? 0, 0)
-        blockSpeaker.StartSpeech()
         VoicevoxCacheAutoGeneration.shared.evaluate()
         let started = Date()
         var sawPrefetch = false
@@ -424,9 +452,17 @@ final class VoicevoxModelUnloadIntegrationTest: XCTestCase {
 
         VoicevoxCacheLead.keepGeneratingBelowMinutes = 0
         finished.finished = false; finished.cancelled = false
-        blockSpeaker.SetText(content: "モデルを解放した後、もう一度読み上げます。", withMoreSplitTargets: ["。"],
-            moreSplitMinimumLetterCount: 12, defaultSpeaker: settings,
-            sectionConfigList: [], waitConfigList: [], speechModArray: [])
+        var resumedStory = Story()
+        resumedStory.novelID = novelID; resumedStory.chapterNumber = 2
+        resumedStory.content = "モデルを解放した後、もう一度読み上げます。"
+        RealmUtil.Write { realm in
+            RealmStoryBulk.SetStoryWith(realm: realm, story: resumedStory)
+            RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.m_readingChapterStoryID = resumedStory.storyID
+        }
+        StorySpeaker.shared.storyID = resumedStory.storyID
+        VoicevoxCore.shared.setDiskCacheContext(novelID: novelID, chapterNumber: 2)
+        blockSpeaker.SetStory(story: resumedStory, withMoreSplitTargets: VoicevoxCacheBlockSource.withMoreSplitTargets,
+            moreSplitMinimumLetterCount: VoicevoxCacheBlockSource.moreSplitMinimumLetterCount)
         blockSpeaker.StartSpeech()
         let deadline = Date().addingTimeInterval(90)
         while !finished.finished && Date() < deadline { try await Task.sleep(nanoseconds: 200_000_000) }
@@ -461,3 +497,212 @@ final class VoicevoxModelUnloadIntegrationTest: XCTestCase {
     }
 }
 #endif
+
+// Actual notification/actor/native initialization path, with no novel, VVM, or user data.
+extension VoicevoxCoreTest {
+    @MainActor func testBackgroundNotificationDefersRebuildUntilSynthesisBoundary() async throws {
+        guard let dict = Bundle.main.path(forResource: "open_jtalk_dic_utf_8-1.11", ofType: nil) else {
+            XCTFail("Bundled Open JTalk dictionary missing"); return
+        }
+        let monitor = VoicevoxPrefetchThrottleMonitor.shared
+        monitor.start()
+        await Task.yield()
+        NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        let core = VoicevoxCore.shared
+        try await core.setUp(dictDirectoryPath: dict, voiceModelFilePaths: [])
+        let initial = VoicevoxCore.activeCPUNumThreads
+        XCTAssertEqual(initial, 0)
+        defer {
+            NotificationCenter.default.post(name: UIApplication.didBecomeActiveNotification, object: nil)
+        }
+        NotificationCenter.default.post(name: UIApplication.didEnterBackgroundNotification, object: nil)
+        XCTAssertTrue(monitor.isBackground)
+        NotificationCenter.default.post(name: UIDevice.batteryStateDidChangeNotification, object: nil)
+        NotificationCenter.default.post(name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
+        // Let the former unstructured notification task enter the real actor.
+        try await Task.sleep(nanoseconds: 150_000_000)
+        _ = await core.modelLifecycleSnapshot()
+        XCTAssertEqual(VoicevoxCore.activeCPUNumThreads, initial,
+                       "A lifecycle notification alone must not rebuild an unused/non-owner synthesizer")
+        await core.applyThreadCountIfNeeded()
+        XCTAssertEqual(VoicevoxCore.activeCPUNumThreads, 1,
+                       "The next actual synthesis boundary must still apply the background limit")
+    }
+}
+
+// A bounded 24-unit allocation budget, not host/Simulator memory exhaustion.
+final class VoicevoxPreparationOrderingTest: XCTestCase {
+    final class Budget: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resident = true
+        private var events: [String] = []
+        func release() { lock.lock(); defer { lock.unlock() }; resident = false; events.append("release") }
+        func open() throws {
+            lock.lock(); defer { lock.unlock() }
+            events.append("open")
+            if resident { throw NSError(domain: "ControlledAllocationBudget", code: 20) }
+        }
+        func snapshot() -> [String] { lock.lock(); defer { lock.unlock() }; return events }
+    }
+    func testPreparationReleasesPreviousEngineBeforeCatalogOpen() async throws {
+        let budget = Budget()
+        let owner = BufferedModelOwnership { _ in budget.release() }
+        _ = try await owner.withEngine(.irodori) { 0 }
+        let core = VoicevoxCore(preparationNative: .init(initialize: {}, catalog: { _ in try budget.open(); return [] }), preparationOwnership: owner)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".vvm")
+        try Data([1]).write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path])
+        XCTAssertEqual(budget.snapshot(), ["release", "open"])
+    }
+}
+
+extension VoicevoxPreparationOrderingTest {
+    final class CatalogProbe: @unchecked Sendable {
+        private let lock = NSLock()
+        private var paths: [String] = []
+        private var fail = false
+        func setFailure(_ value: Bool) { lock.lock(); fail = value; lock.unlock() }
+        func open(_ path: String) throws -> [VoicevoxStyle] {
+            lock.lock(); defer { lock.unlock() }; paths.append(path)
+            if fail { throw NSError(domain: "InjectedOpenFailure", code: 1) }
+            return []
+        }
+        var count: Int { lock.lock(); defer { lock.unlock() }; return paths.count }
+    }
+    private func fixture() throws -> URL {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".vvm")
+        try Data([1]).write(to: file); return file
+    }
+    private func core(_ probe: CatalogProbe, owner: BufferedModelOwnership? = nil) -> VoicevoxCore {
+        VoicevoxCore(preparationNative: .init(initialize: {}, catalog: { try probe.open($0) }),
+                     preparationOwnership: owner ?? BufferedModelOwnership { _ in })
+    }
+    func testRepeatedSetupAndMetadataShareSuccessfulCatalog() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), core = core(probe)
+        try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path])
+        try await core.setUp(dictDirectoryPath: "changed dictionary setting", voiceModelFilePaths: [file.path])
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        XCTAssertEqual(probe.count, 1)
+    }
+    func testAddedRemovedReplacedAndExplicitlyInvalidatedModelsReload() async throws {
+        let a = try fixture(), b = try fixture()
+        defer { try? FileManager.default.removeItem(at: a); try? FileManager.default.removeItem(at: b) }
+        let probe = CatalogProbe(), core = core(probe)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [a.path])
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [a.path, b.path])
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [b.path])
+        try Data([2,3]).write(to: b, options: .atomic)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [b.path])
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [b.path], force: true)
+        XCTAssertEqual(probe.count, 6)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [])
+        let styles = await core.styles; XCTAssertTrue(styles.isEmpty)
+    }
+    func testFailedCatalogIsNotCachedAndRetries() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), core = core(probe)
+        probe.setFailure(true)
+        do { try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path]); XCTFail("must fail") } catch {}
+        probe.setFailure(false)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        XCTAssertEqual(probe.count, 2)
+    }
+    func testConcurrentPreparationRechecksCacheInsideOwnership() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), core = core(probe)
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<12 { group.addTask { try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path]) } }
+            try await group.waitForAll()
+        }
+        XCTAssertEqual(probe.count, 1)
+    }
+    func testCancelledPreparationNeverOpensCatalog() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), core = core(probe)
+        let task = Task { withUnsafeCurrentTask { $0?.cancel() }; try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path]) }
+        do { try await task.value; XCTFail("must cancel") } catch is CancellationError {} catch { XCTFail("unexpected error") }
+        XCTAssertEqual(probe.count, 0)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        XCTAssertEqual(probe.count, 1)
+    }
+    func testCachedMetadataDoesNotEvictIrodori() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), budget = Budget()
+        let owner = BufferedModelOwnership { _ in budget.release() }
+        let core = core(probe, owner: owner)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        _ = try await owner.withEngine(.irodori) { 0 }
+        let before = budget.snapshot()
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        XCTAssertEqual(budget.snapshot(), before)
+        XCTAssertEqual(probe.count, 1)
+    }
+}
+
+extension VoicevoxPreparationOrderingTest {
+    actor Gate {
+        private var entered = false
+        private var continuation: CheckedContinuation<Void, Never>?
+        func wait() async { entered = true; await withCheckedContinuation { continuation = $0 } }
+        func isEntered() -> Bool { entered }
+        func release() { continuation?.resume(); continuation = nil }
+    }
+    func testCancellationWhileWaitingForOwnerCannotOpenOrSwitch() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), budget = Budget(), gate = Gate()
+        let owner = BufferedModelOwnership { _ in budget.release() }
+        let blocker = Task { try await owner.withEngine(.irodori) { await gate.wait() } }
+        while !(await gate.isEntered()) { await Task.yield() }
+        let core = core(probe, owner: owner)
+        let preparation = Task { try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path]) }
+        // Cancel before the current engine yields, even if preparation has not yet enqueued.
+        preparation.cancel()
+        await gate.release(); try await blocker.value
+        do { try await preparation.value; XCTFail("must cancel") } catch is CancellationError {} catch { XCTFail("unexpected error") }
+        XCTAssertEqual(probe.count, 0)
+        XCTAssertEqual(budget.snapshot(), [])
+        try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path])
+        XCTAssertEqual(budget.snapshot(), ["release"])
+        XCTAssertEqual(probe.count, 1)
+    }
+    func testFailedForcedRefreshRemainsRetryable() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), core = core(probe)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        probe.setFailure(true)
+        do { try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path], force: true); XCTFail("must fail") } catch {}
+        probe.setFailure(false)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        XCTAssertEqual(probe.count, 3)
+    }
+    func testMissingModelDoesNotPublishSuccessfulCatalog() async throws {
+        let file = try fixture()
+        let probe = CatalogProbe(), core = core(probe)
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path])
+        try FileManager.default.removeItem(at: file)
+        do { try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path]); XCTFail("must fail") } catch {}
+        XCTAssertEqual(probe.count, 1)
+        try Data([2]).write(to: file); defer { try? FileManager.default.removeItem(at: file) }
+        try await core.reloadStyleCatalog(voiceModelFilePaths: [file.path], force: true)
+        XCTAssertEqual(probe.count, 2)
+    }
+}
+
+extension VoicevoxPreparationOrderingTest {
+    func testCatalogWaitsForAsynchronousPreviousEngineRelease() async throws {
+        let file = try fixture(); defer { try? FileManager.default.removeItem(at: file) }
+        let probe = CatalogProbe(), gate = Gate(), budget = Budget()
+        let owner = BufferedModelOwnership { _ in await gate.wait(); budget.release() }
+        _ = try await owner.withEngine(.irodori) { 0 }
+        let core = core(probe, owner: owner)
+        let preparation = Task { try await core.setUp(dictDirectoryPath: "fixture", voiceModelFilePaths: [file.path]) }
+        while !(await gate.isEntered()) { await Task.yield() }
+        XCTAssertEqual(probe.count, 0)
+        await gate.release()
+        try await preparation.value
+        XCTAssertEqual(budget.snapshot(), ["release"])
+        XCTAssertEqual(probe.count, 1)
+    }
+}

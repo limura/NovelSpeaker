@@ -580,31 +580,21 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
             let settingSection = Section(NSLocalizedString("NovelDetailViewController_SettingSectionTitle", comment: "この小説専用の設定"))
             // isNeedSpeechAfterDelete
             if let speaker = novel.defaultSpeakerWith(realm: realm) {
-                #if targetEnvironment(macCatalyst)
-                let speakerRow = PushRow<String>("SpeakerAlertRow")
-                ConfigureCatalystSingleSelectionPushRow(speakerRow)
-                #else
-                let speakerRow = AlertRow<String>("SpeakerAlertRow")
-                speakerRow.cancelTitle = NSLocalizedString("Cancel_button", comment: "Cancel")
-                #endif
-                speakerRow.title = NSLocalizedString("NovelDetailViewController_SpeakerAlertRowTitle", comment: "標準の話者")
-                speakerRow.selectorTitle = NSLocalizedString("SpeechSectionConfigsViewController_SpeakerSelectorTitle", comment: "話者を選択してください")
-                RealmUtil.RealmBlock { (realm) -> Void in
-                    guard let speakerSettingArray = RealmSpeakerSetting.GetAllObjectsWith(realm: realm)?.sorted(byKeyPath: "createdDate", ascending: true) else { return }
-                    speakerRow.options = speakerSettingArray.map({$0.name})
-                }
-                speakerRow.value = speaker.name
-                speakerRow.onChange({ (row) in
-                    RealmUtil.RealmBlock { (realm) -> Void in
-                        guard let targetName = row.value, let speaker = RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetName), let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: self.novelID) else {
-                            return
-                        }
-                        RealmUtil.WriteWith(realm: realm, withoutNotifying: [self.speakerSettingObserverToken, self.speechSectionConfigObserverToken, self.novelObserverToken]) { (realm) in
-                            novel.defaultSpeakerID = speaker.name
+                settingSection <<< ButtonRow("SpeakerAlertRow") { row in
+                    row.title = NSLocalizedString("NovelDetailViewController_SpeakerAlertRowTitle", comment: "") + "：" + speaker.displayTitle
+                }.cellUpdate { cell, _ in cell.accessibilityIdentifier = "NovelDefaultSpeaker"; cell.textLabel?.numberOfLines = 0; cell.accessoryType = .disclosureIndicator }
+                .onCellSelection { [weak self] _, _ in
+                    guard let self else { return }
+                    let picker = SpeakerSelectionViewController(style: .insetGrouped); picker.selectedID = speaker.name
+                    picker.onSelect = { [weak self] id in
+                        guard let self else { return }
+                        RealmUtil.RealmBlock { realm in
+                            guard RealmSpeakerSetting.SearchFromWith(realm: realm, name: id) != nil, let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: self.novelID) else { return }
+                            RealmUtil.WriteWith(realm: realm) { _ in novel.defaultSpeakerID = id }
                         }
                     }
-                })
-                settingSection <<< speakerRow
+                    self.navigationController?.pushViewController(picker, animated: true)
+                }
             }
             settingSection <<< ButtonRow() {
                 $0.title = "人物・セリフの手動割り当て"

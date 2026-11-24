@@ -77,7 +77,7 @@ class WatchSessionCoordinator: NSObject {
         lines.append("Watchからのcontext受信: \(dateText(lastWatchContextReceivedDate))")
         lines.append("ファイル転送完了: \(dateText(lastFileTransferFinishDate)) \(lastFileTransferFinishDescription ?? "")")
         lines.append("")
-        lines.append("isWatchAppInstalled が false のまま届かない場合は、iPhone の Watch アプリで ことせかい が「インストール済み」欄に居るかを確認してください(「利用可能なAPP」側に落ちていたら、Watch側のことせかいを削除して Watch アプリから再インストールすると直ることが多いです)。")
+        lines.append("isWatchAppInstalled が false のまま届かない場合は、iPhone の Watch アプリで ことせかい が「インストール済み」欄に居るかを確認してください(「利用可能なAPP」側に落ちていたら、Watch側の ことせかい を削除して Watch アプリから再インストールすると直ることが多いです)。")
         return lines.joined(separator: "\n")
     }
 
@@ -1030,7 +1030,7 @@ class WatchSessionCoordinator: NSObject {
             func convertSpeaker(_ speaker: RealmSpeakerSetting) -> WatchSpeechSettings.Speaker {
                 // VOICEVOX は Watch では動かないので既定の AVSpeechSynthesizer 話者に読み替える
                 // (rate 等の値もエンジン毎にスケールが違うので引き継がない)
-                guard speaker.type != "VOICEVOX" else { return WatchSpeechSettings.Speaker() }
+                guard !IrodoriConfiguration.isBufferedEngine(speaker.type) else { return WatchSpeechSettings.Speaker() }
                 var result = WatchSpeechSettings.Speaker()
                 result.pitch = speaker.pitch
                 result.rate = speaker.rate

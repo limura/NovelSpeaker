@@ -246,3 +246,15 @@ class VoicevoxCacheChurnTest: XCTestCase {
         XCTAssertTrue(hasChapter(3))
     }
 }
+
+extension VoicevoxCacheChurnTest {
+    func testDisplayedTemporaryMinutesIncludeProtectedCurrentChapterBeyondBudget() throws {
+        for protectedSeconds: Double in [720, 360] {
+            let isolated = VoicevoxDiskCacheStore(rootDirectory: root.appendingPathComponent(UUID().uuidString))
+            try isolated.store(novelID: "fixture", chapterNumber: 1, key: "behind", data: Data([1]), durationSeconds: 1500, area: .temporary)
+            try isolated.store(novelID: "fixture", chapterNumber: 2, key: "current", data: Data([2]), durationSeconds: protectedSeconds, area: .temporary)
+            _ = isolated.trimTemporary(novelID: "fixture", keepingSeconds: 1500, playbackChapterNumber: 2)
+            XCTAssertEqual(isolated.temporaryTotalSummary().audioSeconds / 60, 25 + protectedSeconds / 60)
+        }
+    }
+}

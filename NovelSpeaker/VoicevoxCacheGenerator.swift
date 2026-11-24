@@ -58,7 +58,6 @@ final class VoicevoxCacheGenerator {
 
     /// 画面上部の活動インジケータ(小説の更新確認でも使っている物)に出すための識別子。
     /// どの画面にいても「今CPUを使っている」事が分かるようにする。
-    private static let activityIndicatorID = "VoicevoxCacheGenerator"
 
     private let lock = NSLock()
     private var task: Task<Void, Never>?
@@ -134,6 +133,9 @@ final class VoicevoxCacheGenerator {
         runningModeUnsafe = mode
         lastStopReasonUnsafe = nil
         lock.unlock()
+        #if DEBUG && !targetEnvironment(macCatalyst)
+        print("[IrodoriFlow] autogen.start t=\(Date().timeIntervalSince1970) serial=\(serial) mode=\(mode) session=\(session) foreground=\(IrodoriRuntime.shared.canGenerate)")
+        #endif
         if mode == .manual {
             // 「放置しておけば作れている」ためには画面を消させない。
             // 消えると背面に落ち、スレッド数が1に絞られて生成が何倍も遅くなる。
@@ -143,7 +145,6 @@ final class VoicevoxCacheGenerator {
             // ここで横から書き換えるべきではない。
             setIdleTimerDisabled(true)
         }
-        ActivityIndicatorManager.enable(id: Self.activityIndicatorID)
 
         // 最初の1ブロックが出来るまで進捗が空だと、押した直後に
         // 「生成中」としか出ず「本当に動いているのか」が分からない
@@ -165,6 +166,9 @@ final class VoicevoxCacheGenerator {
     func stop(reason: StopReason? = nil) {
         lock.lock()
         requestedStopReasonUnsafe = reason
+        #if DEBUG && !targetEnvironment(macCatalyst)
+        print("[IrodoriFlow] autogen.cancel t=\(Date().timeIntervalSince1970) serial=\(runSerialUnsafe) reason=\(String(describing: reason)) foreground=\(IrodoriRuntime.shared.canGenerate)")
+        #endif
         lock.unlock()
         task?.cancel()
         task = nil
@@ -180,7 +184,6 @@ final class VoicevoxCacheGenerator {
         preparedPages.removeAll()
         if wasRunning {
             if wasManual { setIdleTimerDisabled(false) }
-            ActivityIndicatorManager.disable(id: Self.activityIndicatorID)
             notifyProgressChanged()
         }
     }
@@ -198,6 +201,9 @@ final class VoicevoxCacheGenerator {
         lock.lock()
         // 自分より後に始まった生成があるなら、その状態を消してはいけない。
         guard serial == runSerialUnsafe else {
+            #if DEBUG
+            print("[IrodoriFlow] autogen.finish stale=1 serial=\(serial) current=\(runSerialUnsafe) reason=\(reason)")
+            #endif
             lock.unlock()
             // これが出たら、上に書いた「古い方が新しい方の状態を消す」状況が
             // 実際に起きているという事(直す前はここで消していた)。
@@ -214,6 +220,9 @@ final class VoicevoxCacheGenerator {
         requestedStopReasonUnsafe = nil
         runningNovelIDUnsafe = nil
         lastStopReasonUnsafe = reason
+        #if DEBUG && !targetEnvironment(macCatalyst)
+        print("[IrodoriFlow] autogen.finish t=\(Date().timeIntervalSince1970) stale=0 serial=\(serial) reason=\(reason) foreground=\(IrodoriRuntime.shared.canGenerate)")
+        #endif
         lock.unlock()
         preparedPages.removeAll()
         DispatchQueue.main.async { [weak self] in
@@ -221,14 +230,13 @@ final class VoicevoxCacheGenerator {
             self.manualSettingTokens.removeAll()
         }
         if wasManual { setIdleTimerDisabled(false) }
-        ActivityIndicatorManager.disable(id: Self.activityIndicatorID)
         AppInformationLogger.AddLog(message: "[VOICEVOX音声生成] \(reason.message)", isForDebug: true)
         notifyProgressChanged()
     }
 
     private func setIdleTimerDisabled(_ disabled: Bool) {
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = disabled
+            AppIdleTimerCoordinator.shared.set(disabled,owner:"manual-audio-generation")
         }
     }
 
@@ -277,8 +285,7 @@ final class VoicevoxCacheGenerator {
                 await waitWhilePaused(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
                 if Task.isCancelled { return .stoppedByUser }
 
-                // 画面が消えないようにし続ける。読み上げの停止処理などが
-                // isIdleTimerDisabled を false に戻す事があるため、都度入れ直す。
+                // 他の所有者と共有しつつ、画面が消えないよう手動生成中の要求を維持する。
                 if runningMode == .manual { setIdleTimerDisabled(true) }
 
                 if VoicevoxDiskCacheStore.shared.contains(novelID: novelID, chapterNumber: chapterNumber, key: target.key) {
@@ -302,9 +309,11 @@ final class VoicevoxCacheGenerator {
                     // 戻ってくる。ここで自分で合成も保存もしないので、
                     // 「作り終えたのに、まだ見えない」隙も生まれない。
                     try await VoicevoxCore.shared.synthesizeForBackgroundFill(
-                        text: target.text, styleId: target.styleId,
+                        text: target.text, styleId: target.styleId, voiceIdentifier: target.voiceIdentifier,
                         novelID: novelID, chapterNumber: chapterNumber,
-                        isPermanent: runningMode == .manual, session: session)
+                        isPermanent: runningMode == .manual, session: session, blockIndex: target.blockIndex)
+                } catch is BufferedSpeculationDeferred {
+                    return .stoppedAutomatically("現在の再生位置で必要な音声を優先するため")
                 } catch is CancellationError {
                     return .stoppedByUser
                 } catch {
@@ -333,7 +342,9 @@ final class VoicevoxCacheGenerator {
     ///  - 小説の更新確認(ダウンロード)中: 更新確認自体がかなり重い処理で、
     ///    同時に走らせると両方が遅くなる。生成は急ぐ物ではないので譲る。
     ///    利用者が明示的に始めた生成を勝手に終わらせはせず、確認が終われば自分で再開する。
-    private func waitWhilePaused(novelID: String, story: Story, generatedCount: Int, totalCount: Int) async {
+    func waitWhilePaused(novelID: String, story: Story, generatedCount: Int, totalCount: Int,
+                         downloadActivity: () -> Bool = { NovelDownloadQueue.shared.hasDownloadWork },
+                         pauseSleep: () async throws -> Void = { try await Task.sleep(nanoseconds: 2_000_000_000) }) async {
         var didPause = false
         // 読み上げに追従した自動生成は、背面でこそ効かせたい
         //(背面バッテリー再生こそが、キャッシュが無いと無音だらけになる状況そのもの)。
@@ -343,12 +354,12 @@ final class VoicevoxCacheGenerator {
         while true {
             if Task.isCancelled { return }
             let isBackground = pausesInBackground && VoicevoxPrefetchThrottleMonitor.shared.isBackground
-            let isDownloading = NovelDownloadQueue.shared.GetCurrentDownloadCount() > 0
+            let isDownloading = downloadActivity()
             if isBackground == false && isDownloading == false { break }
             updateProgress(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: totalCount,
                            isPausedByBackground: isBackground, isPausedByDownload: isBackground == false && isDownloading)
             didPause = true
-            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            try? await pauseSleep()
         }
         if didPause {
             updateProgress(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: totalCount)
@@ -488,12 +499,11 @@ final class VoicevoxCacheGenerator {
             }
             RealmUtil.RealmBlock { realm in
                 self.manualSettingTokens = [
-                    realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } },
-                    realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } },
+                    DialogueRuleStore.observe(realm: realm, novelID: novelID) { changed() },
                     realm.objects(RealmSpeakerSetting.self).observe { change in if case .update = change { changed() } },
                     realm.objects(RealmSpeechSectionConfig.self).observe { change in if case .update = change { changed() } },
                     realm.objects(RealmStoryBulk.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } }
-                ]
+                ] + ManualDialoguePlaybackObservation.observe(realm:realm,novelID:novelID,changed:changed)
             }
         }
     }

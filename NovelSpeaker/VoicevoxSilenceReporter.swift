@@ -96,6 +96,13 @@ final class VoicevoxSilenceReporter {
         lock.unlock()
     }
 
+    /// Diagnostic measurement without the summary's two-second reporting threshold.
+    func estimatedExcessGap(at now: Date = Date()) -> Double? {
+        lock.lock(); defer { lock.unlock() }
+        guard let endedAt = lastPlaybackEndedAt else { return nil }
+        return max(0, now.timeIntervalSince(endedAt) - lastIntentionalDelay)
+    }
+
     /// これから音を鳴らす。直前の再生終了からの間隔が意図しない無音になる。
     /// - Returns: 記録した無音の秒数(記録しなかった場合は nil)。
     @discardableResult

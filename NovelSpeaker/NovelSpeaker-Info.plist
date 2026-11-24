@@ -13,6 +13,18 @@
 	<key>CFBundleDocumentTypes</key>
 	<array>
 		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Irodori Voice Archive</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>com.limuraproducts.novelspeaker.voicearchive</string>
+			</array>
+		</dict>
+		<dict>
 			<key>CFBundleTypeIconFiles</key>
 			<array/>
 			<key>CFBundleTypeName</key>
@@ -157,6 +169,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>IrodoriDevelopmentCatalogURL</key>
+	<string>http://172.21.139.109:8877/catalog.json</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
@@ -188,6 +202,8 @@
 	<string>メディアライブラリへのアクセス許可が必要です</string>
 	<key>NSCameraUsageDescription</key>
 	<string>カメラへのアクセス許可が必要です</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>指定したローカルの音声カタログやLM Studioなどへ接続します。AIへ本文を送信する前には送信先と範囲を確認できます。</string>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
@@ -238,6 +254,21 @@
 	<true/>
 	<key>UTExportedTypeDeclarations</key>
 	<array>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>NovelSpeaker Reference Voice Archive</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.limuraproducts.novelspeaker.voicearchive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<string>novelspeaker-voice+zip</string>
+			</dict>
+		</dict>
 		<dict>
 			<key>UTTypeConformsTo</key>
 			<array>

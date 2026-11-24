@@ -64,6 +64,13 @@ final class VoicevoxCacheAutoGeneration {
             VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: "音声合成エンジンの切り替え中")
             return
         }
+        #if !targetEnvironment(macCatalyst)
+        if !IrodoriRuntime.shared.canGenerate,
+           StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
+            VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: "Irodori は前景でのみ合成可能なため")
+            return
+        }
+        #endif
         // この機能を使わない設定(0分)なら何もしない。
         guard VoicevoxCacheLead.keepGeneratingBelowMinutes > 0 else {
             VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: "裏での作り足しが設定で無効になっているため")
@@ -110,6 +117,9 @@ final class VoicevoxCacheAutoGeneration {
         let shouldGenerate = isAlreadyGenerating
             ? VoicevoxCacheLead.shouldKeepGenerating(contiguousLeadSeconds: lead)
             : VoicevoxCacheLead.shouldResumeGenerating(contiguousLeadSeconds: lead)
+        if StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
+            IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: ["event": "disk_lead", "disk_lead_audio_seconds": lead, "generator_running": isAlreadyGenerating, "should_generate": shouldGenerate])
+        }
         if shouldGenerate {
             if isAlreadyGenerating == false {
                 AppInformationLogger.AddLog(message:
@@ -163,7 +173,7 @@ final class VoicevoxCacheAutoGeneration {
         let blocks = speaker.speechBlockArray
         let startIndex = max(0, speaker.currentSpeechBlockIndex)
         guard startIndex < blocks.count else { return false }
-        return blocks[startIndex...].contains(where: { $0.type == "VOICEVOX" })
+        return blocks[startIndex...].contains(where: { IrodoriConfiguration.isBufferedEngine($0.type) })
     }
 
     /// 今の再生位置から先に、途切れずに貯めてある音声の秒数。
@@ -179,7 +189,7 @@ final class VoicevoxCacheAutoGeneration {
         var durations: [Double?] = []
         if startIndex < blocks.count {
             for block in blocks[startIndex...] {
-                guard block.type == "VOICEVOX" else {
+                guard IrodoriConfiguration.isBufferedEngine(block.type) else {
                     // 他のエンジンで読むブロックは合成が要らないので、穴とは見なさない。
                     durations.append(0)
                     continue
@@ -190,8 +200,8 @@ final class VoicevoxCacheAutoGeneration {
                     durations.append(0)
                     continue
                 }
-                let styleId = VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
-                let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId)
+                let styleId = block.type == "IRODORI" ? IrodoriConfiguration.styleID : VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
+                let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier)
                 durations.append(store.durationSeconds(novelID: context.novelID, chapterNumber: context.chapterNumber, key: key))
             }
         }

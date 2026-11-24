@@ -34,12 +34,12 @@ enum VoicevoxTemporaryAudio {
 
     static var keepBehindMinutes: Int {
         get {
-            guard let stored = UserDefaults.standard.object(forKey: keepBehindMinutesUserDefaultsKey) as? Int else {
+            guard let stored = PreGeneratedAudioPreferences.defaults.object(forKey: keepBehindMinutesUserDefaultsKey) as? Int else {
                 return defaultKeepBehindMinutes
             }
             return max(0, stored)
         }
-        set { UserDefaults.standard.set(max(0, newValue), forKey: keepBehindMinutesUserDefaultsKey) }
+        set { PreGeneratedAudioPreferences.defaults.set(max(0, newValue), forKey: keepBehindMinutesUserDefaultsKey) }
     }
 
     /// 一時分として持っておいてよい音声の長さ。

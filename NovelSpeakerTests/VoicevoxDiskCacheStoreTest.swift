@@ -24,8 +24,66 @@ import XCTest
 
 class VoicevoxDiskCacheStoreTest: XCTestCase {
 
+    func testTemporaryDeletionPreservesPreparedAndPromotedAudioAndRejectsLateTemporaryWrites() throws {
+        let old = store.writeGeneration
+        try store.store(novelID: "A", chapterNumber: 1, key: "prepared", data: Data([1]), durationSeconds: 2)
+        try store.store(novelID: "A", chapterNumber: 1, key: "promoted", data: Data([2]), durationSeconds: 3, area: .temporary)
+        try store.store(novelID: "B", chapterNumber: 2, key: "temporary", data: Data([3]), durationSeconds: 4, area: .temporary)
+        XCTAssertTrue(store.promoteToPermanent(novelID: "A", chapterNumber: 1, key: "promoted"))
+        XCTAssertGreaterThan(store.removeAllTemporary(), 0)
+        XCTAssertEqual(store.totalSummary().entryCount, 2)
+        XCTAssertEqual(store.temporaryTotalSummary(), .empty)
+        XCTAssertEqual(store.load(novelID: "A", chapterNumber: 1, key: "promoted"), Data([2]))
+        XCTAssertNil(store.load(novelID: "B", chapterNumber: 2, key: "temporary"))
+        try store.store(novelID: "B", chapterNumber: 2, key: "late-temp", data: Data([4]), durationSeconds: 1, area: .temporary, expectedWriteGeneration: old)
+        try store.store(novelID: "B", chapterNumber: 2, key: "late-prepared", data: Data([5]), durationSeconds: 1, expectedWriteGeneration: old)
+        XCTAssertEqual(store.temporaryTotalSummary(), .empty)
+        XCTAssertEqual(store.totalSummary().entryCount, 3)
+        XCTAssertEqual(store.removeAllTemporary(), 0)
+        try store.store(novelID: "B", chapterNumber: 2, key: "new-temp", data: Data([6]), durationSeconds: 1, area: .temporary, expectedWriteGeneration: store.writeGeneration)
+        XCTAssertEqual(store.temporaryTotalSummary().entryCount, 1)
+    }
+    func testTemporaryDeletionAndPromotionSerializeWithoutDeletingPreparedAudio() throws {
+        for index in 0..<60 {
+            let key = "race-" + String(index)
+            try store.store(novelID: "race", chapterNumber: 1, key: key, data: Data([7]), durationSeconds: 1, area: .temporary)
+            let group = DispatchGroup()
+            group.enter(); DispatchQueue.global().async {
+                if self.store.promoteToPermanent(novelID: "race", chapterNumber: 1, key: key) {
+                    XCTAssertEqual(self.store.load(novelID: "race", chapterNumber: 1, key: key), Data([7]))
+                }
+                group.leave()
+            }
+            group.enter(); DispatchQueue.global().async { self.store.removeAllTemporary(); group.leave() }
+            XCTAssertEqual(group.wait(timeout: .now() + 2), .success)
+            let prepared = store.summary(novelID: "race", chapterNumber: 1).entryCount
+            let reopened = VoicevoxDiskCacheStore(rootDirectory: rootDirectory)
+            XCTAssertEqual(reopened.summary(novelID: "race", chapterNumber: 1).entryCount, prepared)
+            XCTAssertEqual(store.temporaryTotalSummary(), .empty)
+        }
+        XCTAssertGreaterThanOrEqual(store.totalSummary().entryCount, 0)
+    }
+
     private var rootDirectory: URL!
     private var store: VoicevoxDiskCacheStore!
+
+    func testExplicitDeleteRejectsLateSynthesisWithoutAffectingOtherNovel() throws {
+        let generation = store.writeGeneration
+        store.remove(novelID: "deleted")
+        for area in VoicevoxDiskCacheStore.Area.allCases {
+            try store.store(novelID: "deleted", chapterNumber: 1, key: "late", data: Data([1]), durationSeconds: 1, area: area, expectedWriteGeneration: generation)
+            try store.store(novelID: "other", chapterNumber: 1, key: "valid", data: Data([2]), durationSeconds: 1, area: area, expectedWriteGeneration: generation)
+        }
+        XCTAssertEqual(store.summary(novelID: "deleted").entryCount, 0)
+        XCTAssertEqual(store.temporarySummary(novelID: "deleted").entryCount, 0)
+        XCTAssertEqual(store.summary(novelID: "other").entryCount, 1)
+        XCTAssertEqual(store.temporarySummary(novelID: "other").entryCount, 1)
+        store.removeAll()
+        try store.store(novelID: "other", chapterNumber: 1, key: "late-all", data: Data([3]), durationSeconds: 1, expectedWriteGeneration: generation)
+        XCTAssertEqual(store.totalSummary().entryCount, 0)
+        try store.store(novelID: "other", chapterNumber: 1, key: "new", data: Data([4]), durationSeconds: 1, expectedWriteGeneration: store.writeGeneration)
+        XCTAssertEqual(store.totalSummary().entryCount, 1)
+    }
 
     override func setUpWithError() throws {
         try super.setUpWithError()

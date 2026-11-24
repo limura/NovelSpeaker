@@ -1918,11 +1918,24 @@ class NiftyUtility: NSObject {
     }
     
     static public func FileCachedHttpGet(url: URL, cacheFileName:String, expireTimeinterval:TimeInterval, canRecoverOldFile:Bool = false, requestTimeout:TimeInterval? = nil, isNeedHeadless:Bool = false, successAction:((Data)->Bool)?, failedAction:((Error?)->Void)?) {
+        #if DEBUG
+        let traceRemoteConfig = cacheFileName == "NovelSpeakerRemoteConfigCache"
+        let traceStarted = ProcessInfo.processInfo.systemUptime
+        #endif
         if let data = GetCachedHttpGetCachedData(url: url, cacheFileName: cacheFileName, expireTimeinterval: expireTimeinterval) {
+            #if DEBUG
+            if traceRemoteConfig { print("[IrodoriCatalog] remote_config source=cache seconds=\(ProcessInfo.processInfo.systemUptime - traceStarted)") }
+            #endif
             _ = successAction?(data)
             return
         }
+        #if DEBUG
+        if traceRemoteConfig { print("[IrodoriCatalog] remote_config source=network_begin request_timeout=\(requestTimeout ?? httpRequestDefaultTimeoutInterval)") }
+        #endif
         httpGet(url: url, timeoutInterval: requestTimeout, isNeedHeadless: isNeedHeadless, successAction: { (data, encoding) in
+            #if DEBUG
+            if traceRemoteConfig { print("[IrodoriCatalog] remote_config source=network_end seconds=\(ProcessInfo.processInfo.systemUptime - traceStarted)") }
+            #endif
             if successAction?(data) ?? true {
                 if let cacheFilePath = GetCacheFilePath(fileName: cacheFileName), let dataZiped = compress(data: data) {
                     do {
@@ -1933,6 +1946,9 @@ class NiftyUtility: NSObject {
                 }
             }
         }) { (err) in
+            #if DEBUG
+            if traceRemoteConfig { print("[IrodoriCatalog] remote_config source=network_failed seconds=\(ProcessInfo.processInfo.systemUptime - traceStarted)") }
+            #endif
             if canRecoverOldFile, let data = GetCachedHttpGetCachedData(url: url, cacheFileName: cacheFileName, expireTimeinterval: nil) {
                 _ = successAction?(data)
                 return

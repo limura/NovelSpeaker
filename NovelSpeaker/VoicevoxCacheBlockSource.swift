@@ -57,12 +57,12 @@ enum VoicevoxCacheBlockSource {
     ///
     /// 読み上げるべき文字を含まないブロック(改行や記号だけ等)は、再生時にも合成されず
     /// 読み飛ばされるので、生成対象からも外す(合成しようとしても失敗する)。
-    static func synthesisTargets(story: Story) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String)] {
+    static func synthesisTargets(story: Story) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
         return synthesisTargets(blocks: blocks(story: story))
     }
 
     /// 設定を使い回す版(何ページも続けて処理する時用)。
-    static func synthesisTargets(story: Story, settings: StoryTextClassifier.StorySpeechSettings) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String)] {
+    static func synthesisTargets(story: Story, settings: StoryTextClassifier.StorySpeechSettings) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
         return synthesisTargets(blocks: blocks(story: story, settings: settings))
     }
 
@@ -71,19 +71,25 @@ enum VoicevoxCacheBlockSource {
             moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
     }
 
-    static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String)] {
+    static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
         synthesisTargets(blocks: blocks(prepared: prepared))
     }
 
-    private static func synthesisTargets(blocks: [CombinedSpeechBlock]) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String)] {
-        var result: [(blockIndex: Int, text: String, styleId: UInt32, key: String)] = []
+    static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech,
+                                 splitTargets:[String],minimumSplitLength:Int) -> [(blockIndex:Int,text:String,styleId:UInt32,key:String,voiceIdentifier:String?)] {
+        synthesisTargets(blocks:StoryTextClassifier.CategorizeStoryText(prepared:prepared,
+            withMoreSplitTargets:splitTargets,moreSplitMinimumLetterCount:minimumSplitLength))
+    }
+
+    private static func synthesisTargets(blocks: [CombinedSpeechBlock]) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
+        var result: [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] = []
         for (index, block) in blocks.enumerated() {
-            guard block.type == "VOICEVOX" else { continue }
+            guard IrodoriConfiguration.isBufferedEngine(block.type) else { continue }
             let text = block.speechText
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             if hasNoSpeakableCharacter(text) { continue }
-            let styleId = VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
-            result.append((index, text, styleId, VoicevoxDiskCacheStore.key(text: text, styleId: styleId)))
+            let styleId = block.type == "IRODORI" ? IrodoriConfiguration.styleID : VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
+            result.append((index, text, styleId, VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier), block.voiceIdentifier))
         }
         return result
     }

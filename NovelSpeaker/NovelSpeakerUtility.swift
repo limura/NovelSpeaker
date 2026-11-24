@@ -19,6 +19,8 @@ class NovelSpeakerUtility: NSObject {
     static func speechViewButtonImage(_ type: SpeechViewButtonTypes,
                                       imageNamed: (String) -> UIImage? = { UIImage(systemName: $0) }) -> UIImage? {
         switch type {
+        case .audioCacheColors:
+            return imageNamed("paintpalette") ?? imageNamed("square.grid.2x2")
         case .manualDialogue:
             return imageNamed("person.wave.2") ?? imageNamed("person.crop.circle") ?? imageNamed("person")
         case .detail:
@@ -193,8 +195,7 @@ class NovelSpeakerUtility: NSObject {
                 if let existing = realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").sorted(byKeyPath: "name").first {
                     setting = existing
                 } else {
-                    setting = RealmSpeakerSetting()
-                    setting.name = base
+                    setting = RealmSpeakerSetting.newSetting(displayName:base)
                     realm.add(setting)
                     result.createdRecords += 1
                 }
@@ -206,6 +207,14 @@ class NovelSpeakerUtility: NSObject {
         if realm.isInWriteTransaction { repairInTransaction() }
         else { try realm.write { repairInTransaction() } }
         return result
+    }
+
+    /// Reuse a legacy preset ID or a current display label without resetting user changes.
+    /// New presets use the same immutable UUID convention as settings added from the UI.
+    static func conversationSpeakerForDefaultSeed(realm:Realm,title:String,pitch:Float) -> RealmSpeakerSetting {
+        if let legacy=RealmSpeakerSetting.SearchFromWith(realm:realm,name:title) {return legacy}
+        if let existing=realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").first(where:{$0.displayTitle == title}) {return existing}
+        let value=RealmSpeakerSetting.newSetting(displayName:title);value.pitch=pitch;return value
     }
 
     static func repairRequiredSettingsAtLaunch(realm: Realm, isCloud: Bool) throws -> RequiredSettingsRepairResult {
@@ -922,8 +931,7 @@ class NovelSpeakerUtility: NSObject {
                         realm.add(defaultDisplaySetting, update: .modified)
                     }
                     if globalState.defaultSpeakerWith(realm: realm) == nil {
-                        let defaultSpeaker = RealmSpeakerSetting()
-                        defaultSpeaker.name = NSLocalizedString("CoreDataToRealmTool_DefaultSpeaker", comment: "標準")
+                        let defaultSpeaker = RealmSpeakerSetting.newSetting(displayName:NSLocalizedString("CoreDataToRealmTool_DefaultSpeaker", comment: "標準"))
                         globalState.defaultSpeakerID = defaultSpeaker.name
                         realm.add(defaultSpeaker, update: .modified)
                     }
@@ -953,21 +961,17 @@ class NovelSpeakerUtility: NSObject {
 
                 if RealmSpeechSectionConfig.GetAllObjectsWith(realm: realm)?.count ?? 0 <= 0 {
                     RealmUtil.WriteWith(realm: realm, block: { (realm) in
-                        let talk1Speaker = RealmSpeakerSetting()
-                        let talk2Speaker = RealmSpeakerSetting()
+                        let talk1Speaker = conversationSpeakerForDefaultSeed(realm:realm,title:NSLocalizedString("GlobalDataSingleton_Conversation1",comment:"会話文"),pitch:1.5)
+                        let talk2Speaker = conversationSpeakerForDefaultSeed(realm:realm,title:NSLocalizedString("GlobalDataSingleton_Conversation2",comment:"会話文2"),pitch:1.2)
                         let talk1SectionConfig = RealmSpeechSectionConfig()
                         let talk2SectionConfig = RealmSpeechSectionConfig()
                         
-                        talk1Speaker.pitch = 1.5
-                        talk1Speaker.name = NSLocalizedString("GlobalDataSingleton_Conversation1", comment: "会話文")
                         talk1SectionConfig.name = NSLocalizedString("GlobalDataSingleton_Conversation1", comment: "会話文")
                         talk1SectionConfig.startText = "「"
                         talk1SectionConfig.endText = "」"
                         talk1SectionConfig.speakerID = talk1Speaker.name
                         talk1SectionConfig.targetNovelIDArray.append(RealmSpeechSectionConfig.anyTarget)
 
-                        talk2Speaker.pitch = 1.2
-                        talk2Speaker.name = NSLocalizedString("GlobalDataSingleton_Conversation2", comment: "会話文2")
                         talk2SectionConfig.name = NSLocalizedString("GlobalDataSingleton_Conversation2", comment: "会話文2")
                         talk2SectionConfig.startText = "『"
                         talk2SectionConfig.endText = "』"
@@ -1215,7 +1219,40 @@ class NovelSpeakerUtility: NSObject {
         if url.pathExtension == "csv" {
             return ProcessSiteInfoCSVFile(url:url)
         }
+        if IrodoriVoiceAssetStore.isVoiceArchive(url) {
+            return ProcessIrodoriVoiceArchive(url: url)
+        }
+        if url.pathExtension.lowercased() == "zip" { return false }
         return ProcessTextFile(url:url)
+    }
+
+    // The Scene (cold/warm Open In), legacy app delegate and document picker share this route.
+    @discardableResult static func ProcessIrodoriVoiceArchive(url: URL) -> Bool {
+        let scoped = url.startAccessingSecurityScopedResource()
+        Task { @MainActor in
+            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let message: String
+            let title: String
+            do {
+                let configuration = try RealmUtil.GetRealm().configuration
+                let ids = try await Task.detached(priority: .utility) {
+                    try IrodoriVoiceAssetStore.shared.importSharedVoices(realm: Realm(configuration: configuration), source: url)
+                }.value
+                title = NSLocalizedString("IrodoriShare_ImportedTitle", comment: "")
+                message = String(ids.count) + NSLocalizedString("IrodoriBatch_Imported", comment: "")
+                NotificationCenter.default.post(name: Notification.Name("IrodoriVoiceImportCompleted"), object: nil)
+            } catch {
+                title = NSLocalizedString("IrodoriShare_ImportFailed", comment: "")
+                message = error.localizedDescription
+            }
+            IrodoriImportResultPresenter.enqueue(title: title, message: message)
+        }
+        return true
+    }
+
+    static func ImportIrodoriVoiceArchive(url: URL, configuration: Realm.Configuration,
+                                        store: IrodoriVoiceAssetStore = .shared) throws -> String {
+        try store.importSharedVoice(realm: Realm(configuration: configuration), source: url)
     }
 
     // 共有等で渡された .csv を「最優先SiteInfo」として取り込む(SiteInfoエディタ Phase4)。
@@ -1798,7 +1835,36 @@ class NovelSpeakerUtility: NSObject {
         return cookieArray
     }
     
+    /// Legacy backups cannot represent an enrolled/paused page head, clear,
+    /// or receipt. Check before the first settings, asset, or novel mutation.
+    private static func verifyLegacyBackupRestore(_ directory: NSDictionary, legacy: Bool,
+                                                  progress: (String) -> Void) -> Bool {
+        do {
+            try RealmUtil.RealmBlock { realm in
+                let selectedKeys: Set<String> = ["data_version", "bookshelf", "manual_dialogue"]
+                let keys = Set(directory.allKeys.compactMap { $0 as? String })
+                guard !legacy, keys.isSubset(of: selectedKeys) else {
+                    // A full/old restore can modify shared voice dependencies
+                    // and old book IDs may be generated from several formats.
+                    try ManualDialogueStore.requireLegacyTransferSafe(realm)
+                    return
+                }
+                let shelf = directory["bookshelf"] as? NSArray ?? []
+                let targetNovels = Set(shelf.compactMap { ($0 as? NSDictionary)?["novelID"] as? String })
+                try ManualDialogueStore.requireLegacyTransferSafe(realm, novelIDs: targetNovels)
+                if let dialogue = directory["manual_dialogue"] as? [String: Any] {
+                    try ManualDialogueStore.requireLegacyDialogueRestoreSafe(realm, data: dialogue)
+                }
+            }
+            return true
+        } catch {
+            progress(error.localizedDescription)
+            return false
+        }
+    }
+
     static func ProcessNovelSpeakerBackupJSONData_V_1_0_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) -> Bool {
+        guard verifyLegacyBackupRestore(toplevelDictionary, legacy: true,progress: progressUpdate) else { return false }
         // misc_settings を一番先に読み出すのは
         // misc_settings に default_voice_identifier があるからで、
         // default_voice_identifier で標準の読み上げ話者が設定された物を
@@ -1849,6 +1915,7 @@ class NovelSpeakerUtility: NSObject {
         return true
     }
     static func ProcessNovelSpeakerBackupJSONData_V_1_1_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) -> Bool {
+        guard verifyLegacyBackupRestore(toplevelDictionary, legacy: true,progress: progressUpdate) else { return false }
         // misc_settings を一番先に読み出すのは
         // misc_settings に default_voice_identifier があるからで、
         // default_voice_identifier で標準の読み上げ話者が設定された物を
@@ -1983,6 +2050,12 @@ class NovelSpeakerUtility: NSObject {
                     }
                 }
                 RealmUtil.WriteWith(realm: realm) { (realm) in
+                    // Old backups keep their IDs. Missing displayName does not erase an existing label.
+                    if let displayName = speaker.object(forKey:"displayName") as? String {speakerSetting.displayName=displayName}
+                    if let fallback = speaker.object(forKey:"irodoriFallbackVoiceIdentifier") as? String {speakerSetting.irodoriFallbackVoiceIdentifier=fallback}
+                    for key in SpeakerAIProfile.stringKeys {if let value=speaker.object(forKey:key) as? String, value.count<=1024 {speakerSetting.setValue(key == "aiGenderImpression" ? SpeakerGenderImpression.normalized(value):value,forKey:key)}}
+                    if let value=speaker.object(forKey:"aiVoiceCandidate") as? Bool {speakerSetting.aiVoiceCandidate=value}
+
                     if let pitch = speaker.object(forKey: "pitch") as? NSNumber {
                         speakerSetting.pitch = pitch.floatValue
                     }
@@ -2013,7 +2086,7 @@ class NovelSpeakerUtility: NSObject {
             }
         }
     }
-    static func RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray:NSArray, progressUpdate:@escaping(String)->Void){
+    static func RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray:NSArray, progressUpdate:@escaping(String)->Void, speakerIDMap:[String:String] = [:]){
         RealmUtil.Write { realm in
             if let oldSectionConfigs = RealmSpeechSectionConfig.GetAllObjectsWith(realm: realm) {
                 for c in oldSectionConfigs {
@@ -2048,7 +2121,7 @@ class NovelSpeakerUtility: NSObject {
                    let createdDate = NiftyUtility.ISO8601String2Date(iso8601String: createdDateString) {
                     sectionConfig.createdDate = createdDate
                 }
-                sectionConfig.speakerID = newConfig.speakerID
+                sectionConfig.speakerID = speakerIDMap[newConfig.speakerID] ?? newConfig.speakerID
                 sectionConfig.targetNovelIDArray.removeAll()
                 if let targetNovelIDArray = newConfig.sectionConfigDic.object(forKey: "targetNovelIDArray") as? NSArray {
                     for novel in targetNovelIDArray {
@@ -2383,7 +2456,7 @@ class NovelSpeakerUtility: NSObject {
         NovelDownloadQueue.shared.ReloadThrottleSettings()
     }
     
-    static func RestoreNovel_V_2_0_0(bookshelf:NSArray, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) {
+    static func RestoreNovel_V_2_0_0(bookshelf:NSArray, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, speakerIDMap:[String:String] = [:]) {
         NovelDownloadQueue.shared.downloadStop()
         defer { NovelDownloadQueue.shared.downloadStart() }
         let novelArrayCount = bookshelf.count
@@ -2417,7 +2490,10 @@ class NovelSpeakerUtility: NSObject {
                     novel.isNeedSpeechAfterDelete = isNeedSpeechAfterDelete.boolValue
                 }
                 if let defaultSpeakerID = novelDic.object(forKey: "defaultSpeakerID") as? String {
-                    novel.defaultSpeakerID = defaultSpeakerID
+                    novel.defaultSpeakerID = speakerIDMap[defaultSpeakerID] ?? defaultSpeakerID
+                }
+                if let raw = novelDic.object(forKey: "dialogueDetectionRule") as? String, raw.utf8.count <= 256 {
+                    novel.dialogueDetectionRuleRaw = raw
                 }
                 if let isNotNeedUpdateCheck = novelDic.object(forKey: "isNotNeedUpdateCheck") as? Bool {
                     novel.isNotNeedUpdateCheck = isNotNeedUpdateCheck
@@ -2515,7 +2591,7 @@ class NovelSpeakerUtility: NSObject {
         }
     }
     
-    static func RestoreNovel_V_2_1_0(bookshelf:NSArray, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) {
+    static func RestoreNovel_V_2_1_0(bookshelf:NSArray, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, speakerIDMap:[String:String] = [:]) {
         NovelDownloadQueue.shared.downloadStop()
         defer { NovelDownloadQueue.shared.downloadStart() }
         let novelArrayCount = bookshelf.count
@@ -2549,7 +2625,10 @@ class NovelSpeakerUtility: NSObject {
                     novel.isNeedSpeechAfterDelete = isNeedSpeechAfterDelete.boolValue
                 }
                 if let defaultSpeakerID = novelDic.object(forKey: "defaultSpeakerID") as? String {
-                    novel.defaultSpeakerID = defaultSpeakerID
+                    novel.defaultSpeakerID = speakerIDMap[defaultSpeakerID] ?? defaultSpeakerID
+                }
+                if let raw = novelDic.object(forKey: "dialogueDetectionRule") as? String, raw.utf8.count <= 256 {
+                    novel.dialogueDetectionRuleRaw = raw
                 }
                 if let isNotNeedUpdateCheck = novelDic.object(forKey: "isNotNeedUpdateCheck") as? Bool {
                     novel.isNotNeedUpdateCheck = isNotNeedUpdateCheck
@@ -2616,7 +2695,26 @@ class NovelSpeakerUtility: NSObject {
         }
     }
 
-    static func ProcessNovelSpeakerBackupJSONData_V_2_0_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) -> Bool {
+    static func backupSpeakerIDMap(_ dictionary:NSDictionary) -> [String:String] {
+        guard let saved=(dictionary["misc_settings"] as? NSDictionary)?["defaultSpeakerID"] as? String else {return [:]}
+        return RealmUtil.RealmBlock {realm in
+            guard let current=RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerWith(realm:realm)?.name else {return [:]}
+            return [saved:current]
+        }
+    }
+    static func ProcessNovelSpeakerBackupJSONData_V_2_0_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
+        guard verifyLegacyBackupRestore(toplevelDictionary, legacy: false,progress: progressUpdate) else { return false }
+        let restoredSpeakerIDs=backupSpeakerIDMap(toplevelDictionary)
+        do {
+            let result = try RealmUtil.RealmBlock { realm in
+                try IrodoriVoiceAssetStore.shared.restoreBackup(realm: realm, dictionary: toplevelDictionary, directory: extractedDirectory)
+            }
+            voiceWarnings?(result)
+        } catch {
+            let code = (error as? IrodoriAssetFailure)?.code == "immutable" ? "immutable" : "archive_invalid"
+            voiceWarnings?(.init(warnings: [.init(assetID: "", code: code)], restoredCount: 0))
+            return false
+        }
         if let word_replacement_dictionary = toplevelDictionary.object(forKey: "word_replacement_dictionary") as? NSDictionary {
             RestoreSpeechMod_V_2_0_0(dic: word_replacement_dictionary, progressUpdate: progressUpdate)
         }
@@ -2624,7 +2722,7 @@ class NovelSpeakerUtility: NSObject {
             RestoreSpeechWaitConfig_V_2_0_0(waitArray: speech_wait_config, progressUpdate: progressUpdate)
         }
         if let speech_section_config = toplevelDictionary.object(forKey: "speech_section_config") as? NSArray {
-            RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray:speech_section_config, progressUpdate: progressUpdate)
+            RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray:speech_section_config, progressUpdate: progressUpdate,speakerIDMap:restoredSpeakerIDs)
         }
         if let novel_tag = toplevelDictionary.object(forKey: "novel_tag") as? NSArray {
             RestoreNovelTag_V_2_0_0(novelTagArray: novel_tag, progressUpdate: progressUpdate)
@@ -2648,20 +2746,32 @@ class NovelSpeakerUtility: NSObject {
             RestoreGlobalState_V_2_0_0(dic:globalStateDic, progressUpdate: progressUpdate)
         }
         if let bookshelf = toplevelDictionary.object(forKey: "bookshelf") as? NSArray {
-            RestoreNovel_V_2_0_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory)
+            RestoreNovel_V_2_0_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory,speakerIDMap:restoredSpeakerIDs)
         }
         if let data = toplevelDictionary.object(forKey: "manual_dialogue") as? [String:Any] {
-            let savedDefault = (toplevelDictionary.object(forKey: "misc_settings") as? NSDictionary)?.object(forKey: "defaultSpeakerID") as? String
+            var restoreFailure: Error?
             RealmUtil.Write { realm in
-                var map: [String:String] = [:]
-                if let savedDefault, let current = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID { map[savedDefault] = current }
-                ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: map)
+                do { try ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: restoredSpeakerIDs) }
+                catch { restoreFailure = error }
             }
+            if let restoreFailure { progressUpdate(restoreFailure.localizedDescription); return false }
         }
         return true
     }
 
-    static func ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) -> Bool {
+    static func ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
+        guard verifyLegacyBackupRestore(toplevelDictionary, legacy: false,progress: progressUpdate) else { return false }
+        let restoredSpeakerIDs=backupSpeakerIDMap(toplevelDictionary)
+        do {
+            let result = try RealmUtil.RealmBlock { realm in
+                try IrodoriVoiceAssetStore.shared.restoreBackup(realm: realm, dictionary: toplevelDictionary, directory: extractedDirectory)
+            }
+            voiceWarnings?(result)
+        } catch {
+            let code = (error as? IrodoriAssetFailure)?.code == "immutable" ? "immutable" : "archive_invalid"
+            voiceWarnings?(.init(warnings: [.init(assetID: "", code: code)], restoredCount: 0))
+            return false
+        }
         if let word_replacement_dictionary = toplevelDictionary.object(forKey: "word_replacement_dictionary") as? NSDictionary {
             RestoreSpeechMod_V_2_0_0(dic: word_replacement_dictionary, progressUpdate: progressUpdate)
         }
@@ -2669,7 +2779,7 @@ class NovelSpeakerUtility: NSObject {
             RestoreSpeechWaitConfig_V_2_0_0(waitArray: speech_wait_config, progressUpdate: progressUpdate)
         }
         if let speech_section_config = toplevelDictionary.object(forKey: "speech_section_config") as? NSArray {
-            RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray:speech_section_config, progressUpdate: progressUpdate)
+            RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray:speech_section_config, progressUpdate: progressUpdate,speakerIDMap:restoredSpeakerIDs)
         }
         if let novel_tag = toplevelDictionary.object(forKey: "novel_tag") as? NSArray {
             RestoreNovelTag_V_2_0_0(novelTagArray: novel_tag, progressUpdate: progressUpdate)
@@ -2693,22 +2803,22 @@ class NovelSpeakerUtility: NSObject {
             RestoreGlobalState_V_2_0_0(dic:globalStateDic, progressUpdate: progressUpdate)
         }
         if let bookshelf = toplevelDictionary.object(forKey: "bookshelf") as? NSArray {
-            RestoreNovel_V_2_1_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory)
+            RestoreNovel_V_2_1_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory,speakerIDMap:restoredSpeakerIDs)
         }
         if let data = toplevelDictionary.object(forKey: "manual_dialogue") as? [String:Any] {
-            let savedDefault = (toplevelDictionary.object(forKey: "misc_settings") as? NSDictionary)?.object(forKey: "defaultSpeakerID") as? String
+            var restoreFailure: Error?
             RealmUtil.Write { realm in
-                var map: [String:String] = [:]
-                if let savedDefault, let current = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID { map[savedDefault] = current }
-                ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: map)
+                do { try ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: restoredSpeakerIDs) }
+                catch { restoreFailure = error }
             }
+            if let restoreFailure { progressUpdate(restoreFailure.localizedDescription); return false }
         }
         return true
     }
 
     // MARK: バックアップファイルからの書き戻し
     @discardableResult
-    static func ProcessNovelSpeakerBackupFile_JSONType(url:URL, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?) -> Bool {
+    static func ProcessNovelSpeakerBackupFile_JSONType(url:URL, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
         progressUpdate(NSLocalizedString("NovelSpeakerUtility_RestoreingJSONType", comment: "バックアップファイルから設定を読み込んでいます。"))
         guard let data = try? Data(contentsOf: url), let jsonObj = try? JSONSerialization.jsonObject(with: data, options: .allowFragments) as? NSDictionary, let dataVersion = jsonObj["data_version"] as? String else { return false }
         if dataVersion == "1.0.0" {
@@ -2716,15 +2826,15 @@ class NovelSpeakerUtility: NSObject {
         }else if dataVersion == "1.1.0" {
             return ProcessNovelSpeakerBackupJSONData_V_1_1_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory)
         }else if dataVersion == "2.0.0" {
-            return ProcessNovelSpeakerBackupJSONData_V_2_0_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory)
+            return ProcessNovelSpeakerBackupJSONData_V_2_0_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory, voiceWarnings: voiceWarnings)
         }else if dataVersion == "2.1.0" {
-            return ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory)
+            return ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory, voiceWarnings: voiceWarnings)
         }else{
             return false
         }
     }
     @discardableResult
-    static func ProcessNovelSpeakerBackupFile_ZIPType(url:URL, progressUpdate:@escaping (String)->Void) -> Bool {
+    static func ProcessNovelSpeakerBackupFile_ZIPType(url:URL, progressUpdate:@escaping (String)->Void, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
         let temporaryDirectoryName = backupDirectoryName
         if let temporaryDirectory = NiftyUtility.CreateTemporaryDirectory(directoryName: temporaryDirectoryName) {
             do {
@@ -2757,7 +2867,7 @@ class NovelSpeakerUtility: NSObject {
             }
         }
         if unzipResult == false { return false }
-        return ProcessNovelSpeakerBackupFile_JSONType(url: temporaryDirectory.appendingPathComponent("backup_data.json"), progressUpdate: progressUpdate, extractedDirectory: temporaryDirectory)
+        return ProcessNovelSpeakerBackupFile_JSONType(url: temporaryDirectory.appendingPathComponent("backup_data.json"), progressUpdate: progressUpdate, extractedDirectory: temporaryDirectory, voiceWarnings: voiceWarnings)
     }
 
     static func ProcessNovelSpeakerBackupFile(url:URL) -> Bool {
@@ -2782,19 +2892,27 @@ class NovelSpeakerUtility: NSObject {
                     }
                 }
                 DispatchQueue.global(qos: .userInitiated).async {
+                    var voiceResult = IrodoriVoiceAssetStore.BackupResult.empty
                     defer {
+                        let finalVoiceResult = voiceResult
                         DispatchQueue.main.async {
-                            dialog.dismiss(animated: false, completion: nil)
+                            dialog.dismiss(animated: false) {
+                                if !finalVoiceResult.warnings.isEmpty {
+                                    let alert = UIAlertController(title: NSLocalizedString("IrodoriL10n_Voice_asset_restoration_results", value: "Voice asset restoration results", comment: "Irodori and AI interface"), message: finalVoiceResult.message, preferredStyle: .alert)
+                                    alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Close", value: "Close", comment: "Irodori and AI interface"), style: .default))
+                                    viewController.present(alert, animated: true)
+                                }
+                            }
                         }
                         NovelSpeakerNotificationTool.AnnounceGlobalStateChanged()
                     }
                     let isSecureUrl = url.startAccessingSecurityScopedResource()
                     defer { if isSecureUrl { url.stopAccessingSecurityScopedResource() } }
                     if url.pathExtension == "novelspeaker-backup+zip" {
-                        ProcessNovelSpeakerBackupFile_ZIPType(url: url, progressUpdate: applyProgress(text:))
+                        ProcessNovelSpeakerBackupFile_ZIPType(url: url, progressUpdate: applyProgress(text:), voiceWarnings: { voiceResult = $0 })
                         return
                     }else{
-                        ProcessNovelSpeakerBackupFile_JSONType(url: url, progressUpdate: applyProgress(text:), extractedDirectory: nil)
+                        ProcessNovelSpeakerBackupFile_JSONType(url: url, progressUpdate: applyProgress(text:), extractedDirectory: nil, voiceWarnings: { voiceResult = $0 })
                     }
                 }
             }
@@ -2857,6 +2975,7 @@ class NovelSpeakerUtility: NSObject {
                     "createdDate": NiftyUtility.Date2ISO8601String(date: novel.createdDate),
                     "isNeedSpeechAfterDelete": novel.isNeedSpeechAfterDelete,
                     "defaultSpeakerID": novel.defaultSpeakerID,
+                    "dialogueDetectionRule": novel.dialogueDetectionRuleRaw,
                     "isNotNeedUpdateCheck": novel.isNotNeedUpdateCheck,
                     "lastChapterStoryID": novel.m_lastChapterStoryID,
                     "lastDownloadDate": NiftyUtility.Date2ISO8601String(date: novel.lastDownloadDate),
@@ -2925,6 +3044,12 @@ class NovelSpeakerUtility: NSObject {
             for setting in targetArray {
                 result.append([
                     "name": setting.name,
+                    "displayName": setting.displayName,
+                    "irodoriFallbackVoiceIdentifier": setting.irodoriFallbackVoiceIdentifier,
+                    "aiGenderImpression":SpeakerAIProfile(setting).gender,"aiAgeImpression":setting.aiAgeImpression,
+                    "aiVoiceFeatures":setting.aiVoiceFeatures,"aiOtherFeatures":setting.aiOtherFeatures,
+                    "aiVoiceCandidate":setting.aiVoiceCandidate,"aiVoiceBinding":setting.aiVoiceBinding,
+
                     "pitch": setting.pitch,
                     "rate": setting.rate,
                     "lmd": setting.lmd,
@@ -3125,7 +3250,7 @@ class NovelSpeakerUtility: NSObject {
             let result = RealmUtil.RealmBlock { (realm) -> URL? in
                 if let novelArray = RealmNovel.GetAllObjectsWith(realm: realm) {
                     let novelIDArray = Array(novelArray.map({$0.novelID}))
-                    return CreateBackupData(forNovelIDArray: novelIDArray, forStorySaveNovelIDArray: novelIDArray, progress: progress)
+                    return CreateBackupData(forNovelIDArray: novelIDArray, forStorySaveNovelIDArray: novelIDArray, includeIrodoriOriginals: true, progress: progress)
                 }
                 return nil
             }
@@ -3153,7 +3278,11 @@ class NovelSpeakerUtility: NSObject {
         NiftyUtility.RemoveDirectory(directoryPath: temporaryDirectoryPath)
     }
 
-    static func CreateBackupData(forNovelIDArray:[String], forStorySaveNovelIDArray: [String], isOnlyNovelData:Bool = false, fileNamePrefix:String = "", progress:((_ description:String)->Void)?) -> URL? {
+    static func CreateBackupData(forNovelIDArray:[String], forStorySaveNovelIDArray: [String], isOnlyNovelData:Bool = false, fileNamePrefix:String = "", includeIrodoriOriginals: Bool = false, progress:((_ description:String)->Void)?) -> URL? {
+        let scope: Set<String>? = isOnlyNovelData ? Set(forNovelIDArray) : nil
+        do {
+            try RealmUtil.RealmBlock { try ManualDialogueStore.requireLegacyTransferSafe($0, novelIDs: scope) }
+        } catch { progress?(error.localizedDescription); return nil }
         NovelDownloadQueue.shared.downloadStop()
         let directoryName = backupDirectoryName
         CleanBackupFolder()
@@ -3168,18 +3297,22 @@ class NovelSpeakerUtility: NSObject {
             return nil
         }
         progress?(NSLocalizedString("NovelSpeakerUtility_ExportOtherSettings", comment: "設定情報の抽出中"))
-        let jsonDictionary:[String:Any]
+        let dialogue: [String: Any]
+        do {
+            dialogue = try RealmUtil.RealmBlock { try ManualDialogueStore.export(realm: $0, novelIDs: scope) }
+        } catch { progress?(error.localizedDescription); return nil }
+        var jsonDictionary:[String:Any]
         if isOnlyNovelData {
             jsonDictionary = [
                 "data_version": "2.1.0",
                 "bookshelf": bookshelfResult.0,
-                "manual_dialogue": RealmUtil.RealmBlock { realm in ManualDialogueStore.export(realm: realm, novelIDs: Set(forNovelIDArray)) },
+                "manual_dialogue": dialogue,
             ]
         }else{
             jsonDictionary = [
                 "data_version": "2.1.0",
                 "bookshelf": bookshelfResult.0,
-                "manual_dialogue": RealmUtil.RealmBlock { realm in ManualDialogueStore.export(realm: realm, novelIDs: Set(forNovelIDArray)) },
+                "manual_dialogue": dialogue,
                 "word_replacement_dictionary": CreateBackupDataDictionary_SpeechModSetting(),
                 "speech_wait_config": CreateBackupDataDictionary_SpeechWaitConfig(),
                 "speaker_setting": CreateBackupDataDictionary_SpeakerSetting(),
@@ -3192,6 +3325,14 @@ class NovelSpeakerUtility: NSObject {
             ]
         }
         
+        do {
+            if !isOnlyNovelData {
+                jsonDictionary[IrodoriVoiceAssetStore.backupKey] = try RealmUtil.RealmBlock { realm in
+                    try IrodoriVoiceAssetStore.shared.exportBackup(realm: realm, directory: outputPath, includeOriginals: includeIrodoriOriginals)
+                }
+            }
+        } catch { return nil }
+
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale.current
         dateFormatter.dateFormat = "yyyyMMddHHmm"
@@ -4326,34 +4467,6 @@ class NovelSpeakerUtility: NSObject {
             }
         }
     }
-    static var initialAvailableMemory = 0
-    @objc static func SetInitialAvailableMemory() {
-        initialAvailableMemory = os_proc_available_memory()
-    }
-    static var MemoryUsageValidChecked = false
-    static func CheckMemoryUsageIsValid() -> Bool {
-        if MemoryUsageValidChecked || initialAvailableMemory == 0 { return true }
-        let maxUsableMemory = 1750 * 1024 * 1024 // なんぼなんでも 1.75G 以上は使わんの助
-        let borderUsableMemory = 100 * 1024 * 1024 // 残りが 100MBytes を下回ったらもう駄目と思う
-        let availableMemory = os_proc_available_memory()
-        // どうやら搭載メモリ量が大きい(iPadで16Gとかある)やつだと
-        // 使えるとして大きなメモリ量を申告してくる事があるらしいんだけども、
-        // 特殊なエンタイトルメントを追加してないと結局2Gの壁は超えられないらしいので
-        // 最初に観測したものから maxUsableMemory 以上使ってたら駄目ということにします。
-        // 参考: https://tech-blog.optim.co.jp/entry/2022/10/26/080000
-        if (initialAvailableMemory - availableMemory) > maxUsableMemory {
-            MemoryUsageValidChecked = true
-            return false
-        }
-        if availableMemory > borderUsableMemory {
-            return true
-        }
-        MemoryUsageValidChecked = true
-        return false
-    }
-    static func ResetMemoryUsage() {
-        MemoryUsageValidChecked = false
-    }
     #if !os(watchOS)
     static func GetAppStoreAppVersionInfo(completion: @escaping (Date?, String?, Error?) -> Void) {
         let appStoreURLString = "https://apps.apple.com/jp/app/%E3%81%93%E3%81%A8%E3%81%9B%E3%81%8B%E3%81%84/id914344185"
@@ -4380,6 +4493,31 @@ class NovelSpeakerUtility: NSObject {
             latestShortVersion = "//div[contains(@class,'whats-new__latest')]//p[contains(@class,'whats-new__latest__version')]"
         }
     }
+    /// Lossy only for this optional extension: invalid catalog data must not disable older RemoteConfig fields.
+    struct IrodoriRemoteCatalogPayload: Decodable {
+        let data: Data?
+        init(from decoder: Decoder) throws {
+            if let value=try? JSONValue(from:decoder),let encoded=try? JSONEncoder().encode(value),encoded.count <= 1024*1024 {data=encoded} else {data=nil}
+        }
+        private enum JSONValue: Codable {
+            case object([String:JSONValue]), array([JSONValue]), string(String), number(Double), bool(Bool), null
+            init(from decoder:Decoder) throws {
+                guard decoder.codingPath.count <= 16 else {throw NSError(domain:"IrodoriCatalog",code:1)}
+                let c=try decoder.singleValueContainer()
+                if c.decodeNil() {self = .null}
+                else if let x=try? c.decode(Bool.self) {self = .bool(x)}
+                else if let x=try? c.decode(String.self),x.utf8.count <= 131072 {self = .string(x)}
+                else if let x=try? c.decode(Double.self),x.isFinite {self = .number(x)}
+                else if let x=try? c.decode([JSONValue].self),x.count <= 128 {self = .array(x)}
+                else if let x=try? c.decode([String:JSONValue].self),x.count <= 64 {self = .object(x)}
+                else {throw NSError(domain:"IrodoriCatalog",code:2)}
+            }
+            func encode(to encoder:Encoder) throws {
+                var c=encoder.singleValueContainer()
+                switch self {case .null:try c.encodeNil();case .bool(let x):try c.encode(x);case .number(let x):try c.encode(x);case .string(let x):try c.encode(x);case .array(let x):try c.encode(x);case .object(let x):try c.encode(x)}
+            }
+        }
+    }
     struct NovelSpeakerRemoteConfig : Decodable {
         var appStoreWebPageXpath:AppStoreWebPageXpath?
         var latestVersion:String?
@@ -4390,6 +4528,8 @@ class NovelSpeakerUtility: NSObject {
         /// VVMが増えた時にアプリ更新を待たせないために、後から差し替えられるようにしてある。
         /// (SiteInfo CSV と同じく「設定にはURLだけ、量のあるデータは別ファイル」の形)
         var voicevoxVoiceModelCatalogURL:String?
+        var irodoriModelCatalog:IrodoriRemoteCatalogPayload?
+        var irodoriModelCatalogData:Data? {irodoriModelCatalog?.data}
     }
     private static let novelSpeakerRemoteConfigCacheFileName = "NovelSpeakerRemoteConfigCache"
     private static func CreateDefaultNovelSpeakerRemoteConfig() -> NovelSpeakerRemoteConfig {
@@ -5247,6 +5387,64 @@ extension NovelSpeakerUtility {
         RealmStoryBulk.bulkStoryArrayCacheID = nil
         RealmStoryBulk.bulkStoryArrayCache = nil
         return true
+    }
+}
+#endif
+
+
+#if !os(watchOS)
+/// Import may finish while startup notices are still presented. Keep the result
+/// until a normal foreground screen can actually present it; do not stack it on
+/// a notice whose dismissal would also remove the import result.
+@MainActor
+enum IrodoriImportResultPresenter {
+    private struct Result {
+        let id = UUID()
+        let title: String
+        let message: String
+    }
+    private static var pending: [Result] = []
+    private static var worker: Task<Void, Never>?
+
+    static func readyController(_ root: UIViewController) -> UIViewController? {
+        guard root.viewIfLoaded?.window != nil, root.presentedViewController == nil,
+              !root.isBeingPresented, !root.isBeingDismissed, root.transitionCoordinator == nil else { return nil }
+        if let tabs = root as? UITabBarController {
+            return tabs.selectedViewController.flatMap { readyController($0) }
+        }
+        if let navigation = root as? UINavigationController {
+            return navigation.visibleViewController.flatMap { readyController($0) }
+        }
+        return root
+    }
+    static func readyController(in window: UIWindow, registeredRoot: UIViewController?) -> UIViewController? {
+        // Migration presents the real application root rather than replacing its window root.
+        if let registeredRoot, registeredRoot.viewIfLoaded?.window === window {
+            return readyController(registeredRoot)
+        }
+        return window.rootViewController.flatMap { readyController($0) }
+    }
+    static func enqueue(title: String, message: String) {
+        pending.append(Result(title: title, message: message))
+        guard worker == nil else { return }
+        worker = Task { @MainActor in
+            defer { worker = nil }
+            while let result = pending.first {
+                if UIApplication.shared.applicationState == .active,
+                   let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene })
+                    .first(where: { $0.activationState == .foregroundActive }),
+                   let window = scene.windows.first(where: { $0.isKeyWindow && $0.windowLevel == .normal }),
+                   let controller = readyController(in: window, registeredRoot: NiftyUtility.GetRegisterdToplevelViewController()) {
+                    NiftyUtility.EasyDialogOneButton(viewController: controller, title: result.title,
+                        message: result.message, buttonTitle: nil, buttonAction: nil) { _ in
+                            pending.removeAll { $0.id == result.id }
+                        }
+                }
+                // No expiry: the user may read the startup notice for several minutes.
+                // Retain only the small result, never its archive or security-scoped URL.
+                if !pending.isEmpty { try? await Task.sleep(nanoseconds: 250_000_000) }
+            }
+        }
     }
 }
 #endif

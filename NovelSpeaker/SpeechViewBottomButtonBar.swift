@@ -139,7 +139,7 @@ class SpeechViewBottomButtonBar: UIView {
         let actions = overflowButtons.map { button -> UIAction in
             let action = UIAction(title: button.accessibilityLabel ?? "",
                                   image: button.image(for: .normal),
-                                  identifier: UIAction.Identifier(button.accessibilityIdentifier == "ReaderGenerationBottom" ? "reader.generation" : button.accessibilityIdentifier ?? UUID().uuidString),
+                                  identifier: UIAction.Identifier(button.accessibilityIdentifier == "ReaderAudioColorsBottomToggle" ? "reader.audioColors" : button.accessibilityIdentifier == "ReaderGenerationBottom" ? "reader.generation" : button.accessibilityIdentifier ?? UUID().uuidString),
                                   state: button.accessibilityTraits.contains(.selected) ? .on : .off) { _ in
                 button.sendActions(for: .touchUpInside)
             }

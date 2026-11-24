@@ -125,12 +125,12 @@ enum VoicevoxCacheLead {
 
     static var keepGeneratingBelowMinutes: Int {
         get {
-            guard let stored = UserDefaults.standard.object(forKey: keepGeneratingBelowMinutesUserDefaultsKey) as? Int else {
+            guard let stored = PreGeneratedAudioPreferences.defaults.object(forKey: keepGeneratingBelowMinutesUserDefaultsKey) as? Int else {
                 return defaultKeepGeneratingBelowMinutes
             }
             return max(0, stored)
         }
-        set { UserDefaults.standard.set(max(0, newValue), forKey: keepGeneratingBelowMinutesUserDefaultsKey) }
+        set { PreGeneratedAudioPreferences.defaults.set(max(0, newValue), forKey: keepGeneratingBelowMinutesUserDefaultsKey) }
     }
 
     static var keepGeneratingBelowSeconds: Double {
@@ -223,7 +223,7 @@ final class VoicevoxCacheGenerationState {
         let blockIndex: Int
     }
 
-    static let shared = VoicevoxCacheGenerationState(userDefaults: UserDefaults.standard)
+    static let shared = VoicevoxCacheGenerationState(userDefaults: PreGeneratedAudioPreferences.defaults)
 
     private static let enabledNovelIDsKey = "NovelSpeaker.Voicevox.diskCacheEnabledNovelIDs"
 

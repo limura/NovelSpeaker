@@ -59,9 +59,10 @@ class VoicevoxVoiceModelManageViewController: UITableViewController, UISearchRes
         return RealmUtil.RealmBlock { (realm) -> [UInt32: [String]] in
             var result: [UInt32: [String]] = [:]
             guard let settings = RealmSpeakerSetting.GetAllObjectsWith(realm: realm) else { return result }
+            let standardID=RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerID
             for setting in settings where setting.type == "VOICEVOX" {
                 guard let styleId = UInt32(setting.voiceIdentifier) else { continue }
-                result[styleId, default: []].append(setting.name)
+                result[styleId, default: []].append(setting.markedDisplayTitle(standardID:standardID))
             }
             return result
         }

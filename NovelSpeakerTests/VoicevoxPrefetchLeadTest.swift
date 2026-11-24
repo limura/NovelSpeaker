@@ -124,6 +124,9 @@ class VoicevoxPrefetchLeadTest: XCTestCase {
         XCTAssertEqual(VoicevoxCore.styleId(fromVoiceIdentifier: nil), 0)
         XCTAssertEqual(VoicevoxCore.styleId(fromVoiceIdentifier: ""), 0)
         XCTAssertEqual(VoicevoxCore.styleId(fromVoiceIdentifier: "8"), 8)
+        XCTAssertEqual(VoicevoxCore.styleId(fromVoiceIdentifier: "irodori"), 0)
+        XCTAssertEqual(VoicevoxCore.styleId(fromVoiceIdentifier: String(UInt32.max)), 0)
+        XCTAssertEqual(VoicevoxCore.styleId(fromVoiceIdentifier: UUID().uuidString), 0)
     }
 
     // voiceIdentifier が数値でないVOICEVOXブロックは「読み飛ばす」のではなく、

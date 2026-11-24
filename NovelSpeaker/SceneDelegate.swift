@@ -31,8 +31,29 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
         guard let windowScene = scene as? UIWindowScene else { return }
 
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle {
+            guard DeveloperAuthoredProfile.localOnly, connectionOptions.urlContexts.isEmpty else { return }
+            let window = UIWindow(windowScene: windowScene)
+            window.rootViewController = UINavigationController(rootViewController: DeveloperAuthoredLocalRoot(style: .insetGrouped))
+            self.window = window
+            window.makeKeyAndVisible()
+            return
+        }
+        #endif
         let topLevelViewController = AppLaunchCoordinator.createInitialRootViewController()
         let window = UIWindow(windowScene: windowScene)
+        #if DEBUG && targetEnvironment(simulator)
+        // Apply the fixture appearance at the window, so subsequently
+        // presented SwiftUI covers inherit it as well as the root controller.
+        if ManualDialogueUITestFixture.enabled {
+            if ProcessInfo.processInfo.arguments.contains("-ManualDialogueArtworkDark") {
+                window.overrideUserInterfaceStyle = .dark
+            } else if ProcessInfo.processInfo.arguments.contains("-ManualDialogueArtworkLight") {
+                window.overrideUserInterfaceStyle = .light
+            }
+        }
+        #endif
         window.rootViewController = topLevelViewController
         self.window = window
         window.makeKeyAndVisible()
@@ -45,6 +66,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
         if ActivityIndicatorManager.isVisualUITesting { return }
         if ManualDialogueUITestFixture.enabled { return }
         NSLog("scene did enter background.")
@@ -56,6 +80,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
         if ActivityIndicatorManager.isVisualUITesting { return }
         if ManualDialogueUITestFixture.enabled { return }
         NSLog("scene did become active.")
@@ -88,6 +115,9 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
         for context in URLContexts {
             _ = NovelSpeakerUtility.ProcessURL(url: context.url)
         }

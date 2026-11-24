@@ -17,7 +17,7 @@ import RealmSwift
 enum VoicevoxCacheDeleteDialog {
 
     static func present(on viewController: UIViewController, novelID: String, onChanged: @escaping () -> Void) {
-        let summary = VoicevoxDiskCacheStore.shared.summary(novelID: novelID)
+        let summary = VoicevoxDiskCacheStore.shared.summary(novelID: novelID) + VoicevoxDiskCacheStore.shared.temporarySummary(novelID: novelID)
         let chapterCount = VoicevoxDiskCacheStore.shared.chapterNumbers(novelID: novelID).count
         let title = RealmUtil.RealmBlock { (realm) -> String? in
             return RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.title

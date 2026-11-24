@@ -28,13 +28,27 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         }
         #endif
 
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return DeveloperAuthoredProfile.localOnly }
+        #endif
         guard AppLaunchCoordinator.runPreflight() else {
             return false
         }
         return true
     }
 
+    func application(_ app: UIApplication, open url: URL,
+                     options: [UIApplication.OpenURLOptionsKey: Any] = [:]) -> Bool {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return false }
+        #endif
+        return NovelSpeakerUtility.ProcessURL(url: url)
+    }
+
     func applicationWillTerminate(_ application: UIApplication) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
         if ActivityIndicatorManager.isVisualUITesting { return }
         if ManualDialogueUITestFixture.enabled { return }
         NSLog("application will terminate")
@@ -58,6 +72,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      handleEventsForBackgroundURLSession identifier: String,
                      completionHandler: @escaping () -> Void) {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { completionHandler(); return }
+        #endif
         guard identifier == VoicevoxVoiceModelDownloader.sessionIdentifier else {
             completionHandler()
             return
@@ -68,6 +85,9 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
 
     override func buildMenu(with builder: UIMenuBuilder) {
         super.buildMenu(with: builder)
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
         if #available(iOS 13.0, *) {
             MenuButtonHandler.buildMenuHandler(builder: builder)
         }

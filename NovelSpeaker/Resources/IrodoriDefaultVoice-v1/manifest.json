@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "semanticID": "irodori-builtin-default-v1",
+  "displayName": "アナウンサー",
+  "voiceSHA256": "65e9ec91df313595f46f0d21b57906e4c7bb8499a26bfc47cad090939c3eba5b",
+  "voiceBytes": 11264,
+  "compatibility": {
+    "checkpoint": "",
+    "codecSHA256": "67cb1a241c3b75d7c5f46c966fca711e7962422da98f7f32ee2863d39dbe794d",
+    "layout": 2,
+    "minimumRuntime": "0.8.0",
+    "source": "references"
+  },
+  "provenance": {
+    "source": "User-selected exported voice archive",
+    "originalVoiceID": "db89b5ac-1e02-4484-8d90-d92dff8a563f",
+    "rightsStatus": "not-recorded",
+    "license": null,
+    "sourceWAVSHA256": "2fe0fa0555852c38829eb237064a2c9f7aa0f3fbc1d8f21afc0d6fc1e02d6257",
+    "sourceWAVBytes": 637484,
+    "selectedDate": "2026-10-27"
+  }
+}

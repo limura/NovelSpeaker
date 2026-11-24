@@ -15,6 +15,13 @@ import AVFAudio
 import SwiftUI
 
 class SettingsViewController: FormViewController, MFMailComposeViewControllerDelegate, RealmObserverResetDelegate, AppInformationAliveDelegate, UIDocumentBrowserViewControllerDelegate, UIDocumentPickerDelegate {
+    #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+    private func showAuthoredPreviewResult(_ message: String) {
+        let alert = UIAlertController(title: nil, message: message, preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Close", value: "Close", comment: ""), style: .cancel))
+        present(alert, animated: true)
+    }
+    #endif
     var m_NarouContentCacheData:NarouContentCacheData? = nil
     var m_RubySwitchToggleHitCount = 0
     var notificationTokens:[NSObjectProtocol] = []
@@ -848,6 +855,8 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                 picker.allowsDocumentCreation = false
                 */
                 let picker = UIDocumentPickerViewController(forOpeningContentTypes: [
+                    IrodoriVoiceAssetStore.archiveContentType,
+                    UTType(exportedAs: "com.limuraproducts.novelspeaker.backupdataziputi", conformingTo: .zip),
                     UTType.plainText,
                     UTType.pdf,
                     UTType.rtf,
@@ -1630,26 +1639,57 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                     c.isActive = true
                 }
             }
-            // VOICEVOX まわりの入口。音声モデル(1.4GB)と作成済み音声(数GB)、
-            // クレジット表記と、あちこちに散っていた物を1段掘って束ねてある。
-            if VoicevoxCore.isAvailableOnThisOS {
-                form +++ section
-                section = Section("VOICEVOX")
-                section
-                <<< ButtonRow() {
-                    $0.title = NSLocalizedString("SettingsViewController_VoicevoxSettingsRowTitle", comment: "VOICEVOX の設定")
-                    $0.cell.textLabel?.numberOfLines = 0
-                    $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: {
-                        return VoicevoxSettingsViewController()
-                    }), onDismiss: nil)
-                }.cellUpdate({ (cell, button) in
-                    cell.textLabel?.textAlignment = .left
-                    cell.accessoryType = .disclosureIndicator
-                    cell.editingAccessoryType = cell.accessoryType
-                    cell.textLabel?.textColor = nil
-                })
-            }
             form +++ section
+            section = Section(NSLocalizedString("IrodoriUI_AudioSection", comment: ""))
+            section <<< ButtonRow() {
+                $0.title = NSLocalizedString("PreGeneratedAudio_Settings", comment: "")
+                $0.cell.textLabel?.numberOfLines = 0
+                $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: { PreGeneratedAudioSettingsViewController() }), onDismiss: nil)
+            }
+            if VoicevoxCore.isAvailableOnThisOS {
+                section <<< ButtonRow() {
+                    $0.title = NSLocalizedString("SettingsViewController_VoicevoxSettingsRowTitle", comment: "")
+                    $0.cell.textLabel?.numberOfLines = 0
+                    $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: { VoicevoxSettingsViewController() }), onDismiss: nil)
+                }
+            }
+            #if !targetEnvironment(macCatalyst)
+            if #available(iOS 16, *), IrodoriConfiguration.supported {
+                section <<< ButtonRow() {
+                    $0.title = NSLocalizedString("IrodoriSettings_Entry", comment: "")
+                    $0.cell.textLabel?.numberOfLines = 0
+                    $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: { UIHostingController(rootView: IrodoriSettingsView()) }), onDismiss: nil)
+                }
+            }
+            #endif
+            form +++ section
+            if #available(iOS 16, *) {
+                let aiSection = Section("AI")
+                aiSection <<< ButtonRow() {
+                    $0.title = NSLocalizedString("IrodoriL10n_AI_connections", value: "AI connections", comment: "Irodori and AI interface")
+                    $0.cell.textLabel?.numberOfLines = 0
+                    $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: { UIHostingController(rootView: AIConnectionSettingsView()) }), onDismiss: nil)
+                }
+                aiSection <<< ButtonRow() {
+                    $0.title=NSLocalizedString("IrodoriL10n_Choose_speech_settings_AI_may_assign_to_characters", value: "Choose speech settings AI may assign to characters", comment: "Irodori and AI interface");$0.cell.textLabel?.numberOfLines=0
+                }.onCellSelection{[weak self] _,_ in self?.navigationController?.pushViewController(AIVoiceCandidateViewController(style:.insetGrouped),animated:true)}
+                #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+                if DeveloperAuthoredProfile.offersCreation {
+                    aiSection <<< ButtonRow() {
+                        $0.title = NSLocalizedString("AuthoredPreview_Entry", value: "Local dialogue preview (developer)", comment: "")
+                    }.onCellSelection { [weak self] _,_ in
+                        guard let self else { return }
+                        DeveloperAuthoredLocalRoot.confirmCreation(from: self) { [weak self] result in
+                            switch result {
+                            case .success: self?.showAuthoredPreviewResult(NSLocalizedString("AuthoredPreview_Ready", value: "The test book is now in your bookshelf.", comment: ""))
+                            case .failure(let error): self?.showAuthoredPreviewResult(error.localizedDescription)
+                            }
+                        }
+                    }
+                }
+                #endif
+                form +++ aiSection
+            }
             section = Section(NSLocalizedString("SettingsViewController_Section_About", comment: "このアプリについて"))
             section
             <<< ButtonRow() {
@@ -2629,6 +2669,34 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
         }
     }
     
+    private func reflectActualCloudMode() {
+        guard let row=form.rowBy(tag:"IsUseiCloud") as? SwitchRow else{return}
+        row.value=RealmUtil.IsUseCloudRealm();row.updateCell()
+    }
+
+    private func showCloudEnableBlocked(_ reason:RealmUtil.CloudEnableBlock,stopProbe:Bool=false) {
+        if stopProbe && !RealmUtil.IsUseCloudRealm(){RealmUtil.stopSyncEngine()}
+        reflectActualCloudMode()
+        let key=reason == .localReviewData
+            ? "SettingsViewController_CloudEnableHeldLocalReview" : "SettingsViewController_CloudEnableHeldUnreadable"
+        NiftyUtility.EasyDialogOneButton(viewController:self,title:nil,message:NSLocalizedString(key,comment:"Cloud enable stopped, local data preserved"),
+                                        buttonTitle:nil,buttonAction:nil)
+    }
+
+    private func preflightCloudEnable(stopProbe:Bool=false)->Bool {
+        guard let reason=RealmUtil.cloudEnableBlock() else{return true}
+        showCloudEnableBlocked(reason,stopProbe:stopProbe);return false
+    }
+
+    private func finishCloudEnable(startVersionChecker:Bool,onSuccess:()->Void) {
+        switch RealmUtil.ChangeToCloudRealm() {
+        case .blocked(let reason):showCloudEnableBlocked(reason,stopProbe:true)
+        case .committed:
+            if startVersionChecker{NiftyUtility.StartiCloudDataVersionChecker()}
+            onSuccess()
+        }
+    }
+
     func overrideiCloudToLocal() {
         DispatchQueue.main.async {
             NiftyUtility.EasyDialogNoButton(
@@ -2645,10 +2713,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                                                 message: NSLocalizedString("SettingsViewController_CopyCloudToLocalFailed", comment: "iCloudのデータの取得に失敗しました。") + "(1)",
                                                 buttonTitle: nil,
                                                 buttonAction: nil)
-                                            guard let row = self.form.rowBy(tag: "IsUseiCloud") as? SwitchRow else { return }
-                                            row.value = true
-                                            row.updateCell()
-                                            RealmUtil.ChangeToCloudRealm()
+                                            self.reflectActualCloudMode()
                                         }
                                     })
                                 }
@@ -2666,10 +2731,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                                             title: nil,
                                             message: NSLocalizedString("SettingsViewController_CopyCloudToLocalFailed", comment: "iCloudのデータの取得に失敗しました。") + "(2)",
                                             buttonTitle: nil, buttonAction: nil)
-                                        guard let row = self.form.rowBy(tag: "IsUseiCloud") as? SwitchRow else { return }
-                                        row.value = true
-                                        row.updateCell()
-                                        RealmUtil.ChangeToCloudRealm()
+                                        self.reflectActualCloudMode()
                                     })
                                 }
                                 return
@@ -2695,6 +2757,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     func removeICloudDataAndUploadLocalData() {
         // TODO RealmUtil.ClearCloudRealmModels() は iCloud 同期が終わっていない状態で呼び出すと消し損ないが発生するのであまりよろしくありません。
         DispatchQueue.main.async {
+            guard self.preflightCloudEnable(stopProbe:true) else{return}
             NiftyUtility.EasyDialogNoButton(viewController: self, title: NSLocalizedString("SettingsViewController_RemoveICloudData", comment: "iCloud側に残っているデータを消去しています"), message: nil) { (dialog) in
                 RealmUtil.ClearCloudRealmModels()
                 DispatchQueue.main.async {
@@ -2708,10 +2771,15 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     
     func overrideLocalToiCloud() {
         DispatchQueue.main.async {
+            guard self.preflightCloudEnable(stopProbe:true) else{return}
             NiftyUtility.EasyDialogNoButton(
                 viewController: self, title: NSLocalizedString("SettingsViewController_CopyingLocalToCloud", comment: "現在のデータをiCloud側に登録中"), message: "-", completion: { (dialog) in
                     DispatchQueue.global(qos: .userInitiated).async {
                         autoreleasepool {
+                            if let reason=RealmUtil.cloudEnableBlock() {
+                                DispatchQueue.main.async {dialog.dismiss(animated:false){self.showCloudEnableBlocked(reason,stopProbe:true)}}
+                                return
+                            }
                             RealmUtil.ForceRemoveIceCreamDatabaseSyncTokens()
                             RealmUtil.CloudPull()
                             guard let cloudRealm = try? RealmUtil.GetCloudRealm(), let localRealm = try? RealmUtil.GetLocalRealm() else {
@@ -2754,10 +2822,11 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                             }
                             DispatchQueue.main.async {
                                 dialog.dismiss(animated: false) {
-                                    RealmUtil.ChangeToCloudRealm()
+                                    self.finishCloudEnable(startVersionChecker:false) {
                                     NiftyUtility.EasyDialogLongMessageDialog(
                                         viewController: self,
                                         message: NSLocalizedString("SettingsViewController_iCloudEnable_done", comment: "iCloud同期を開始しました。\n同期は開始されましたが、端末側に保存されているデータをiCloud側へ登録する作業は続いています。\n端末側に保存されているデータが多い場合には、iCloud側への転送が終わるまでかなりの時間がかかる可能性があります。\nなお、残念ながらiCloud側への転送が終わったかどうかを知るすべが(開発者の知る限りでは)ありません。Appleの解説によると24時間の間はアプリを再度立ち上げれば転送を継続してくれるそうですが、機内モードにすると全てを諦められてしまうなどといった問題があるという話をWeb上でみかけたりしましたので、あまり安心はできないかもしれません。\n一応未送信や未受信のデータがある場合には通信中のインジケータを回すように努力はしますが、このインジケータが消えた事で送信が終了したというわけではないかもしれない、という事を理解しておいてください。"))
+                                    }
                                 }
                             }
                         }
@@ -2791,11 +2860,11 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                                 button2Title: nil, // OK
                                 button2Action: {
                                     DispatchQueue.main.async {
-                                        RealmUtil.ChangeToCloudRealm()
-                                        NiftyUtility.StartiCloudDataVersionChecker()
+                                        self.finishCloudEnable(startVersionChecker:true) {
                                         NiftyUtility.EasyDialogLongMessageDialog(
                                             viewController: self,
                                             message: NSLocalizedString("SettingsViewController_iCloudEnable_done", comment: "iCloud同期を開始しました"))
+                                        }
                                     }
                                 }
                             )
@@ -2890,11 +2959,11 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                                 button2Title: nil, // OK
                                 button2Action: {
                                     DispatchQueue.main.async {
-                                        RealmUtil.ChangeToCloudRealm()
-                                        NiftyUtility.StartiCloudDataVersionChecker()
+                                        self.finishCloudEnable(startVersionChecker:true) {
                                         NiftyUtility.EasyDialogLongMessageDialog(
                                             viewController: self,
                                             message: NSLocalizedString("SettingsViewController_iCloudEnable_done", comment: "iCloud同期を開始しました"))
+                                        }
                                     }
                                 }
                             )
@@ -2924,6 +2993,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
 
     func CheckiCloudDataForiCloudEnable() {
         DispatchQueue.main.async {
+            guard self.preflightCloudEnable(stopProbe:false) else{return}
             // 全てのダウンロードを止めてから作業を行います。
             NovelDownloadQueue.shared.ClearAllDownloadQueue()
             NiftyUtility.EasyDialogOneButton(viewController: self,
@@ -2935,6 +3005,10 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                         self.ChooseiCloudDataProcessForInterruptedSync()
                     }
                 }, completion: { dialog in
+                    if let reason=RealmUtil.cloudEnableBlock() {
+                        dialog.dismiss(animated:false){self.showCloudEnableBlocked(reason)}
+                        return
+                    }
                     // SyncEngine 周りを綺麗さっぱり消しておきます
                     RealmUtil.stopSyncEngine()
                     RealmUtil.ForceRemoveIceCreamDatabaseSyncTokens()
@@ -2961,6 +3035,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                     DispatchQueue.main.async {
                         RealmUtil.CheckCloudDataIsValid(timeoutLimit: 60.0*60*24*7) { (result) in
                             func checkCloudVersionIsInvalid() -> Bool {
+                                guard self.preflightCloudEnable(stopProbe:true) else{return true}
                                 // iCloud側のデータバージョンが実行中のバイナリよりも新しかった場合は拒否します
                                 if RealmCloudVersionChecker.CheckCloudDataHasInvalidVersion() == true {
                                     guard let row = self.form.rowBy(tag: "IsUseiCloud") as? SwitchRow else { return false }
@@ -3028,6 +3103,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     }
     
     func ConifirmiCloudEnable() {
+        guard preflightCloudEnable() else{return}
         if RealmUtil.CheckIsCloudRealmCreated() {
             DispatchQueue.main.async {
                 NiftyUtility.EasyDialogOneButton(viewController: self, title: NSLocalizedString("SettingsViewController_IsNeedRestartApp_Title", comment: "アプリの再起動が必要です"), message: NSLocalizedString("SettingsViewController_IsNeedRestartApp_Message", comment: "この操作を行うためには一旦アプリを再起動させる必要があります。Appスイッチャーなどからアプリを終了させ、再度起動させた後にもう一度お試しください。"), buttonTitle: nil, buttonAction: {
@@ -3430,3 +3506,97 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
         _ = navigationController?.popViewController(animated: true)
     }
 }
+
+
+#if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+/// Entry for the alternate local-only app. The normal root starts download,
+/// CloudKit, privacy-refresh, Watch and widget services even on blank data.
+final class DeveloperAuthoredLocalRoot: UITableViewController {
+    private var books: [(id: String, title: String)] = []
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = NSLocalizedString("AuthoredPreview_Entry", value: "Local dialogue preview (developer)", comment: "")
+        tableView.accessibilityIdentifier = "DeveloperAuthoredLocalRoot"
+        reloadBooks()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        reloadBooks()
+    }
+
+    private func reloadBooks() {
+        guard DeveloperAuthoredProfile.localOnly, let realm = try? RealmUtil.GetLocalRealm(),
+              DeveloperAuthoredProfile.permits(realm) else { return }
+        books = realm.objects(RealmNovel.self).filter("isDeleted = false AND novelID BEGINSWITH %@", DeveloperAuthoredProfile.bookPrefix)
+            .sorted(byKeyPath: "createdDate", ascending: true).map { ($0.novelID, $0.title) }
+        tableView.reloadData()
+    }
+
+    static func confirmCreation(from host: UIViewController, completion: @escaping (Result<String, Error>) -> Void) {
+        guard DeveloperAuthoredProfile.offersCreation else { completion(.failure(AIAnalysisError.stale)); return }
+        let confirm = UIAlertController(title: NSLocalizedString("AuthoredPreview_Entry", value: "Local dialogue preview (developer)", comment: ""),
+            message: DeveloperAuthoredProfile.preflightDescription, preferredStyle: .alert)
+        confirm.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: ""), style: .cancel))
+        confirm.addAction(UIAlertAction(title: NSLocalizedString("AuthoredPreview_CreateTestBook", value: "Create a new test book", comment: ""), style: .default) { _ in
+            completion(Result { try DeveloperAuthoredProfile.createConfirmed(in: RealmUtil.GetLocalRealm()) })
+        })
+        host.present(confirm, animated: true)
+    }
+
+    override func numberOfSections(in tableView: UITableView) -> Int { 2 }
+    override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        section == 0 ? (DeveloperAuthoredProfile.offersCreation ? 1 : 0) : books.count
+    }
+
+    override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
+        section == 0 ? DeveloperAuthoredProfile.preflightDescription : nil
+    }
+
+    override func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        let cell = UITableViewCell(style: .default, reuseIdentifier: nil)
+        cell.textLabel?.numberOfLines = 0
+        cell.accessoryType = .disclosureIndicator
+        if indexPath.section == 0 {
+            cell.textLabel?.text = NSLocalizedString("AuthoredPreview_CreateTestBook", value: "Create a new test book", comment: "")
+            cell.accessibilityIdentifier = "DeveloperAuthoredCreate"
+        } else {
+            cell.textLabel?.text = books[indexPath.row].title
+            cell.accessibilityIdentifier = "DeveloperAuthoredBook"
+        }
+        return cell
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: true)
+        if indexPath.section == 0 {
+            Self.confirmCreation(from: self) { [weak self] result in
+                switch result {
+                case .success: self?.reloadBooks()
+                case .failure(let error):
+                    guard let self else { return }
+                    NiftyUtility.EasyDialogMessageDialog(viewController: self, message: error.localizedDescription)
+                }
+            }
+            return
+        }
+        guard books.indices.contains(indexPath.row) else { return }
+        let selected = books[indexPath.row]
+        let menu = UIAlertController(title: selected.title, message: nil, preferredStyle: .alert)
+        menu.addAction(UIAlertAction(title: NSLocalizedString("AuthoredPreview_EditText", value: "Edit text", comment: ""), style: .default) { [weak self] _ in
+            let storyboard = UIStoryboard(name: "Main", bundle: nil)
+            guard let editor = storyboard.instantiateViewController(withIdentifier: "AuthoredPreviewOrdinaryEditBook") as? EditBookViewController else { return }
+            editor.targetNovelID = selected.id
+            self?.navigationController?.pushViewController(editor, animated: true)
+        })
+        menu.addAction(UIAlertAction(title: NSLocalizedString("AuthoredPreview_EditDialogue", value: "Characters and dialogue", comment: ""), style: .default) { [weak self] _ in
+            let editor = ManualDialogueViewController(style: .insetGrouped)
+            editor.novelID = selected.id; editor.chapterNumber = 1
+            self?.navigationController?.pushViewController(editor, animated: true)
+        })
+        menu.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: ""), style: .cancel))
+        present(menu, animated: true)
+    }
+}
+#endif

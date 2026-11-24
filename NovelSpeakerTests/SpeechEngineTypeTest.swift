@@ -341,6 +341,84 @@ class SpeechEngineTypeTest: XCTestCase {
             [setting], defaultSettings: defaults).isEmpty)
     }
 
+    // Irodori は独立した読み替えメタデータを持たず、対象エンジンで区別する。
+    // 未指定の標準値と移行後の端末音声指定は削除し、Irodori を含む編集は保護する。
+    func testDefaultRemovalDistinguishesAllIrodoriEngineSelections() throws {
+        let defaults = Array(NovelSpeakerUtility.GetBundledDefaultSpeechModSettings().values)
+        let entry = try XCTUnwrap(defaults.first { $0.before == "鶏ガラ" })
+        let engines: [SpeechEngineType] = [.avSpeechSynthesizer, .voicevox, .irodori]
+        var selections: [[SpeechEngineType]] = [[] , [.any]]
+        for mask in 1..<8 {
+            selections.append(engines.enumerated().compactMap { index, engine in
+                mask & (1 << index) != 0 ? engine : nil
+            })
+        }
+        for selection in selections {
+            let setting = RealmSpeechModSetting()
+            setting.before = entry.before
+            setting.after = entry.after
+            setting.setSpeechEngineTypes(selection)
+            let removed = NovelSpeakerUtility.DefaultSpeechModSettingsRemovalTargets(
+                [setting], defaultSettings: defaults).count == 1
+            XCTAssertEqual(removed, selection.isEmpty || selection == [.avSpeechSynthesizer],
+                           "対象エンジン: \(selection)")
+            let effective = NovelSpeakerUtility.EffectiveSpeechEngineTypes(of: setting)
+            let runtime = NovelSpeaker.SpeechModSetting(from: setting, targetSpeechEngineTypeArray: effective)
+            XCTAssertEqual(runtime.isAppliedTo(speechEngineType: "IRODORI"),
+                           selection.contains(.irodori) || selection.contains(.any))
+        }
+    }
+
+    // 配信辞書が Irodori 対応になっても、同値の行を残し続けない。
+    func testDefaultRemovalMatchesIrodoriJSONAndPreservesMetadataEdits() throws {
+        let json = """
+        [{"before":"橋","after":"ハシ","targetSpeechEngineTypeArray":["IRODORI","VOICEVOX"],
+          "voicevoxPronunciation":"ハシ","voicevoxAccentType":1,"voicevoxWordPriority":7,"voicevoxWordType":"一般名詞"}]
+        """
+        let defaults = try JSONDecoder().decode([NovelSpeakerUtility.SpeechModSetting].self, from: Data(json.utf8))
+        let entry = try XCTUnwrap(defaults.first)
+        XCTAssertEqual(entry.speechEngineTypes, [.irodori, .voicevox])
+        func setting() -> RealmSpeechModSetting {
+            let value = RealmSpeechModSetting()
+            value.before = entry.before; value.after = entry.after
+            value.setSpeechEngineTypes([.voicevox, .irodori]) // 順序は意味を持たない。
+            value.voicevoxPronunciation = entry.voicevoxPronunciation!
+            value.voicevoxAccentType = entry.voicevoxAccentType!
+            value.voicevoxWordPriority = entry.voicevoxWordPriority!
+            value.voicevoxWordType = VoicevoxUserDictionaryWordType(jsonName: entry.voicevoxWordType!).rawValue
+            return value
+        }
+        XCTAssertEqual(NovelSpeakerUtility.DefaultSpeechModSettingsRemovalTargets(
+            [setting()], defaultSettings: defaults).count, 1)
+        let edits: [(RealmSpeechModSetting) -> Void] = [
+            { $0.setSpeechEngineTypes([.voicevox]) },
+            { $0.setSpeechEngineTypes([.irodori]) },
+            { $0.setSpeechEngineTypes([.any]) },
+            { $0.voicevoxPronunciation = "バシ" },
+            { $0.voicevoxAccentType += 1 },
+            { $0.voicevoxWordPriority += 1 },
+            { $0.voicevoxWordType = VoicevoxUserDictionaryWordType.properNoun.rawValue },
+            { $0.after = "別の読み" },
+            { $0.isUseRegularExpression = true },
+        ]
+        for edit in edits {
+            let value = setting(); edit(value)
+            XCTAssertTrue(NovelSpeakerUtility.DefaultSpeechModSettingsRemovalTargets(
+                [value], defaultSettings: defaults).isEmpty)
+        }
+        let runtime = NovelSpeaker.SpeechModSetting(from: setting(), targetSpeechEngineTypeArray: [.voicevox, .irodori])
+        XCTAssertFalse(runtime.isAppliedTo(speechEngineType: "VOICEVOX"), "VOICEVOX は専用辞書を使う")
+        XCTAssertTrue(runtime.isAppliedTo(speechEngineType: "IRODORI"), "Irodori の文字置換は抑止しない")
+    }
+
+    func testIrodoriSelectionDoesNotBecomeAllEngines() {
+        XCTAssertEqual(CreateSpeechModSettingViewControllerSwift.normalizeForStorage([.irodori]), [.irodori])
+        XCTAssertEqual(CreateSpeechModSettingViewControllerSwift.normalizeForStorage([.voicevox, .irodori]),
+                       [.voicevox, .irodori])
+        XCTAssertEqual(SpeechEngineType.irodori.rawValue, 3)
+        XCTAssertEqual(SpeechEngineType(typeString: "IRODORI"), .irodori)
+    }
+
     private func deleteSetting(before: String) {
         RealmUtil.Write { realm in
             guard let setting = RealmSpeechModSetting.SearchFromWith(realm: realm, beforeString: before) else { return }

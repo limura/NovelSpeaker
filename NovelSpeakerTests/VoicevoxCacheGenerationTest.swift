@@ -252,3 +252,119 @@ class VoicevoxCacheGenerationStateTest: XCTestCase {
         XCTAssertEqual(state.enabledNovelIDs(), ["novel-A"])
     }
 }
+
+
+final class DownloadGenerationPauseTest: XCTestCase {
+    func testIdleDoesNotPause() {
+        XCTAssertFalse(DownloadQueueHolder().hasDownloadWork)
+    }
+
+    func testPreparingAndCompletingWork() {
+        let holder = DownloadQueueHolder()
+        let preparation = holder.beginWork()
+        XCTAssertTrue(holder.hasDownloadWork)
+        let request = holder.beginWork()
+        holder.endWork(preparation)
+        XCTAssertTrue(holder.hasDownloadWork)
+        holder.endWork(request)
+        XCTAssertFalse(holder.hasDownloadWork)
+    }
+
+    func testStopKeepsInFlightWorkUntilCallbackAndAllowsRestart() {
+        let holder = DownloadQueueHolder()
+        let old = holder.beginWork()
+        holder.ClearAllQueue()
+        XCTAssertTrue(holder.hasDownloadWork)
+        let current = holder.beginWork()
+        holder.endWork(old)
+        holder.endWork(old) // duplicate old completion cannot end the new request
+        XCTAssertTrue(holder.hasDownloadWork)
+        holder.endWork(current)
+        XCTAssertFalse(holder.hasDownloadWork)
+    }
+
+    func testRoutingWorkIsAlsoBusy() {
+        let holder = DownloadQueueHolder()
+        holder.nowDownloading["fixture.invalid"] = "https://fixture.invalid/1"
+        XCTAssertTrue(holder.hasDownloadWork)
+        holder.ClearAllQueue()
+        XCTAssertFalse(holder.hasDownloadWork)
+    }
+
+    func testConcurrentLeasesCompleteWithoutLosingWork() {
+        let holder = DownloadQueueHolder()
+        let sentinel = holder.beginWork()
+        DispatchQueue.concurrentPerform(iterations: 100) { _ in
+            let token = holder.beginWork()
+            XCTAssertTrue(holder.hasDownloadWork)
+            holder.endWork(token)
+        }
+        XCTAssertTrue(holder.hasDownloadWork)
+        holder.endWork(sentinel)
+        XCTAssertFalse(holder.hasDownloadWork)
+    }
+}
+
+
+extension DownloadGenerationPauseTest {
+    func testQueuedWorkAndStopWithNoActiveRequest() {
+        let previous = UserDefaults.standard.object(forKey: RealmUtil.UseCloudRealmKey)
+        UserDefaults.standard.set(false, forKey: RealmUtil.UseCloudRealmKey)
+        defer { UserDefaults.standard.set(previous, forKey: RealmUtil.UseCloudRealmKey) }
+        let id = "https://pause-fixture.invalid/" + UUID().uuidString
+        RealmUtil.Write { realm in
+            let novel = RealmNovel(); novel.novelID = id; novel.title = "fixture"
+            novel.type = .URL
+            realm.add(novel)
+        }
+        defer { RealmUtil.Write { realm in
+            if let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: id) { realm.delete(novel) }
+        } }
+        let holder = DownloadQueueHolder()
+        holder.addQueue(novelID: id)
+        XCTAssertEqual(holder.GetCurrentDownloadingNovelIDArray().count, 0)
+        XCTAssertEqual(holder.GetCurrentQueuedNovelIDArray(), [id])
+        XCTAssertTrue(holder.hasDownloadWork)
+        holder.ClearAllQueue()
+        XCTAssertFalse(holder.hasDownloadWork)
+    }
+
+    func testActualPauseLoopResumesDespiteStaleBadge() async {
+        let key = "NovelDownloadQueue_DownloadCount"
+        let previous = UserDefaults.standard.object(forKey: key)
+        defer { UserDefaults.standard.set(previous, forKey: key) }
+        UserDefaults.standard.set(0, forKey: key)
+        let holder = DownloadQueueHolder()
+        let token = holder.beginWork()
+        var sleeps = 0
+        var story = Story(); story.novelID = "pause-fixture-" + UUID().uuidString
+        story.chapterNumber = 1; story.content = "fixture"
+        await VoicevoxCacheGenerator.shared.waitWhilePaused(novelID: story.novelID, story: story,
+            generatedCount: 0, totalCount: 1, downloadActivity: { holder.hasDownloadWork }, pauseSleep: {
+                sleeps += 1
+                UserDefaults.standard.set(9, forKey: key)
+                holder.endWork(token)
+            })
+        XCTAssertEqual(sleeps, 1)
+        XCTAssertEqual(UserDefaults.standard.integer(forKey: key), 9)
+    }
+
+    func testActualPauseLoopCancellationDoesNotWaitForDownloadCompletion() async {
+        let entered = expectation(description: "paused")
+        let holder = DownloadQueueHolder(); let token = holder.beginWork()
+        defer { holder.endWork(token) }
+        let task = Task {
+            var story = Story(); story.novelID = "pause-cancel-fixture-" + UUID().uuidString
+            story.chapterNumber = 1; story.content = "fixture"
+            await VoicevoxCacheGenerator.shared.waitWhilePaused(novelID: story.novelID, story: story,
+                generatedCount: 0, totalCount: 1, downloadActivity: { holder.hasDownloadWork }, pauseSleep: {
+                    entered.fulfill()
+                    try await Task.sleep(nanoseconds: 30_000_000_000)
+                })
+        }
+        await fulfillment(of: [entered], timeout: 3)
+        task.cancel()
+        await task.value
+        XCTAssertTrue(holder.hasDownloadWork)
+    }
+}

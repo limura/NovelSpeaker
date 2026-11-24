@@ -42,6 +42,12 @@ class VoicevoxStyleSelectViewController: UITableViewController, UISearchResultsU
         super.viewDidLoad()
         title = NSLocalizedString("SpeakSettingsViewController_VoicevoxStyleTitle", comment: "VOICEVOX話者")
         catalog = VoicevoxVoiceModelCatalogLoader.preferredCatalog()
+        let batch=UIButton(type:.system);batch.setTitle(NSLocalizedString("IrodoriL10n_Add_downloaded_speakers_and_styles_as_speech_settings", value: "Add downloaded speakers and styles as speech settings", comment: "Irodori and AI interface"),for:.normal)
+        batch.titleLabel?.numberOfLines=0;batch.titleLabel?.font = .preferredFont(forTextStyle:.body);batch.titleLabel?.adjustsFontForContentSizeCategory=true
+        batch.frame=CGRect(x:0,y:0,width:tableView.bounds.width,height:88);batch.accessibilityIdentifier="VoicevoxBatchEntry"
+        batch.addAction(UIAction{[weak self] _ in self?.navigationController?.pushViewController(VoicevoxBatchSpeakerViewController(style:.insetGrouped),animated:true)},for:.touchUpInside)
+        tableView.tableHeaderView=batch
+
 
         searchController.searchResultsUpdater = self
         searchController.obscuresBackgroundDuringPresentation = false

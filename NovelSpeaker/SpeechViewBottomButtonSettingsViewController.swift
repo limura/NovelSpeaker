@@ -166,6 +166,15 @@ class SpeechViewBottomButtonSettingsViewController: FormViewController {
                         $0.cell.imageView?.image = UIImage(systemName: "goforward.30")
                         $0.cell.textLabel?.numberOfLines = 0
                     }.onChange({_ in self.saveCurrentSetting()})
+                case .audioCacheColors:
+                    section <<< SwitchRow(setting.type.rawValue) {
+                        $0.title = NSLocalizedString("ReaderAudioColors_Setting", comment: "")
+                        $0.value = setting.isOn
+                        $0.cell.imageView?.image = NovelSpeakerUtility.speechViewButtonImage(.audioCacheColors)
+                        $0.cell.textLabel?.numberOfLines = 0
+                    }.cellUpdate { cell, _ in
+                        cell.switchControl.accessibilityIdentifier = "ReaderAudioColorsSetting"
+                    }.onChange { _ in self.saveCurrentSetting() }
                 case .manualDialogue:
                     section <<< SwitchRow(setting.type.rawValue) {
                         $0.title = NSLocalizedString("SpeechViewButtonType_ManualDialogue", comment: "セリフに話者を割り当てる")

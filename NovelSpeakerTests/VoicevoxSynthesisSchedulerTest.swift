@@ -11,6 +11,7 @@
 //
 
 import XCTest
+import UIKit
 @testable import NovelSpeaker
 
 /// 指名された本文の合成を、開けてもらえるまで進めない偽エンジン。
@@ -190,6 +191,37 @@ class VoicevoxSynthesisSchedulerTest: XCTestCase {
             if condition() { return }
             try? await Task.sleep(nanoseconds: 10_000_000)
         }
+    }
+
+    func testInFlightFillCannotRecreateExplicitlyDeletedAudio() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("DeleteInFlight-" + UUID().uuidString)
+        let disk = VoicevoxDiskCacheStore(rootDirectory: folder)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let engine = SchedulerFakeEngine()
+        engine.gate(text: "delayed")
+        let storage = VoicevoxSynthesisScheduler.Storage(
+            peekMemory: { _ in nil }, peekDisk: { _, _ in nil }, isOnDisk: { _, _ in false },
+            storeToMemory: { _, _ in },
+            storeToDisk: { request, wav, destination in
+                guard let d = destination else { return }
+                try? disk.store(novelID: d.novelID, chapterNumber: d.chapterNumber, key: request.key, data: wav, durationSeconds: 1,
+                                area: d.isPermanent ? .permanent : .temporary, expectedWriteGeneration: request.diskWriteGeneration)
+            }, onUnobservedError: { _, _ in })
+        let scheduler = VoicevoxSynthesisScheduler(engine: engine, storage: storage)
+        var queued = request("delayed")
+        queued.diskWriteGeneration = disk.writeGeneration
+        let queuedRequest = queued
+        let destination = fillDestination(isPermanent: true)
+        let task = Task { try await scheduler.resultForBackgroundFill(request: queuedRequest, destination: destination) }
+        await waitUntil { engine.synthesizedTexts.contains("delayed") }
+        XCTAssertTrue(engine.synthesizedTexts.contains("delayed"))
+        disk.removeAll()
+        task.cancel() // Native work may finish even after its caller is cancelled.
+        engine.openGate(text: "delayed")
+        _ = try? await task.value
+        await scheduler.waitUntilDrained()
+        XCTAssertEqual(disk.totalSummary().entryCount, 0)
+        XCTAssertEqual(disk.temporaryTotalSummary().entryCount, 0)
     }
 
     // MARK: - 二度合成しない(今回の不具合そのもの)
@@ -479,4 +511,334 @@ class VoicevoxSynthesisSchedulerTest: XCTestCase {
         XCTAssertEqual(engine.synthesizedTexts, ["new-producer", "fresh-prefetch"])
     }
 
+}
+
+// Investigation fixture: documents the existing gap, not a desired scheduler contract.
+private actor MixedEngineGapProbe: VoicevoxSynthesisEngine {
+    private let ownership = BufferedModelOwnership(automaticallyReleasesVoicevox: false) { _ in }
+    private var nativeKeys: [String] = []
+    func synthesizeBlock(text: String, styleId: UInt32) async throws -> Data { Data([7]) }
+    func synthesizeBlock(request: VoicevoxSynthesisScheduler.Request) async throws -> Data {
+        let engine: BufferedModelOwnership.Engine = request.styleId == IrodoriConfiguration.styleID ? .irodori : .voicevox
+        return try await ownership.withEngine(engine, allowsSwitch: request.allowsEngineSwitch) {
+            await self.record(request.key)
+        }
+    }
+    private func record(_ key: String) -> Data { nativeKeys.append(key); return Data([7]) }
+    func keys() -> [String] { nativeKeys }
+}
+
+extension VoicevoxSynthesisSchedulerTest {
+    func testMixedEngineSpeculationLeavesVoicevoxHoleUntilDemandInvestigation() async throws {
+        let engine = MixedEngineGapProbe(), stores = SchedulerFakeStores()
+        let queue = VoicevoxSynthesisScheduler(engine: engine, storage: stores.storage)
+        func item(_ text: String, _ style: UInt32) -> VoicevoxSynthesisScheduler.Request {
+            .init(key: VoicevoxDiskCacheStore.key(text: text, styleId: style, voiceIdentifier: "fixture"),
+                  text: text, styleId: style, voiceIdentifier: "fixture")
+        }
+        let first = item("Synthetic narration first.", IrodoriConfiguration.styleID)
+        let hole = item("Synthetic dialogue.", 21)
+        let later = item("Synthetic narration later.", IrodoriConfiguration.styleID)
+        _ = try await queue.resultForPlayback(request: first)
+        await queue.waitUntilDrained()
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 36, request: hole))
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 37, request: later))
+        await queue.waitUntilDrained()
+        XCTAssertNil(stores.memory[hole.key], "Other-engine prefetch is rejected before synthesis")
+        XCTAssertNil(stores.disk[hole.key])
+        XCTAssertNotNil(stores.memory[later.key], "Later current-engine audio can still complete, leaving a hole")
+        let before = await engine.keys()
+        XCTAssertEqual(before, [first.key, later.key])
+        for _ in 0..<2 {
+            do {
+                _ = try await queue.resultForBackgroundFill(request: hole,
+                    destination: .init(novelID: "mixed-gap-fixture", chapterNumber: 1, isPermanent: false))
+                XCTFail("Temporary fill unexpectedly switched model ownership")
+            } catch is CancellationError {
+                XCTAssertFalse(Task.isCancelled, "Policy rejection is not user/task cancellation")
+            }
+            await queue.waitUntilDrained()
+        }
+        XCTAssertNil(stores.memory[hole.key]); XCTAssertNotNil(stores.memory[later.key])
+        let audio = try await queue.resultForPlayback(request: hole)
+        await queue.waitUntilDrained()
+        // Demand audio is returned to its caller; only prefetch entries populate scheduler memory.
+        XCTAssertEqual(audio, Data([7]), "The same key returns audio once demand may switch engines")
+        let after = await engine.keys()
+        XCTAssertEqual(after, [first.key, later.key, hole.key])
+        print("[MixedGapFixture] prefetch_voicevox=cancelled later_irodori=ready temporary_fill_cancelled=2 task_cancelled=false demand_same_key=returned_audio")
+    }
+}
+
+private final class FrontierQueueReference: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: VoicevoxSynthesisScheduler?
+    func set(_ queue: VoicevoxSynthesisScheduler) { lock.lock(); value = queue; lock.unlock() }
+    func current(_ request: VoicevoxSynthesisScheduler.Request) -> Bool {
+        lock.lock(); let queue = value; lock.unlock()
+        return queue?.isCurrentRecoveryRequest(request) == true
+    }
+}
+
+private actor MixedFrontierProbe: VoicevoxSynthesisEngine {
+    let ownership: BufferedModelOwnership
+    let stores: SchedulerFakeStores
+    let reference: FrontierQueueReference
+    let keys: [String?]
+    var state = BufferedPlaybackFrontierState(foreground: true, playing: true, currentRequest: true, sessionMatches: true, chapterMatches: true, frontierMatches: true)
+    private var generated: [String] = []
+    private var active = 0
+    private var overlap = false
+    init(stores: SchedulerFakeStores, reference: FrontierQueueReference, keys: [String?], unload: @escaping @Sendable (BufferedModelOwnership.Engine) async throws -> Void = { _ in }) {
+        self.stores = stores; self.reference = reference; self.keys = keys
+        ownership = BufferedModelOwnership(automaticallyReleasesVoicevox: false, unload: unload)
+    }
+    func synthesizeBlock(text: String, styleId: UInt32) async throws -> Data { Data([7]) }
+    func synthesizeBlock(request: VoicevoxSynthesisScheduler.Request) async throws -> Data {
+        let target: BufferedModelOwnership.Engine = request.styleId == IrodoriConfiguration.styleID ? .irodori : .voicevox
+        return try await ownership.withEngine(target, allowsSwitch: request.allowsEngineSwitch,
+            authorizeSpeculation: { await self.eligible(request) }) {
+            await self.record(request.text)
+        }
+    }
+    private func eligible(_ request: VoicevoxSynthesisScheduler.Request) -> Bool {
+        guard let context = request.playbackContext else { return false }
+        var actual = state
+        actual.currentRequest = actual.currentRequest && reference.current(request)
+        actual.chapterMatches = actual.chapterMatches && context.novelID == "fixture" && context.chapterNumber == 1
+        actual.frontierMatches = BufferedPlaybackFrontierState.matchesFrontier(current: 0, target: context.blockIndex, key: request.key,
+            keyAt: { self.keys.indices.contains($0) ? self.keys[$0] : nil },
+            isAvailable: { self.stores.memory[$0] != nil || self.stores.disk[$0] != nil })
+        return actual.permitsHandoff
+    }
+    private func record(_ key: String) -> Data {
+        active += 1; if active > 1 { overlap = true }
+        generated.append(key); active -= 1
+        return Data([7])
+    }
+    func results() -> ([String], Bool) { (generated, overlap) }
+    func invalidate(_ field: Int) {
+        switch field {
+        case 0: state.foreground = false
+        case 1: state.playing = false
+        case 2: state.sessionMatches = false
+        case 3: state.chapterMatches = false
+        default: state.currentRequest = false
+        }
+    }
+}
+
+final class BufferedPlaybackFrontierTest: XCTestCase {
+    private func item(_ key: String, _ style: UInt32, _ index: Int) -> VoicevoxSynthesisScheduler.Request {
+        var request = VoicevoxSynthesisScheduler.Request(key: VoicevoxDiskCacheStore.key(text: key, styleId: style), text: key, styleId: style)
+        request.playbackContext = .init(novelID: "fixture", chapterNumber: 1, blockIndex: index)
+        return request
+    }
+    func testMixedFrontierCreatesNearVoicevoxBeforeLaterIrodoriAndReusesAudio() async throws {
+        let stores = SchedulerFakeStores(), reference = FrontierQueueReference()
+        let engine = MixedFrontierProbe(stores: stores, reference: reference, keys: [item("playing", IrodoriConfiguration.styleID, 0).key, item("voicevox", 21, 1).key, item("irodori", IrodoriConfiguration.styleID, 2).key, item("voicevox2", 2, 3).key])
+        let queue = VoicevoxSynthesisScheduler(engine: engine, storage: stores.storage); reference.set(queue)
+        _ = try await queue.resultForPlayback(request: item("playing", IrodoriConfiguration.styleID, 0))
+        let near = item("voicevox", 21, 1), later = item("irodori", IrodoriConfiguration.styleID, 2)
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 1, request: near))
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 2, request: later))
+        await queue.waitUntilDrained()
+        XCTAssertNotNil(stores.memory[near.key]); XCTAssertNotNil(stores.memory[later.key])
+        let audio = try await queue.resultForPlayback(request: near)
+        XCTAssertEqual(audio, Data([7]))
+        _ = try await queue.resultForBackgroundFill(request: item("voicevox2", 2, 3), destination: .init(novelID: "fixture", chapterNumber: 1, isPermanent: false))
+        await queue.waitUntilDrained()
+        let result = await engine.results()
+        XCTAssertEqual(result.0, ["playing", "voicevox", "irodori", "voicevox2"])
+        XCTAssertFalse(result.1)
+        XCTAssertNotNil(stores.disk[item("voicevox2", 2, 3).key])
+    }
+    func testStoppedBackgroundOldSessionAndChapterDoNotSwitchOrFillLaterHole() async throws {
+        for field in 0..<5 {
+            let stores = SchedulerFakeStores(), reference = FrontierQueueReference()
+            let engine = MixedFrontierProbe(stores: stores, reference: reference, keys: [item("playing", IrodoriConfiguration.styleID, 0).key, item("near", 21, 1).key, item("far", IrodoriConfiguration.styleID, 2).key])
+            let queue = VoicevoxSynthesisScheduler(engine: engine, storage: stores.storage); reference.set(queue)
+            _ = try await queue.resultForPlayback(request: item("playing", IrodoriConfiguration.styleID, 0))
+            await engine.invalidate(field)
+            XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 1, request: item("near", 21, 1)))
+            XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 2, request: item("far", IrodoriConfiguration.styleID, 2)))
+            await queue.waitUntilDrained()
+            let result = await engine.results(); XCTAssertEqual(result.0, ["playing"])
+            XCTAssertNil(stores.memory[item("near", 21, 1).key]); XCTAssertNil(stores.memory[item("far", IrodoriConfiguration.styleID, 2).key])
+        }
+    }
+    func testFrontierReadinessUsesFullKeySkipsSystemAndCannotLeapOverMissingBlock() {
+        let keys: [String?] = ["playing", nil, "full", "later", "full"]
+        func match(_ target: Int, _ key: String, _ ready: Set<String>) -> Bool {
+            BufferedPlaybackFrontierState.matchesFrontier(current: 0, target: target, key: key, keyAt: { keys[$0] }, isAvailable: { ready.contains($0) })
+        }
+        XCTAssertTrue(match(2, "full", []))
+        XCTAssertFalse(match(3, "later", []))
+        XCTAssertFalse(match(3, "later", ["partial-full"]))
+        XCTAssertTrue(match(3, "later", ["full"]))
+        XCTAssertFalse(match(4, "full", ["full", "later"]))
+    }
+    func testAllEligibilityConditionsAreRequired() {
+        for field in 0..<6 {
+            var state = BufferedPlaybackFrontierState(foreground: true, playing: true, currentRequest: true, sessionMatches: true, chapterMatches: true, frontierMatches: true)
+            XCTAssertTrue(state.permitsHandoff)
+            switch field {
+            case 0: state.foreground = false
+            case 1: state.playing = false
+            case 2: state.currentRequest = false
+            case 3: state.sessionMatches = false
+            case 4: state.chapterMatches = false
+            default: state.frontierMatches = false
+            }
+            XCTAssertFalse(state.permitsHandoff)
+        }
+    }
+    private actor Gate {
+        var entered = false
+        var continuation: CheckedContinuation<Void, Never>?
+        func wait() async { entered = true; await withCheckedContinuation { continuation = $0 } }
+        func open() { continuation?.resume(); continuation = nil }
+    }
+    private actor Eligibility {
+        var valid = true
+        var calls = 0
+        func check() -> Bool { calls += 1; return valid }
+        func invalidate() { valid = false }
+    }
+    func testStopDuringUnloadRejectsHandoffBeforeNewNativeStarts() async throws {
+        let gate = Gate(), eligibility = Eligibility()
+        let owner = BufferedModelOwnership { _ in await gate.wait() }
+        _ = try await owner.withEngine(.irodori) { 1 }
+        let handoff = Task {
+            try await owner.withEngine(.voicevox, allowsSwitch: false, authorizeSpeculation: { await eligibility.check() }) {
+                XCTFail("Stale handoff must not reach native"); return 2
+            }
+        }
+        while await !gate.entered { await Task.yield() }
+        await eligibility.invalidate(); await gate.open()
+        do { _ = try await handoff.value; XCTFail("Expected deferred stale handoff") } catch is BufferedSpeculationDeferred {}
+        let calls = await eligibility.calls; XCTAssertEqual(calls, 2)
+    }
+    func testSchedulerGenerationChangeDuringUnloadCannotStartOrPublishStaleAudio() async throws {
+        let stores = SchedulerFakeStores(), reference = FrontierQueueReference(), gate = Gate()
+        let playing = item("playing", IrodoriConfiguration.styleID, 0), near = item("near", 21, 1)
+        let engine = MixedFrontierProbe(stores: stores, reference: reference, keys: [playing.key, near.key], unload: { _ in await gate.wait() })
+        let queue = VoicevoxSynthesisScheduler(engine: engine, storage: stores.storage); reference.set(queue)
+        _ = try await queue.resultForPlayback(request: playing)
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 1, request: near))
+        while await !gate.entered { await Task.yield() }
+        queue.cancelPendingPrefetch()
+        await gate.open(); await queue.waitUntilDrained()
+        let result = await engine.results(); XCTAssertEqual(result.0, ["playing"])
+        XCTAssertNil(stores.memory[near.key]); XCTAssertNil(stores.disk[near.key])
+    }
+    func testStateIsValidatedAfterWaitingForAnotherNativeLease() async throws {
+        let gate = Gate(), eligibility = Eligibility(), owner = BufferedModelOwnership { _ in }
+        let first = Task { try await owner.withEngine(.irodori) { await gate.wait(); return 1 } }
+        while await !gate.entered { await Task.yield() }
+        let waiting = Task {
+            try await owner.withEngine(.voicevox, allowsSwitch: false, authorizeSpeculation: { await eligibility.check() }) {
+                XCTFail("Stopped playback cannot switch after lease wait"); return 2
+            }
+        }
+        await eligibility.invalidate(); await gate.open(); _ = try await first.value
+        do { _ = try await waiting.value; XCTFail("Expected deferred") } catch is BufferedSpeculationDeferred {}
+    }
+    func testCancelledLeaseWaitCannotSwitch() async throws {
+        let gate = Gate(), owner = BufferedModelOwnership { _ in }
+        let first = Task { try await owner.withEngine(.irodori) { await gate.wait(); return 1 } }
+        while await !gate.entered { await Task.yield() }
+        let waiting = Task {
+            try await owner.withEngine(.voicevox, allowsSwitch: false, authorizeSpeculation: { XCTFail("Cancelled before validation"); return true }) {
+                XCTFail("Cancelled handoff reached native"); return 2
+            }
+        }
+        waiting.cancel(); await gate.open(); _ = try await first.value
+        do { _ = try await waiting.value; XCTFail("Expected cancellation") } catch is CancellationError {}
+    }
+}
+
+extension BufferedPlaybackFrontierTest {
+    private actor DeferredDemandProbe: VoicevoxSynthesisEngine {
+        var calls = 0
+        var entered = false
+        var continuation: CheckedContinuation<Void, Never>?
+        let alwaysDefer: Bool
+        init(alwaysDefer: Bool = false) { self.alwaysDefer = alwaysDefer }
+        func synthesizeBlock(text: String, styleId: UInt32) async throws -> Data {
+            calls += 1
+            if alwaysDefer { throw BufferedSpeculationDeferred() }
+            if calls == 1 {
+                entered = true
+                await withCheckedContinuation { continuation = $0 }
+                throw BufferedSpeculationDeferred()
+            }
+            return Data([8])
+        }
+        func open() { continuation?.resume(); continuation = nil }
+    }
+    func testDemandDeferralRetriesAtMostOnce() async throws {
+        let engine = DeferredDemandProbe(alwaysDefer: true), stores = SchedulerFakeStores()
+        let queue = VoicevoxSynthesisScheduler(engine: engine, storage: stores.storage)
+        do { _ = try await queue.resultForPlayback(request: .init(key: "demand", text: "demand", styleId: 21)); XCTFail("Expected final deferral") }
+        catch is BufferedSpeculationDeferred {}
+        await queue.waitUntilDrained()
+        let calls = await engine.calls; XCTAssertEqual(calls, 2)
+    }
+    func testOldDemandCannotRetryAfterStopButFreshDemandCanResume() async throws {
+        let engine = DeferredDemandProbe(), stores = SchedulerFakeStores()
+        let queue = VoicevoxSynthesisScheduler(engine: engine, storage: stores.storage)
+        let request = VoicevoxSynthesisScheduler.Request(key: "demand", text: "demand", styleId: 21)
+        let old = Task { try await queue.resultForPlayback(request: request) }
+        while await !engine.entered { await Task.yield() }
+        queue.cancelPendingPrefetch()
+        await engine.open()
+        do { _ = try await old.value; XCTFail("Stopped demand must not retry") } catch is CancellationError {}
+        await queue.waitUntilDrained()
+        let before = await engine.calls; XCTAssertEqual(before, 1)
+        let audio = try await queue.resultForPlayback(request: request)
+        XCTAssertEqual(audio, Data([8]))
+        let after = await engine.calls; XCTAssertEqual(after, 2)
+    }
+}
+
+
+extension BufferedPlaybackFrontierTest {
+    @MainActor func testMixedQueueReadinessDrivesActualReaderOverlay() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let disk = VoicevoxDiskCacheStore(rootDirectory: root), memory = VoicevoxWavCache(entryCapacity: 4, totalByteLimit: 100)
+        let stores = SchedulerFakeStores(), reference = FrontierQueueReference(), base = stores.storage
+        let playing = item("playing", IrodoriConfiguration.styleID, 0)
+        let near = item("voicevox", 21, 1), later = item("irodori", IrodoriConfiguration.styleID, 2)
+        let storage = VoicevoxSynthesisScheduler.Storage(peekMemory: base.peekMemory, peekDisk: base.peekDisk, isOnDisk: base.isOnDisk,
+            storeToMemory: { request, data in base.storeToMemory(request, data); memory.store(key: request.key, data: data) },
+            storeToDisk: { request, data, destination in
+                base.storeToDisk(request, data, destination)
+                try? disk.store(novelID: "fixture", chapterNumber: 1, key: request.key, data: data, durationSeconds: 1, area: .temporary)
+            }, onUnobservedError: base.onUnobservedError)
+        let engine = MixedFrontierProbe(stores: stores, reference: reference, keys: [playing.key, near.key, later.key])
+        let queue = VoicevoxSynthesisScheduler(engine: engine, storage: storage); reference.set(queue)
+        let view = UITextView(); view.text = "ABC"; view.selectedRange = NSRange(location: 1, length: 1)
+        let overlay = ReaderAudioColorOverlay(textView: view, availability: { keys, novel, chapter in
+            memory.availableKeys(among: keys).union(disk.availableKeys(novelID: novel, chapterNumber: chapter, among: keys))
+        })
+        let segments = [playing, near, later].enumerated().map { index, request in
+            ReaderAudioColorSegment(range: NSRange(location: index, length: 1), speech: request.text,
+                engine: request.styleId == IrodoriConfiguration.styleID ? "IRODORI" : "VOICEVOX", voice: "fixture", speakerKey: request.key, key: request.key)
+        }
+        overlay.configure(text: view.text, novelID: "fixture", chapter: 1, segments: segments); overlay.setEnabled(true)
+        for _ in 0..<100 { if overlay.snapshotCount > 0 { break }; try await Task.sleep(nanoseconds: 10_000_000) }
+        XCTAssertNil(view.textStorage.attribute(.backgroundColor, at: 1, effectiveRange: nil))
+        _ = try await queue.resultForPlayback(request: playing)
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 1, request: near)); XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 2, request: later))
+        await queue.waitUntilDrained()
+        let count = overlay.snapshotCount; overlay.refresh()
+        for _ in 0..<100 { if overlay.snapshotCount > count { break }; try await Task.sleep(nanoseconds: 10_000_000) }
+        for index in [1, 2] { XCTAssertNotNil(view.textStorage.attribute(.backgroundColor, at: index, effectiveRange: nil)) }
+        XCTAssertEqual(view.selectedRange, NSRange(location: 1, length: 1))
+        let generated = await engine.results(); XCTAssertEqual(generated.0, ["playing", "voicevox", "irodori"])
+        overlay.setEnabled(false)
+        XCTAssertNil(view.textStorage.attribute(.backgroundColor, at: 1, effectiveRange: nil))
+    }
 }

@@ -86,7 +86,7 @@ class SpeechSectionConfigsViewController: FormViewController, MultipleNovelIDSel
         let name = speechSectionConfig.name
         let startText = speechSectionConfig.startText
         let endText = speechSectionConfig.endText
-        let speakerName = speechSectionConfig.speakerWith(realm: realm)?.name
+        let speakerName = speechSectionConfig.speakerWith(realm: realm)?.markedDisplayTitle(standardID:RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerID)
         DispatchQueue.main.async {
             guard let row = self.form.rowBy(tag: "TitleLabelRow-\(name)") as? LabelRow else {
                 return
@@ -103,7 +103,7 @@ class SpeechSectionConfigsViewController: FormViewController, MultipleNovelIDSel
         let name = speechSectionConfig.name
         var speakerName = NSLocalizedString("SpeechSectionConfigsViewController_SpeakerUnknown", comment: "不明")
         if let speaker = speechSectionConfig.speakerWith(realm: realm) {
-            speakerName = speaker.name
+            speakerName = speaker.markedDisplayTitle(standardID:RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerID)
         }
         self.targetNovelIDSetMap[name] = Set<String>()
         for novelID in speechSectionConfig.targetNovelIDArray {
@@ -210,13 +210,16 @@ class SpeechSectionConfigsViewController: FormViewController, MultipleNovelIDSel
         speakerRow.cancelTitle = NSLocalizedString("Cancel_button", comment: "Cancel")
         #endif
         speakerRow.title = NSLocalizedString("SpeechSectionConfigsViewController_SpeakerAlertRowTitle", comment: "話者")
+        speakerRow.cellUpdate {cell,_ in cell.accessibilityIdentifier="SectionSpeaker-"+name}
         speakerRow.hidden = Condition.function(["TitleLabelRow-\(name)"], { (form) -> Bool in
             return self.hideCache[name] ?? true
         })
         speakerRow.selectorTitle = NSLocalizedString("SpeechSectionConfigsViewController_SpeakerSelectorTitle", comment: "話者を選択してください")
         RealmUtil.RealmBlock { (realm) -> Void in
             guard let speakerSettingArray = RealmSpeakerSetting.GetAllObjectsWith(realm: realm)?.sorted(byKeyPath: "createdDate", ascending: true) else { return }
-            speakerRow.options = speakerSettingArray.map({$0.name})
+            let labels=RealmSpeakerSetting.selectionLabels(realm:realm)
+                    speakerRow.options = speakerSettingArray.sorted(by:RealmSpeakerSetting.displayPrecedes).map({$0.name})
+                    speakerRow.displayValueFor = { id in id.flatMap {labels[$0]} ?? NSLocalizedString("IrodoriL10n_Not_set", value: "Not set", comment: "Irodori and AI interface") }
         }
         speakerRow.value = speechSectionConfig.speakerWith(realm: realm)?.name ?? NSLocalizedString("SpeechSectionConfigsViewController_SpeakerUnknown", comment: "不明")
         speakerRow.onChange({ (row) in

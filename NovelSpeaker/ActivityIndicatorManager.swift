@@ -54,8 +54,7 @@ private final class SceneIndicatorHost: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false; accessibilityElementsHidden = true
-        // UIKit can append presentation containers after this host. Keep the
-        // noninteractive indicator above them without taking window ownership.
+        // Presentations can add containers after this view without changing layout.
         layer.zPosition = 1
         autoresizingMask = [.flexibleWidth, .flexibleHeight]
         indicator.tintColor = .label; addSubview(indicator)
@@ -142,13 +141,16 @@ class ActivityIndicatorManager {
         return enableIDSet.contains(id)
     }
 
-    #if DEBUG && targetEnvironment(simulator)
-    static var activeCount: Int {
-        lock.lock(); defer { lock.unlock() }
-        return enableIDSet.count
+    // Each actual native call owns a token; ending one call cannot hide another job.
+    static func withSynthesis<T>(_ operation: () throws -> T) rethrows -> T {
+        let id = "synthesis:" + UUID().uuidString
+        enable(id: id); defer { disable(id: id) }
+        return try operation()
     }
-    #endif
-
+    static var synthesisCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return enableIDSet.filter { $0.hasPrefix("synthesis:") }.count
+    }
 }
 
 #if DEBUG && targetEnvironment(simulator)
@@ -206,12 +208,7 @@ final class ActivityIndicatorVisualFixture: UIViewController {
     private func start(_ key: String) {
         guard gates[key] == nil else { return }
         let gate = DispatchSemaphore(value: 0); gates[key] = gate
-        DispatchQueue.global().async {
-            let id = "indicator-fixture:" + UUID().uuidString
-            ActivityIndicatorManager.enable(id: id)
-            defer { ActivityIndicatorManager.disable(id: id) }
-            _ = gate.wait(timeout: .now() + 60)
-        }
+        DispatchQueue.global().async { ActivityIndicatorManager.withSynthesis { _ = gate.wait(timeout: .now() + 60) } }
     }
     static func visualState() -> String {
         func count(_ view: UIView) -> Int { (view is FTLinearActivityIndicator && !view.isHidden && view.alpha > 0 ? 1 : 0) + view.subviews.reduce(0) { $0 + count($1) } }
@@ -230,7 +227,7 @@ final class ActivityIndicatorVisualFixture: UIViewController {
             return own + view.subviews.flatMap { frames($0) }
         }
         let indicatorFrames = window.map { frames($0) } ?? []
-        return "indicatorWindowFrames=\(indicatorFrames) active=\(ActivityIndicatorManager.activeCount) sceneViews=\(sceneViews) orphanViews=\(orphanViews) drawnViews=\(drawnViews) bounds=\(window?.bounds ?? .zero) safe=\(window?.safeAreaInsets ?? .zero) status=\(statusFrame)"
+        return "indicatorWindowFrames=\(indicatorFrames) active=\(ActivityIndicatorManager.synthesisCount) sceneViews=\(sceneViews) orphanViews=\(orphanViews) drawnViews=\(drawnViews) bounds=\(window?.bounds ?? .zero) safe=\(window?.safeAreaInsets ?? .zero) status=\(statusFrame)"
     }
     private func updateState() { status.text = Self.visualState() }
     deinit { timer?.invalidate(); for gate in gates.values { gate.signal() } }

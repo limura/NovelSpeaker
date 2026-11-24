@@ -13,6 +13,23 @@
 
 import Foundation
 
+/// Production uses the original defaults. Explicit simulator fixtures have their own suite.
+enum PreGeneratedAudioPreferences {
+    static var fixtureToken: String? {
+        #if DEBUG && targetEnvironment(simulator)
+        let args = ProcessInfo.processInfo.arguments
+        if args.contains("-IrodoriVoiceRegistrationUITesting"), let index = args.firstIndex(of: "-PreGeneratedAudioSettingsTesting"), args.indices.contains(index + 1), let token = UUID(uuidString: args[index + 1]) {
+            return token.uuidString
+        }
+        #endif
+        return nil
+    }
+    static var defaults: UserDefaults {
+        if let token = fixtureToken { return UserDefaults(suiteName: "PreGeneratedAudioUITest-" + token)! }
+        return .standard
+    }
+}
+
 enum VoicevoxCacheLimits {
 
     // MARK: - キャッシュ全体の上限
@@ -23,12 +40,12 @@ enum VoicevoxCacheLimits {
 
     static var maximumTotalMegabytes: Int {
         get {
-            guard let stored = UserDefaults.standard.object(forKey: maximumTotalMegabytesUserDefaultsKey) as? Int else {
+            guard let stored = PreGeneratedAudioPreferences.defaults.object(forKey: maximumTotalMegabytesUserDefaultsKey) as? Int else {
                 return defaultMaximumTotalMegabytes
             }
             return max(0, stored)
         }
-        set { UserDefaults.standard.set(max(0, newValue), forKey: maximumTotalMegabytesUserDefaultsKey) }
+        set { PreGeneratedAudioPreferences.defaults.set(max(0, newValue), forKey: maximumTotalMegabytesUserDefaultsKey) }
     }
 
     static var maximumTotalBytes: Int64 {
@@ -42,12 +59,12 @@ enum VoicevoxCacheLimits {
 
     static var minimumFreeMegabytes: Int {
         get {
-            guard let stored = UserDefaults.standard.object(forKey: minimumFreeMegabytesUserDefaultsKey) as? Int else {
+            guard let stored = PreGeneratedAudioPreferences.defaults.object(forKey: minimumFreeMegabytesUserDefaultsKey) as? Int else {
                 return defaultMinimumFreeMegabytes
             }
             return max(0, stored)
         }
-        set { UserDefaults.standard.set(max(0, newValue), forKey: minimumFreeMegabytesUserDefaultsKey) }
+        set { PreGeneratedAudioPreferences.defaults.set(max(0, newValue), forKey: minimumFreeMegabytesUserDefaultsKey) }
     }
 
     static var minimumFreeBytes: Int64 {
@@ -66,12 +83,12 @@ enum VoicevoxCacheLimits {
 
     static var storesWhilePlaying: Bool {
         get {
-            guard let stored = UserDefaults.standard.object(forKey: storesWhilePlayingUserDefaultsKey) as? Bool else {
+            guard let stored = PreGeneratedAudioPreferences.defaults.object(forKey: storesWhilePlayingUserDefaultsKey) as? Bool else {
                 return defaultStoresWhilePlaying
             }
             return stored
         }
-        set { UserDefaults.standard.set(newValue, forKey: storesWhilePlayingUserDefaultsKey) }
+        set { PreGeneratedAudioPreferences.defaults.set(newValue, forKey: storesWhilePlayingUserDefaultsKey) }
     }
 
     // MARK: - 判定

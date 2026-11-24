@@ -11,11 +11,13 @@ import UIKit
 final class AppLaunchCoordinator: NSObject {
     @objc(runPreflight)
     static func runPreflight() -> Bool {
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return DeveloperAuthoredProfile.localOnly }
+        #endif
         #if DEBUG && targetEnvironment(simulator)
-        if ActivityIndicatorManager.isVisualUITesting {
-            NovelSpeakerUtility.supportRotationMask = .all
-            return true
-        }
+        if ProcessInfo.processInfo.arguments.contains("-ReaderAudioColorsResetFixture") { UserDefaults.standard.removeObject(forKey: ReaderAudioColorPreference.key) }
+        if ActivityIndicatorManager.isVisualUITesting { NovelSpeakerUtility.supportRotationMask = .all; return true }
+        if IrodoriVoiceRegistrationUITestFixture.enabled { return true }
         #endif
         if ManualDialogueUITestFixture.enabled { return true }
         #if DEBUG
@@ -35,12 +37,14 @@ final class AppLaunchCoordinator: NSObject {
         return true
     }
 
+    @MainActor
     @objc(createInitialRootViewController)
     static func createInitialRootViewController() -> UIViewController {
         #if DEBUG && targetEnvironment(simulator)
-        if ActivityIndicatorManager.isVisualUITesting {
-            return UINavigationController(rootViewController: ActivityIndicatorVisualFixture())
-        }
+        if ActivityIndicatorManager.isVisualUITesting { return UINavigationController(rootViewController: ActivityIndicatorVisualFixture()) }
+        if IrodoriVoiceRegistrationUITestFixture.enabled, #available(iOS 16, *) { return IrodoriVoiceRegistrationUITestFixture.root() }
+        if ManualDialogueUITestFixture.enabled, #available(iOS 16, *), ProcessInfo.processInfo.arguments.contains("-AIAnalysisTesting") { return AIAnalysisUIFixture.root() }
+        if ManualDialogueUITestFixture.enabled, #available(iOS 16, *), ProcessInfo.processInfo.arguments.contains("-AIConnectionTesting") { return AIConnectionUIFixture.root() }
         if ManualDialogueUITestFixture.enabled { return ManualDialogueUITestFixture.root() }
         #endif
         let context = AppLaunchContextBuilder.build()
@@ -49,10 +53,11 @@ final class AppLaunchCoordinator: NSObject {
 
     @objc(runPostLaunchWithRootViewController:)
     static func runPostLaunch(rootViewController: UIViewController) {
-        if ActivityIndicatorManager.isVisualUITesting {
-            ActivityIndicatorManager.configureDisplay()
-            return
-        }
+        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
+        if DeveloperAuthoredProfile.selectedBundle { return }
+        #endif
+        if ActivityIndicatorManager.isVisualUITesting { ActivityIndicatorManager.configureDisplay(); return }
+        if IrodoriConfiguration.isRegistrationUITesting { return }
         if ManualDialogueUITestFixture.enabled { return }
         NiftyUtility.RegisterToplevelViewController(viewController: rootViewController)
         NovelSpeakerUtility.RemoveInvalidKeyDataFromCookieStorage(storage: HTTPCookieStorage.shared)
@@ -64,7 +69,6 @@ final class AppLaunchCoordinator: NSObject {
         NiftyUtility.StartiCloudDataVersionChecker()
         NovelSpeakerUtility.CleanBackupFolder()
         ImportFromWebPageViewController.ClearDownloadTemporaryDirectory()
-        NovelSpeakerUtility.SetInitialAvailableMemory()
         // 読み替えの「適用する音声合成」を一度だけ書き込む。
         // 読み上げの組み立てより先に済ませておく(組み立て側の照合を減らすのが目的なので)。
         NovelSpeakerUtility.MigrateSpeechModEngineTypesIfNeeded()
@@ -73,6 +77,12 @@ final class AppLaunchCoordinator: NSObject {
         applyReadingPositionBreadcrumbIfNeeded()
         NovelSpeakerUtility.StartPrivacyTrackingBlockRuleListRefreshTimerIfNeeded()
         WatchSessionCoordinator.shared.start()
+        #if !targetEnvironment(macCatalyst)
+        if !NiftyUtility.isTesting() {
+            IrodoriVoiceAssetStore.shared.startObserving()
+            Task.detached(priority: .utility) { try? IrodoriVoiceAssetStore.shared.prepareModel() }
+        }
+        #endif
         PhoneWidgetDataUpdater.startObserving()
         PhoneWidgetDataUpdater.update()
         // バックグラウンド再生時の CPU 上限(60秒平均80%)超過によるプロセス強制終了を避けるため、

@@ -1,52 +1,12 @@
-//
-//  VoicevoxSettingsViewController.swift
-//  NovelSpeaker
-//
-//  VOICEVOX まわりの設定の入口をここに集める。
-//
-//  これまでは「作成済みのVOICEVOX音声」「VOICEVOXの音声モデル」「貯金の下限」が
-//  設定画面の別々の場所にあり、しかも下限はデバッグ欄に紛れていた。
-//  数が増えて探せなくなっていたので、1段掘って束ねる。
-//
-//  ここに置くのは**入口と、どこにも属さない小さな設定**だけにする。
-//  容量の上限のような「その画面を見ながら決める設定」は、
-//  その画面(作成済みのVOICEVOX音声)に置いたままにする。
-//  設定だけをここに集めると、今の使用量を見ないまま数字を決める事になる。
-//
-
 import UIKit
 import Eureka
 
 #if !os(watchOS)
 class VoicevoxSettingsViewController: FormViewController {
 
-    /// 「貯金の下限」の選択肢(分)。0 は「続けない」。
-    /// ステッパーだと桁の大きい値まで押し続ける事になり、
-    /// 文字も重なるので、選ぶ形にしてある。
-    private static let keepGeneratingChoices = [0, 5, 15, 30, 60, 120, 180]
-
-    /// 「聴いた所を残しておく時間」の選択肢(分)。0 は「残さない」。
-    private static let keepBehindChoices = [0, 5, 10, 20, 30, 60]
-
-    private static func keepGeneratingText(minutes: Int) -> String {
-        return durationText(minutes: minutes,
-                            zeroText: NSLocalizedString("VoicevoxSettings_KeepGeneratingNever", comment: "続けない"))
-    }
-
-    private static func keepBehindText(minutes: Int) -> String {
-        return durationText(minutes: minutes,
-                            zeroText: NSLocalizedString("VoicevoxSettings_KeepBehindNever", comment: "残さない"))
-    }
-
-    private static func durationText(minutes: Int, zeroText: String) -> String {
-        if minutes <= 0 { return zeroText }
-        if minutes >= 60 && minutes % 60 == 0 { return String(format: NSLocalizedString("VoicevoxSettings_HoursFormat", comment: "%d時間"), minutes / 60) }
-        return String(format: NSLocalizedString("VoicevoxSettings_MinutesFormat", comment: "%d分"), minutes)
-    }
-
     override func viewDidLoad() {
         super.viewDidLoad()
-        title = "VOICEVOX"
+        title = NSLocalizedString("SettingsViewController_VoicevoxSettingsRowTitle", comment: "")
         createForm()
     }
 
@@ -54,7 +14,6 @@ class VoicevoxSettingsViewController: FormViewController {
         super.viewWillAppear(animated)
         // 音声モデルを取得・削除して戻ってきた時に、件数の表示を合わせる。
         updateVoiceModelSummary()
-        updateTemporarySummary()
     }
 
     private func createForm() {
@@ -88,6 +47,137 @@ class VoicevoxSettingsViewController: FormViewController {
             VoicevoxVoiceModelDownloader.allowsCellularAccess = row.value ?? false
         })
 
+        form +++ Section(header: NSLocalizedString("PreGeneratedAudio_Title", comment: ""), footer: NSLocalizedString("PreGeneratedAudio_Scope", comment: ""))
+        <<< ButtonRow() {
+            $0.title = NSLocalizedString("PreGeneratedAudio_Settings", comment: "")
+        }.onCellSelection({ [weak self] _, _ in
+            self?.navigationController?.pushViewController(PreGeneratedAudioSettingsViewController(), animated: true)
+        })
+
+        form +++ Section(footer: NSLocalizedString("VoicevoxSettings_CreditSectionFooter", comment: "作った音声を公開する場合はクレジット表記が必要です。"))
+        <<< ButtonRow() {
+            $0.title = NSLocalizedString("VoicevoxSettings_CreditRowTitle", comment: "クレジット表記")
+            $0.cell.textLabel?.numberOfLines = 0
+            $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: {
+                return VoicevoxCreditViewController()
+            }), onDismiss: nil)
+        }.cellUpdate({ (cell, _) in
+            cell.textLabel?.textAlignment = .left
+            cell.accessoryType = .disclosureIndicator
+            cell.editingAccessoryType = cell.accessoryType
+            cell.textLabel?.textColor = nil
+        })
+
+        updateVoiceModelSummary()
+    }
+
+    /// 音声モデルの行に「何件・何MB」を出す。
+    private func updateVoiceModelSummary() {
+        guard let row = form.rowBy(tag: "VoicevoxVoiceModelRow") as? LabelRow else { return }
+        let formats = VoicevoxVoiceModelCatalogLoader.readableVvmFormatVersions
+        let store = VoicevoxVoiceModelStore.shared
+        let count = store.storedModelIDs(readableFormats: formats).count
+        let bytes = store.totalBytes(readableFormats: formats)
+        row.value = count == 0
+            ? NSLocalizedString("VoicevoxSettings_NoVoiceModelValue", comment: "0件")
+            : String(format: NSLocalizedString("VoicevoxSettings_VoiceModelCountFormat", comment: "%1$d件 %2$@"), count, VoicevoxVoiceModelManageListBuilder.megabytesText(bytes))
+        row.updateCell()
+    }
+}
+
+/// VOICEVOXとIrodori-TTSが共用する既存の保存設定。キーと保存先は維持する。
+class PreGeneratedAudioSettingsViewController: FormViewController {
+    /// 「貯金の下限」の選択肢(分)。0 は「続けない」。
+    /// ステッパーだと桁の大きい値まで押し続ける事になり、
+    /// 文字も重なるので、選ぶ形にしてある。
+    private static let keepGeneratingChoices = [0, 5, 15, 30, 60, 120, 180]
+
+    /// 「聴いた所を残しておく時間」の選択肢(分)。0 は「残さない」。
+    private static let keepBehindChoices = [0, 5, 10, 20, 30, 60]
+
+    private static func keepGeneratingText(minutes: Int) -> String {
+        return durationText(minutes: minutes,
+                            zeroText: NSLocalizedString("VoicevoxSettings_KeepGeneratingNever", comment: "続けない"))
+    }
+
+    private static func keepBehindText(minutes: Int) -> String {
+        return durationText(minutes: minutes,
+                            zeroText: NSLocalizedString("VoicevoxSettings_KeepBehindNever", comment: "残さない"))
+    }
+
+    private static func durationText(minutes: Int, zeroText: String) -> String {
+        if minutes <= 0 { return zeroText }
+        if minutes >= 60 && minutes % 60 == 0 { return String(format: NSLocalizedString("VoicevoxSettings_HoursFormat", comment: "%d時間"), minutes / 60) }
+        return String(format: NSLocalizedString("VoicevoxSettings_MinutesFormat", comment: "%d分"), minutes)
+    }
+
+    /// 容量の選択肢(MB)。
+    /// StepperRow だと題目と数値が同じ行で重なって読めなくなったので、選択式にする
+    ///(0.5GB刻みで64GBまで押し続ける、という操作もつらい)。
+    ///
+    /// 上限は 512GB まで用意する。音声1時間ぶんで約15MBなので 512GB は3万時間以上に相当し、
+    /// 「足りない」と言われる事はまず無いはず。
+    /// 空き容量の下限は 4TB まで。Catalyst で Mac 上で動く時は
+    /// 桁違いのストレージが見えるため。
+    private static let totalLimitChoices: [Int] = [
+        0, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288,
+    ]
+    private static let freeSpaceChoices: [Int] = [
+        0, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576, 2097152, 4194304,
+    ]
+
+    private static func capacityText(megabytes: Int, zeroText: String) -> String {
+        if megabytes <= 0 { return zeroText }
+        if megabytes >= 1024 * 1024 {
+            let terabytes = Double(megabytes) / 1024 / 1024
+            return terabytes == terabytes.rounded() ? "\(Int(terabytes))TB" : String(format: "%.1fTB", terabytes)
+        }
+        if megabytes >= 1024 {
+            let gigabytes = Double(megabytes) / 1024
+            return gigabytes == gigabytes.rounded() ? "\(Int(gigabytes))GB" : String(format: "%.1fGB", gigabytes)
+        }
+        return "\(megabytes)MB"
+    }
+
+    private func limitSection() -> Section {
+        let unlimitedText = NSLocalizedString("VoicevoxCacheManage_Unlimited", comment: "無制限")
+        let doNotStopText = NSLocalizedString("VoicevoxCacheManage_DoNotStop", comment: "止めない")
+        let section = Section(NSLocalizedString("VoicevoxCacheManage_LimitSectionTitle", comment: "使ってよい容量"))
+        section <<< PickerInputRow<String>() {
+            $0.title = NSLocalizedString("VoicevoxCacheManage_TotalLimitRowTitle", comment: "音声の合計の上限")
+            $0.options = Self.totalLimitChoices.map { Self.capacityText(megabytes: $0, zeroText: unlimitedText) }
+            $0.value = Self.capacityText(megabytes: VoicevoxCacheLimits.maximumTotalMegabytes, zeroText: unlimitedText)
+            $0.cell.textLabel?.numberOfLines = 0
+        }.onChange({ row in
+            guard let value = row.value,
+                  let megabytes = Self.totalLimitChoices.first(where: { Self.capacityText(megabytes: $0, zeroText: unlimitedText) == value }) else { return }
+            VoicevoxCacheLimits.maximumTotalMegabytes = megabytes
+        })
+        section <<< PickerInputRow<String>() {
+            $0.title = NSLocalizedString("VoicevoxCacheManage_FreeSpaceLimitRowTitle", comment: "空き容量がこれを切ったら止める")
+            $0.options = Self.freeSpaceChoices.map { Self.capacityText(megabytes: $0, zeroText: doNotStopText) }
+            $0.value = Self.capacityText(megabytes: VoicevoxCacheLimits.minimumFreeMegabytes, zeroText: doNotStopText)
+            $0.cell.textLabel?.numberOfLines = 0
+        }.onChange({ row in
+            guard let value = row.value,
+                  let megabytes = Self.freeSpaceChoices.first(where: { Self.capacityText(megabytes: $0, zeroText: doNotStopText) == value }) else { return }
+            VoicevoxCacheLimits.minimumFreeMegabytes = megabytes
+        })
+        section <<< SwitchRow() {
+            $0.title = NSLocalizedString("VoicevoxCacheManage_StoresWhilePlayingRowTitle", comment: "読み上げ中に合成した分も貯める")
+            $0.value = VoicevoxCacheLimits.storesWhilePlaying
+            $0.cell.textLabel?.numberOfLines = 0
+        }.onChange({ row in
+            VoicevoxCacheLimits.storesWhilePlaying = row.value ?? true
+        })
+        return section
+    }
+
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        title = NSLocalizedString("PreGeneratedAudio_Settings", comment: "")
+        form +++ Section(footer: NSLocalizedString("PreGeneratedAudio_Scope", comment: "共通の対象"))
         form +++ Section(NSLocalizedString("VoicevoxSettings_GeneratedAudioSectionTitle", comment: "事前生成音声"))
         <<< ButtonRow() {
             $0.title = NSLocalizedString("VoicevoxSettings_CacheManageRowTitle", comment: "事前生成音声の確認と削除")
@@ -145,24 +235,14 @@ class VoicevoxSettingsViewController: FormViewController {
             $0.cell.textLabel?.numberOfLines = 0
         }
 
-        form +++ Section(footer: NSLocalizedString("VoicevoxSettings_CreditSectionFooter", comment: "作った音声を公開する場合はクレジット表記が必要です。"))
-        <<< ButtonRow() {
-            $0.title = NSLocalizedString("VoicevoxSettings_CreditRowTitle", comment: "クレジット表記")
-            $0.cell.textLabel?.numberOfLines = 0
-            $0.presentationMode = .show(controllerProvider: ControllerProvider.callback(builder: {
-                return VoicevoxCreditViewController()
-            }), onDismiss: nil)
-        }.cellUpdate({ (cell, _) in
-            cell.textLabel?.textAlignment = .left
-            cell.accessoryType = .disclosureIndicator
-            cell.editingAccessoryType = cell.accessoryType
-            cell.textLabel?.textColor = nil
-        })
 
-        updateVoiceModelSummary()
+        form +++ limitSection()
         updateTemporarySummary()
     }
-
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateTemporarySummary()
+    }
     /// 一時分の容量。断りなく使っている物なので、量が見えている事が大事。
     private func updateTemporarySummary() {
         guard let row = form.rowBy(tag: "VoicevoxTemporaryRow") as? LabelRow else { return }
@@ -171,17 +251,5 @@ class VoicevoxSettingsViewController: FormViewController {
         row.updateCell()
     }
 
-    /// 音声モデルの行に「何件・何MB」を出す。
-    private func updateVoiceModelSummary() {
-        guard let row = form.rowBy(tag: "VoicevoxVoiceModelRow") as? LabelRow else { return }
-        let formats = VoicevoxVoiceModelCatalogLoader.readableVvmFormatVersions
-        let store = VoicevoxVoiceModelStore.shared
-        let count = store.storedModelIDs(readableFormats: formats).count
-        let bytes = store.totalBytes(readableFormats: formats)
-        row.value = count == 0
-            ? NSLocalizedString("VoicevoxSettings_NoVoiceModelValue", comment: "0件")
-            : String(format: NSLocalizedString("VoicevoxSettings_VoiceModelCountFormat", comment: "%1$d件 %2$@"), count, VoicevoxVoiceModelManageListBuilder.megabytesText(bytes))
-        row.updateCell()
-    }
 }
 #endif

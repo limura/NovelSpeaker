@@ -22,6 +22,9 @@ class AnnounceSpeaker : SpeakRangeDelegate {
     let speaker = Speaker()
     var handler:(()->Void)? = nil
     var isWillSpeakRangeCalled:Bool = false
+    #if DEBUG && targetEnvironment(simulator)
+    var startForTesting: ((String) -> Void)?
+    #endif
     
     init() {
         speaker.delegate = self
@@ -54,6 +57,9 @@ class AnnounceSpeaker : SpeakRangeDelegate {
         }
         self.handler = completion
         isWillSpeakRangeCalled = false
+        #if DEBUG && targetEnvironment(simulator)
+        if let startForTesting { startForTesting(text); return }
+        #endif
         if speaker.isSpeaking() {
             speaker.Stop()
         }
@@ -67,11 +73,24 @@ class AnnounceSpeaker : SpeakRangeDelegate {
     }
 }
 
+struct IrodoriExhaustionAnnouncementState {
+    private(set) var generation = 0
+    private var lastEventID: UUID?
+    mutating func invalidate() { generation &+= 1 }
+    mutating func accept(eventID: UUID) -> Int? {
+        guard lastEventID != eventID else { return nil }
+        lastEventID = eventID
+        return generation
+    }
+    func isCurrent(_ token: Int) -> Bool { token == generation }
+}
+
 class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     public static let shared = StorySpeaker()
     
     let speaker = SpeechBlockSpeaker()
     let announceSpeaker = AnnounceSpeaker()
+    private var exhaustionAnnouncement = IrodoriExhaustionAnnouncementState()
     let dummySoundLooper = DummySoundLooper()
     let pageTurningSoundPlayer = DuplicateSoundPlayer()
     var delegateArray = NSHashTable<AnyObject>.weakObjects()
@@ -762,13 +781,12 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
             self.prevObserveSpeechConfigNovelID = novelID
             RealmUtil.RealmBlock { realm in
                 self.manualDialogueObserverTokens = [
-                    realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID).observe { [weak self] change in
-                        if case .update = change { self?.manualDialogueChanged(novelID: novelID) }
-                    },
-                    realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID).observe { [weak self] change in
-                        if case .update = change { self?.manualDialogueChanged(novelID: novelID) }
+                    DialogueRuleStore.observe(realm: realm, novelID: novelID) { [weak self] in
+                        self?.manualDialogueChanged(novelID: novelID)
                     }
-                ]
+                ] + ManualDialoguePlaybackObservation.observe(realm:realm,novelID:novelID){[weak self] in
+                    self?.manualDialogueChanged(novelID:novelID)
+                }
             }
             RealmUtil.RealmBlock { (realm) -> Void in
                 guard let defaultSpeakerSetting = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerWith(realm: realm) else { return }
@@ -955,8 +973,14 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         announceSpeaker.StartAnnounce(text: text, completion: completion)
     }
     
+    func prepareAnnouncementsForNewPlayback() {
+        exhaustionAnnouncement.invalidate()
+        announceSpeaker.StopAnnounce()
+    }
+
     var isNeedRepeatSpeech:Bool = false
     func StartSpeech(realm: Realm, withMaxSpeechTimeReset:Bool, callerInfo:String?, isNeedRepeatSpeech:Bool) {
+        prepareAnnouncementsForNewPlayback()
         if !withMaxSpeechTimeReset,
            speaker.speechBlockArray.contains(where: { $0.type == "VOICEVOX" }),
            let session = speaker.speaker.voicevoxSynthesisSession,
@@ -997,7 +1021,7 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         if let globalState = RealmGlobalState.GetInstanceWith(realm: realm) {
             let isNeedDisableIdleTimerWhenSpeechTime = globalState.isNeedDisableIdleTimerWhenSpeechTime
             DispatchQueue.main.async {
-                UIApplication.shared.isIdleTimerDisabled = isNeedDisableIdleTimerWhenSpeechTime
+                AppIdleTimerCoordinator.shared.set(isNeedDisableIdleTimerWhenSpeechTime,owner:"speech-playback")
             }
         }
         #endif
@@ -1013,6 +1037,10 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         ])
         dummySoundLooper.startPlay()
         speaker.StartSpeech()
+        if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+            info[MPNowPlayingInfoPropertyPlaybackRate] = isPlayng ? 1.0 : 0.0
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        }
     }
     
     func StopAudioSession() {
@@ -1050,7 +1078,11 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     }
     
     // 読み上げを停止します。読み上げ位置が更新されます。
-    func StopSpeech(realm: Realm, stopAudioSession:Bool, stopSpeechHandler:(()->Void)? = nil) {
+    func StopSpeech(realm: Realm, stopAudioSession:Bool, flowSource: String = #function, flowLine: Int = #line, stopSpeechHandler:(()->Void)? = nil) {
+        #if DEBUG
+        print("[IrodoriFlow] playback.stop source=\(flowSource) line=\(flowLine) stopAudioSession=\(stopAudioSession) \(speaker.irodoriFlowPlaybackState)")
+        #endif
+        exhaustionAnnouncement.invalidate()
         speaker.StopSpeech(stopSpeechHandler: stopSpeechHandler)
         announceSpeaker.StopAnnounce()
         dummySoundLooper.stopPlay()
@@ -1061,7 +1093,7 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
             "location" : self.speaker.currentLocation,
         ])
         #if !os(watchOS)
-        UIApplication.shared.isIdleTimerDisabled = false
+        DispatchQueue.main.async {AppIdleTimerCoordinator.shared.set(false,owner:"speech-playback")}
         // 読み上げに追従して自動で走っていた生成も止める
         //(利用者が明示的に始めた生成は、読み上げを止めても続ける)。
         VoicevoxCacheAutoGeneration.shared.playbackDidStop()
@@ -1080,6 +1112,10 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
                     }
                 }
             }
+        }
+        if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
+            info[MPNowPlayingInfoPropertyPlaybackRate] = 0.0
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = info
         }
         self.willSpeakRange(range: NSMakeRange(self.speaker.currentLocation, 0))
         for case let delegate as StorySpeakerDeletgate in self.delegateArray.allObjects {
@@ -1343,12 +1379,12 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     private static let voicevoxCharsPerSecondAt1x: Float = 6.5
 
     func SpeechRateToCharCountInSecond(rate:Float, type:String) -> Float {
-        if type == "VOICEVOX" {
+        if IrodoriConfiguration.isBufferedEngine(type) {
             // VOICEVOX は常に等速(1倍)で合成し、再生速度は再生側で rate/DefaultRate 倍に変える。
             // よって1秒あたり文字数 = (1倍での実測値) × (rate / DefaultRate)。
             // AVSpeechSynthesizer の rate は速度が線形には変わらない(下記の経験式が要る)ため、
             // VOICEVOX には当てはめられない。エンジンごとに別式にする。
-            let playbackRateMultiplier = rate / AVSpeechUtteranceDefaultSpeechRate
+            let playbackRateMultiplier = type == "IRODORI" ? IrodoriPlaybackRate.multiplier(from: rate) : rate / AVSpeechUtteranceDefaultSpeechRate
             return Self.voicevoxCharsPerSecondAt1x * max(0.01, playbackRateMultiplier)
         }
         let rateNormalized = (rate - AVSpeechUtteranceMinimumSpeechRate) / (AVSpeechUtteranceMaximumSpeechRate - AVSpeechUtteranceMinimumSpeechRate);
@@ -1712,31 +1748,29 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
             savedAt: Date()))
     }
     
-    func InterruptByiOS16_3MemoryLeak() {
-        NiftyUtility.DispatchSyncMainQueue {
-            let available_memory_before = os_proc_available_memory()
-            RealmUtil.RealmBlock { realm in
-                self.StopSpeech(realm: realm, stopAudioSession: false)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: {
-                    self.speaker.reloadSynthesizer()
-                    NovelSpeakerUtility.ResetMemoryUsage()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2, execute: {
-                        let available_memory_after = os_proc_available_memory()
-                        if available_memory_before < (available_memory_after - 1024) {
-                            RealmUtil.RealmBlock { realm in
-                                self.StartSpeech(realm: realm, withMaxSpeechTimeReset: false, callerInfo: "メモリリーク問題に対応するため、AVSpeechSynthesizerを一旦開放して再度確保した後に再開した。\(#function)", isNeedRepeatSpeech: self.isNeedRepeatSpeech)
-                            }
-                        }else{
-                            self.AnnounceSpeech(text: NSLocalizedString("StorySpeaker_StartSpeechCountExceeded_in_iOS16.3_Announce", comment: "iOS 16.3 で発話回数が多くなると強制終了する場合がある事に対応して発話を停止します。このまま再生を再開させても良いですが、一旦アプリを終了してから再度再生を開始する事をお勧めします。")) {
-                                self.StopAudioSession()
-                            }
-                        }
-                    })
-                })
+    func interruptSpeakForIrodoriExhaustion(reason: String, eventID: UUID) {
+        guard exhaustionAnnouncement.accept(eventID: eventID) != nil else { return }
+        RealmUtil.RealmBlock { realm in
+            self.StopSpeech(realm: realm, stopAudioSession: false)
+            let token = self.exhaustionAnnouncement.generation
+            StorySpeaker.ensureAudioSessionActiveForSpeechSynchronously()
+            self.AnnounceSpeech(text: NSLocalizedString("IrodoriUI_ExhaustionAnnouncement", comment: "")) { [weak self] in
+                guard let self, self.exhaustionAnnouncement.isCurrent(token), !self.isPlayng else { return }
+                self.StopAudioSession()
             }
         }
     }
-    
+
+    func interruptSpeak(reason: String) {
+        RealmUtil.RealmBlock { realm in
+            IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: [
+                "event": "playback_exhausted", "reason": reason,
+                "story_id": self.storyID, "location": self.speaker.currentLocation
+            ])
+            self.StopSpeech(realm: realm, stopAudioSession: true)
+        }
+    }
+
     func finishSpeak(isCancel: Bool, speechString: String) {
         let session = speaker.speechBlockArray.contains(where: { $0.type == "VOICEVOX" })
             ? speaker.speaker.voicevoxSynthesisSession : nil
@@ -1972,7 +2006,7 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     
     var isPlayng : Bool {
         get {
-            return speaker.isSpeaking
+            return speaker.isSpeaking || speaker.isWaitingToStart
         }
     }
     
