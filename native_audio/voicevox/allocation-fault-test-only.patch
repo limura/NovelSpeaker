@@ -1,0 +1,57 @@
+--- a/crates/voicevox_core_c_api/Cargo.toml
++++ b/crates/voicevox_core_c_api/Cargo.toml
+@@ -15,6 +15,7 @@
+ name = "e2e"
+ 
+ [features]
++allocation-fault-test = []
+ load-onnxruntime = ["voicevox_core/load-onnxruntime"]
+ link-onnxruntime = ["voicevox_core/link-onnxruntime"]
+ 
+--- a/crates/voicevox_core_c_api/src/lib.rs
++++ b/crates/voicevox_core_c_api/src/lib.rs
+@@ -4,6 +4,8 @@
+     clippy::missing_safety_doc // safety documentation自体は書くが、Doxygenの慣習に従い`<dt>`で書く
+ )]
+ 
++#[cfg(feature = "allocation-fault-test")]
++mod allocation_fault;
+ mod c_impls;
+ /// cbindgen:ignore
+ #[cfg(feature = "load-onnxruntime")]
+--- /dev/null
++++ b/crates/voicevox_core_c_api/src/allocation_fault.rs
+@@ -0,0 +1,33 @@
++//! Test-only allocator failure injection; no real memory pressure is created.
++use std::alloc::{GlobalAlloc, Layout, System};
++use std::sync::atomic::{AtomicUsize, Ordering};
++static SIZE: AtomicUsize = AtomicUsize::new(0);
++static REMAINING: AtomicUsize = AtomicUsize::new(0);
++static HITS: AtomicUsize = AtomicUsize::new(0);
++struct FaultAllocator;
++fn fails(size: usize) -> bool {
++    if size == 0 || size != SIZE.load(Ordering::Relaxed) { return false; }
++    if REMAINING.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
++        HITS.fetch_add(1, Ordering::SeqCst); true
++    } else { false }
++}
++unsafe impl GlobalAlloc for FaultAllocator {
++    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
++        if fails(layout.size()) { std::ptr::null_mut() } else { unsafe { System.alloc(layout) } }
++    }
++    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
++        if fails(layout.size()) { std::ptr::null_mut() } else { unsafe { System.alloc_zeroed(layout) } }
++    }
++    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        if fails(size) { std::ptr::null_mut() } else { unsafe { System.realloc(ptr, layout, size) } }
++    }
++    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) { unsafe { System.dealloc(ptr, layout) } }
++}
++#[global_allocator]
++static ALLOCATOR: FaultAllocator = FaultAllocator;
++#[unsafe(no_mangle)]
++pub extern "C" fn voicevox_test_fail_allocation(size: usize, count: usize) {
++    SIZE.store(size, Ordering::SeqCst); HITS.store(0, Ordering::SeqCst); REMAINING.store(count, Ordering::SeqCst);
++}
++#[unsafe(no_mangle)]
++pub extern "C" fn voicevox_test_allocation_hits() -> usize { HITS.load(Ordering::SeqCst) }

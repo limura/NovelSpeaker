@@ -1,0 +1,134 @@
+{
+  "format": 1,
+  "toolchains": {
+    "rust": "1.96.0",
+    "xcode": "27.1",
+    "xcode_build": "27A9275",
+    "cmake": "4.2.3"
+  },
+  "voicevox_version": "0.17.0",
+  "ort_version": "1.23.2",
+  "components": {
+    "voicevox": {
+      "commit": "8f4e299c10b181cc5058d32b1a492999b5c2b2c4",
+      "url": "https://github.com/VOICEVOX/voicevox_core.git",
+      "states": [
+        {
+          "name": "upstream",
+          "files": {
+            "crates/voicevox_core/src/core/voice_model.rs": "cd2e1eae9007bea9cdc833f81d2e721f9abc751390231386bcde97072eedeb1d"
+          }
+        },
+        {
+          "name": "fallible-reserve",
+          "files": {
+            "crates/voicevox_core/src/core/voice_model.rs": "6c87ecf7f6a5cef9224fc1caa03e64104f1969d553e7a0a43bf903c2e213192a"
+          }
+        },
+        {
+          "name": "fixed-entry-read",
+          "files": {
+            "crates/voicevox_core/src/core/voice_model.rs": "d3c907a87b4cea9033602d6437110f4b476f719cfc6001e9179492be4149c573"
+          }
+        }
+      ],
+      "patches": [
+        {
+          "file": "native_audio/voicevox/vvm-fallible-reserve.patch",
+          "sha256": "7a999dee8ea1e39e14a2dec70041dbbf184ae14969ff43ef63dcf0a0d6e513b5"
+        },
+        {
+          "file": "native_audio/voicevox/vvm-fixed-entry-read.patch",
+          "sha256": "58202653d4cf0df40d96467b4a5d54738796dbee7656ea0b990617f57a34bb75"
+        }
+      ]
+    },
+    "voicevox-test": {
+      "commit": "8f4e299c10b181cc5058d32b1a492999b5c2b2c4",
+      "url": "https://github.com/VOICEVOX/voicevox_core.git",
+      "states": [
+        {
+          "name": "upstream",
+          "files": {
+            "crates/voicevox_core_c_api/Cargo.toml": "29529e97ee50a47204ae7939bac091f254dd61837ca82bd9397a7900867877e9",
+            "crates/voicevox_core_c_api/src/lib.rs": "222f948f604364c541fa7d1bf33cfc7e82a58fb05fe17b1093ae008209ede4ae",
+            "crates/voicevox_core_c_api/src/allocation_fault.rs": null
+          }
+        },
+        {
+          "name": "fault-test-only",
+          "files": {
+            "crates/voicevox_core_c_api/Cargo.toml": "1a065edfe60b944aeb6195f0c5b048fa0ff97c9aa61bfa7e2772990db381263d",
+            "crates/voicevox_core_c_api/src/lib.rs": "761b4448b6a1561d0765a250ac799d21c77ec34382e122639df4b331cd8b84e2",
+            "crates/voicevox_core_c_api/src/allocation_fault.rs": "9fe4c93baf0e869fc2ffab800775866c2c8083658e07606ad5a71805f4b900ee"
+          }
+        }
+      ],
+      "patches": [
+        {
+          "file": "native_audio/voicevox/allocation-fault-test-only.patch",
+          "sha256": "6798b03df6f741c9a45a638b4f99d5c609ecd8f786ee4478137b049bdc72a046"
+        }
+      ]
+    },
+    "speechcpp": {
+      "commit": "8d18924cd238b87c0297df112f7ff40783a6414f",
+      "url": "https://github.com/nyosegawa/speech.cpp.git",
+      "states": [
+        {
+          "name": "upstream",
+          "files": {
+            "CMakeLists.txt": "cd062c3489c4cc5cc62465a7a9c02a96f829db8181c8684da3834f28387d86aa",
+            "VERSION": "795d6bc79574d2aec03ad9cfec404bb95083c9dd210e6521e0d4199772d28d44",
+            "include/speech.h": "a159f191d03ab717e17130a730c53e47779adeb3c17d94cb17226a871a73428c",
+            "src/common/graph.cpp": "8dd9e231ff9fa4b3b2a990e3623e93e3be8523379ba9348f3516fcea9cd67782",
+            "src/api/speech.cpp": "b0d6eea544f42d70b1d43298d2486b48cedc496830a48f2ddc28a8486b3cfb30"
+          }
+        }
+      ],
+      "patches": []
+    },
+    "ggml": {
+      "commit": "79b50d239d0b88852814c873db0d85d43ed66d9b",
+      "url": "https://github.com/nyosegawa/ggml.git",
+      "states": [
+        {
+          "name": "upstream",
+          "files": {
+            "src/ggml-metal/ggml-metal-device.m": "da05b24a6d9019d6e767dc86f3528eac0bc38062c056fc9f3c713ebe52d61923"
+          }
+        },
+        {
+          "name": "partial-allocation-cleanup",
+          "files": {
+            "src/ggml-metal/ggml-metal-device.m": "f27bceca100e7352fb3226645dc39d56a8a0801c52d955368f3d5dec0697dcfa"
+          }
+        }
+      ],
+      "patches": [
+        {
+          "file": "native_audio/irodori/metal-partial-allocation-cleanup.patch",
+          "sha256": "08b4874715e6a9ccc10745b3c44e387d8f34bd4954d7b16545bde23a2e9cab76"
+        }
+      ]
+    }
+  },
+  "overlays": {},
+  "voicevox_stamp": {
+    "Cargo.toml": "f89fffb8074f62ff76053465bc472e2cc0c1fdb6aa28530bca9bfb7391456aed",
+    "Cargo.lock": "9f71befee4ad1c9025385a3705d7da6f0d1875ba0218612f49de0994de0c26db",
+    "upstream_Cargo.lock": "7028cb6f0a85bf08974128bd1c74ee91568082a1b27ae0eb0bc32b43ab8767fd"
+  },
+  "ort_binary_sha256": {
+    "ios-arm64": "4cce5cd19c08fcd40a2021164c5bed7c701feac120e33b9f7fdeb586644fe741",
+    "ios-arm64_x86_64-simulator": "ad64087258c4d50844174a8c77d9a9ac68622ff848ff4011f06163766e74812d"
+  },
+  "ort_host": {
+    "version": "1.23.2",
+    "asset": "voicevox_onnxruntime-osx-arm64-1.23.2.tgz",
+    "asset_id": 486495375,
+    "archive_sha256": "010bdb42fefb4ca73429c0d8d3df2cb20a3b6ca0affebac3c05dc450b9fe338d",
+    "library_sha256": "fa8ce86262bd54aa3f72f48c6090263dfc68fec002289fae999540b4be833a1a"
+  },
+  "speechcpp_version": "0.11.0"
+}

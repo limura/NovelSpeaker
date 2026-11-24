@@ -1,0 +1,22 @@
+{
+  "version": "0.11.0",
+  "speech_commit": "8d18924cd238b87c0297df112f7ff40783a6414f",
+  "ggml_commit": "79b50d239d0b88852814c873db0d85d43ed66d9b",
+  "patches": [
+    "native_audio/irodori/metal-partial-allocation-cleanup.patch"
+  ],
+  "diagnostics_revision": "none",
+  "source_lock_sha256": "287fbf0e3a4436d9d2817300abd35d57ebcf831175f7c9369e7ce3f8414f3370",
+  "audio_semantics": "upstream 0.11.0; owned Metal partial-allocation failure cleanup only",
+  "artifacts": {
+    "Frameworks/SpeechRuntime.xcframework/Info.plist": "089b66b3e9f3974ec3d2926ea2d19a08ed7413a1d4fffa7f4b0571e102b7782b",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64/Headers/speech.h": "a159f191d03ab717e17130a730c53e47779adeb3c17d94cb17226a871a73428c",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64/libSpeechRuntime.a": "225497a96962d14f62e0f401a4451ef7cdb6d59e1edaa32fac635eeb00739572",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64-simulator/Headers/speech.h": "a159f191d03ab717e17130a730c53e47779adeb3c17d94cb17226a871a73428c",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64-simulator/libSpeechRuntime.a": "cb927806c731bdae4ad0757579c1db619086cc748a11ac0272ce565b9fef7838",
+    "MetalResources/iphoneos/default.metallib": "f365dccd2fd9fc9787ddc71fc7e2b22ab56673de0ec32bd85fb623a91d6bf8dd",
+    "MetalResources/iphoneos/ggml-tensor.metallib": "74acb87a80133a0c75265a7d0b1ce7b14c5e792dd7e290e0fc28e030e4087baf",
+    "MetalResources/iphonesimulator/default.metallib": "03feaad8eea7e4997262338bffd15c6ed25791fce16404d0a515617a28e670ec",
+    "MetalResources/iphonesimulator/ggml-tensor.metallib": "84fa1fa74de637a16665351b828299c9c2c42c3d9d62243066cc30f60e27ac93"
+  }
+}

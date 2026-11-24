@@ -1,0 +1,76 @@
+diff --git a/src/ggml-metal/ggml-metal-device.m b/src/ggml-metal/ggml-metal-device.m
+index d1bce8b..2e2e5a2 100644
+--- a/src/ggml-metal/ggml-metal-device.m
++++ b/src/ggml-metal/ggml-metal-device.m
+@@ -2087,7 +2087,21 @@ static void ggml_metal_buffer_rset_free(ggml_metal_buffer_t buf) {
+ #endif
+ }
+ 
+-static void * ggml_metal_host_malloc(size_t n) {
++// Cumulative API-level host ownership, not the OS resident-memory balance.
++static _Atomic uint64_t host_allocated_bytes = 0;
++static _Atomic uint64_t host_freed_bytes = 0;
++static _Atomic uint64_t host_allocations = 0;
++static _Atomic uint64_t host_frees = 0;
++
++void ggml_metal_host_memory_stats(uint64_t * allocated, uint64_t * freed,
++                                 uint64_t * allocations, uint64_t * frees) {
++    *freed = atomic_load_explicit(&host_freed_bytes, memory_order_relaxed);
++    *allocated = atomic_load_explicit(&host_allocated_bytes, memory_order_relaxed);
++    *frees = atomic_load_explicit(&host_frees, memory_order_relaxed);
++    *allocations = atomic_load_explicit(&host_allocations, memory_order_relaxed);
++}
++
++static void * ggml_metal_host_malloc(size_t n, size_t requested, size_t rounding_page) {
+     void * data = NULL;
+ 
+ #if TARGET_OS_OSX
+@@ -2097,13 +2111,27 @@ static void ggml_metal_buffer_rset_free(ggml_metal_buffer_t buf) {
+         return NULL;
+     }
+ #else
+-    const int result = posix_memalign((void **) &data, sysconf(_SC_PAGESIZE), n);
++    const long page_size = sysconf(_SC_PAGESIZE);
++    const size_t alignment = (size_t) page_size;
++    const int result = posix_memalign((void **) &data, alignment, n);
+     if (result != 0) {
++        const bool power_of_two = alignment != 0 && (alignment & (alignment - 1)) == 0;
++        const bool pointer_multiple = alignment % sizeof(void *) == 0;
++        const size_t padding = rounding_page != 0 && requested % rounding_page != 0
++            ? rounding_page - requested % rounding_page : 0;
++        const bool rounding_overflow = requested > SIZE_MAX - padding;
++        fprintf(stderr, "[IrodoriFlow] allocation.host_failure api=posix_memalign result=%d requested_bytes=%zu rounded_bytes=%zu alignment=%zu page_size=%ld rounding_page=%zu alignment_power2=%d alignment_pointer_multiple=%d rounding_overflow=%d\n",
++                result, requested, n, alignment, page_size, rounding_page,
++                power_of_two, pointer_multiple, rounding_overflow);
+         GGML_LOG_ERROR("%s: error: posix_memalign failed\n", __func__);
+         return NULL;
+     }
+ #endif
+ 
++    if (data != NULL) {
++        atomic_fetch_add_explicit(&host_allocated_bytes, n, memory_order_relaxed);
++        atomic_fetch_add_explicit(&host_allocations, 1, memory_order_relaxed);
++    }
+     return data;
+ }
+ 
+@@ -2125,7 +2153,7 @@ ggml_metal_buffer_t ggml_metal_buffer_init(ggml_metal_device_t dev, size_t size,
+ 
+     // allocate shared buffer if the device supports it and it is required by the buffer type
+     if (shared) {
+-        res->all_data = ggml_metal_host_malloc(size_aligned);
++        res->all_data = ggml_metal_host_malloc(size_aligned, size, size_page);
+         res->is_shared = true;
+     } else {
+         // use virtual address
+@@ -2289,6 +2317,10 @@ void ggml_metal_buffer_free(ggml_metal_buffer_t buf) {
+ #else
+         free(buf->all_data);
+ #endif
++        if (buf->all_data != NULL) {
++            atomic_fetch_add_explicit(&host_freed_bytes, buf->all_size, memory_order_relaxed);
++            atomic_fetch_add_explicit(&host_frees, 1, memory_order_relaxed);
++        }
+     }
+ 
+     free(buf);

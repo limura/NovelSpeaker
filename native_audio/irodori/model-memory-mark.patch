@@ -1,0 +1,35 @@
+--- a/src/api/speech.cpp
++++ b/src/api/speech.cpp
+@@ -419,9 +419,10 @@
+ speech_status speech_model_load(const char * path, const speech_load_params * params, speech_model ** model) {
+ #ifdef SPEECH_LAB_DIAGNOSTICS
+     speech_lab::load_begin();
++    speech_lab::memory_mark("model_load_begin");
+ #endif
+     if (model) *model = nullptr;
+-    return guarded([&] {
++    const speech_status status = guarded([&] {
+         require(path, "path");
+         require(model, "model");
+         const speech_load_params defaults;
+@@ -453,10 +454,20 @@
+         *model = m.release();
+         return SPEECH_OK;
+     });
++#ifdef SPEECH_LAB_DIAGNOSTICS
++    speech_lab::memory_mark(status == SPEECH_OK ? "model_load_success" : "model_load_failure");
++#endif
++    return status;
+ }
+ 
+ void speech_model_free(speech_model * model) {
++#ifdef SPEECH_LAB_DIAGNOSTICS
++    speech_lab::memory_mark("model_free_begin");
++#endif
+     delete model;
++#ifdef SPEECH_LAB_DIAGNOSTICS
++    speech_lab::memory_mark("model_free_end");
++#endif
+ }
+ 
+ speech_status speech_model_get_info(const speech_model * model, speech_model_info ** info) {

@@ -1,0 +1,15 @@
+--- a/crates/voicevox_core/src/core/voice_model.rs
++++ b/crates/voicevox_core/src/core/voice_model.rs
+@@ -429,7 +429,11 @@
+ 
+     async fn read_file(&mut self, index: usize) -> anyhow::Result<Vec<u8>> {
+         let mut rdr = self.reader_with_entry(index).await?;
+-        let mut buf = Vec::with_capacity(rdr.entry().uncompressed_size() as usize);
++        let size = usize::try_from(rdr.entry().uncompressed_size())
++            .context("the VVM entry is too large for this platform")?;
++        let mut buf = Vec::new();
++        buf.try_reserve_exact(size)
++            .with_context(|| format!("cannot reserve {size} bytes for a VVM entry"))?;
+         rdr.read_to_end_checked(&mut buf).await?;
+         Ok(buf)
+     }

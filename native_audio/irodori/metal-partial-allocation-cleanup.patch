@@ -1,0 +1,20 @@
+--- a/src/ggml-metal/ggml-metal-device.m
++++ b/src/ggml-metal/ggml-metal-device.m
+@@ -2163,7 +2163,7 @@
+ 
+     if (size_aligned > 0 && (res->all_data == NULL || res->buffers[0].metal == nil)) {
+         GGML_LOG_ERROR("%s: error: failed to allocate buffer, size = %8.2f MiB\n", __func__, size_aligned / 1024.0 / 1024.0);
+-        free(res);
++        ggml_metal_buffer_free(res);
+         return NULL;
+     }
+ 
+@@ -2171,7 +2171,7 @@
+ 
+     if (!ggml_metal_buffer_rset_init(res)) {
+         GGML_LOG_ERROR("%s: error: failed to initialize residency set\n", __func__);
+-        free(res);
++        ggml_metal_buffer_free(res);
+         return NULL;
+     }
+ 

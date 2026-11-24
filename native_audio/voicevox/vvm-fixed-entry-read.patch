@@ -1,0 +1,27 @@
+--- a/crates/voicevox_core/src/core/voice_model.rs
++++ b/crates/voicevox_core/src/core/voice_model.rs
+@@ -14,6 +14,7 @@
+ use easy_ext::ext;
+ use enum_map::{Enum, EnumMap};
+ use futures_io::{AsyncBufRead, AsyncRead, AsyncSeek};
++use futures_lite::io::AsyncReadExt as _;
+ use futures_util::future::{OptionFuture, TryFutureExt as _};
+ use itertools::Itertools as _;
+ use ouroboros::self_referencing;
+@@ -434,7 +435,15 @@
+         let mut buf = Vec::new();
+         buf.try_reserve_exact(size)
+             .with_context(|| format!("cannot reserve {size} bytes for a VVM entry"))?;
+-        rdr.read_to_end_checked(&mut buf).await?;
++        // Keep the declared length fixed: read_to_end may grow a full Vec just to probe EOF.
++        let expected_crc32 = rdr.entry().crc32();
++        buf.resize(size, 0);
++        rdr.read_exact(&mut buf).await?;
++        let mut eof_probe = [0u8; 1];
++        anyhow::ensure!(rdr.read(&mut eof_probe).await? == 0, "VVM entry exceeds its declared size");
++        if rdr.compute_hash() != expected_crc32 {
++            return Err(async_zip::error::ZipError::CRC32CheckError.into());
++        }
+         Ok(buf)
+     }
+ }

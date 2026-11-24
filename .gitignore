@@ -19,3 +19,6 @@ xcuserdata/
 
 ## VOICEVOX 関連(scripts/fetch_voicevox_vendor.sh で取得する)
 NovelSpeaker/Vendor/VoicevoxCore/
+
+# speech.cpp runtime built from the independent iOS lab
+NovelSpeaker/Vendor/SpeechCpp/

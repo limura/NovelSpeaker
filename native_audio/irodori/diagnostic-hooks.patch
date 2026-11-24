@@ -1,0 +1,91 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -56,6 +56,14 @@
+ )
+ target_include_directories(speechcommon PUBLIC src/common)
+ target_link_libraries(speechcommon PUBLIC ggml::ggml)
++# The host supplies optional diagnostics without changing the public API or the ggml backend.
++set(SPEECH_LAB_DIAGNOSTICS_DIR "" CACHE PATH "Host diagnostic sources")
++if (SPEECH_LAB_DIAGNOSTICS_DIR)
++    target_sources(speechcommon PRIVATE "${SPEECH_LAB_DIAGNOSTICS_DIR}/speech-lab-diagnostics.cpp")
++    target_include_directories(speechcommon PUBLIC "${SPEECH_LAB_DIAGNOSTICS_DIR}")
++    target_include_directories(speechcommon PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/ggml/src")
++    target_compile_definitions(speechcommon PUBLIC SPEECH_LAB_DIAGNOSTICS=1)
++endif()
+ # A file of a newer layout is refused naming the release that reads it and this one.
+ target_compile_definitions(speechcommon PRIVATE SPEECH_VERSION="${PROJECT_VERSION}")
+ if (WIN32)
+--- a/src/common/graph.cpp
++++ b/src/common/graph.cpp
+@@ -1,4 +1,7 @@
+ #include "graph.h"
++#ifdef SPEECH_LAB_DIAGNOSTICS
++#include "speech-lab-diagnostics.h"
++#endif
+ 
+ #include <cstring>
+ #include <functional>
+@@ -33,6 +36,14 @@
+ }  // namespace
+ 
+ void compute_graph(ggml_backend_t backend, ggml_cgraph * gf) {
++#ifdef SPEECH_LAB_DIAGNOSTICS
++    if (speech_lab::profile_enabled()) {
++        speech_lab::profile_graph(backend, gf, [&](ggml_cgraph * part) {
++            computing(ggml_backend_name(backend), [&] { return ggml_backend_graph_compute(backend, part); });
++        });
++        return;
++    }
++#endif
+     computing(ggml_backend_name(backend), [&] { return ggml_backend_graph_compute(backend, gf); });
+ }
+ 
+--- a/src/api/speech.cpp
++++ b/src/api/speech.cpp
+@@ -1,4 +1,7 @@
+ #include "speech.h"
++#ifdef SPEECH_LAB_DIAGNOSTICS
++#include "speech-lab-diagnostics.h"
++#endif
+ 
+ #include <cctype>
+ #include <cstring>
+@@ -414,6 +417,9 @@
+ }
+ 
+ speech_status speech_model_load(const char * path, const speech_load_params * params, speech_model ** model) {
++#ifdef SPEECH_LAB_DIAGNOSTICS
++    speech_lab::load_begin();
++#endif
+     if (model) *model = nullptr;
+     return guarded([&] {
+         require(path, "path");
+@@ -422,13 +428,28 @@
+         const speech_load_params & p = params ? *params : defaults;
+         auto m = std::make_unique<speech_model>();
+         m->file = read_file_info(path);
++#ifdef SPEECH_LAB_DIAGNOSTICS
++        speech_lab::load_mark(0);
++#endif
+         ggml_backend_dev_t device = find_device(p.device);
+         const int threads = p.threads > 0 ? p.threads : default_threads();
++#ifdef SPEECH_LAB_DIAGNOSTICS
++        speech_lab::load_mark(1);
++#endif
+         m->backend.reset(start_device(device, threads));
++#ifdef SPEECH_LAB_DIAGNOSTICS
++        speech_lab::load_mark(2);
++#endif
+         m->engine = m->file->family->load(path, m->backend.get(), threads);
++#ifdef SPEECH_LAB_DIAGNOSTICS
++        speech_lab::load_mark(3);
++#endif
+         m->device = ggml_backend_dev_name(device);
+         m->threads = ggml_backend_dev_type(device) == GGML_BACKEND_DEVICE_TYPE_CPU || m->engine->computes_on_cpu() ? threads : 0;
+         if (p.warmup) m->engine->warm_up();
++#ifdef SPEECH_LAB_DIAGNOSTICS
++        speech_lab::load_mark(4);
++#endif
+         *model = m.release();
+         return SPEECH_OK;
+     });
