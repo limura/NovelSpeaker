@@ -12,7 +12,7 @@
                      let schema = realm.schema.objectSchema.first(where: { $0.className == ownerType })
 --- IceCream/Classes/CreamAsset.swift
 +++ IceCream/Classes/CreamAsset.swift
-@@ -67,10 +67,20 @@
+@@ -67,10 +67,28 @@
      /// - Returns: A CreamAsset if it was successful
      static func parse(from propName: String, record: CKRecord, asset: CKAsset) -> CreamAsset? {
          guard let url = asset.fileURL else { return nil }
@@ -24,6 +24,14 @@
 +        let destination = recovered.filePath
 +        guard installReceivedFile(at: url, to: destination) else { return nil }
 +        return recovered
++    }
++
++    /// Incoming caller already validated the immutable content. Stage a
++    /// checked copy rather than silently accepting an existing damaged file.
++    public static func installValidatedReceivedAsset(object: CKRecordConvertible, propName: String, from url: URL) -> CreamAsset? {
++        let received = CreamAsset(objectID: object.recordID.recordName, propName: propName)
++        guard installReceivedFile(at: url, to: received.filePath) else { return nil }
++        return received
 +    }
 +
 +    static func installReceivedFile(at url: URL, to destination: URL) -> Bool {
@@ -456,7 +464,7 @@
      
      public var recordType: String {
          return T.recordType
-@@ -81,53 +85,70 @@
+@@ -81,56 +85,73 @@
      }
      
      public func add(record: CKRecord) {
@@ -533,7 +541,10 @@
 +            guard let id = T.primaryKeyForRecordID(recordID: recordID) else { throw PrivatePullFailure.invalidRecord }
 +            guard let object = realm.object(ofType: T.self, forPrimaryKey: id) else { return }
 +            try self.commitInbound(realm) { realm.delete(object) }
-             CreamAsset.deleteCreamAssetFile(with: recordID.recordName)
+             // CreamAsset deletes by substring. Never run it for StoryBulk.
+             if T.recordType != "RealmStoryBulk" {
+                 CreamAsset.deleteCreamAssetFile(with: recordID.recordName)
+             }
 -            realm.beginWrite()
 -            realm.delete(object)
 -            if let token = self.notificationToken {
