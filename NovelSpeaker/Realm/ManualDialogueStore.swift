@@ -493,6 +493,9 @@ enum ManualDialogueStore {
         let removedBook=chapter==nil && oldHash==nil && oldRule==nil
         let rows=Array(receipts).filter{row in
             guard !removedBook else{return true}
+            // The direct-run cursor still distinguishes commit from a saved
+            // response after local body/rule edits. Book deletion removes it.
+            guard row.disposition != AIAnalysisRealmStore.directProgress else{return false}
             guard chapter.map({row.chapter==$0}) ?? true,
                   oldHash.map({row.contentHash==$0}) ?? true,oldRule.map({row.ruleIdentity==$0}) ?? true else{return false}
             // Pending review or an admitted origin still attached to any
@@ -759,7 +762,7 @@ enum ManualDialogueStore {
         func has<T:Object>(_ type:T.Type)->Bool{models.contains(type.className())}
         // Narrow legacy/transfer Realm configurations deliberately omit
         // unrelated tables; never query a type outside that configuration.
-        guard (!has(RealmManualDialogueAIPhaseReceipt.self) || from.objects(RealmManualDialogueAIPhaseReceipt.self).isEmpty),
+        guard (!has(RealmManualDialogueAIPhaseReceipt.self) || from.objects(RealmManualDialogueAIPhaseReceipt.self).filter("disposition != %@",AIAnalysisRealmStore.directProgress).isEmpty),
               (!has(RealmManualDialogueAIOutboundIntent.self) || from.objects(RealmManualDialogueAIOutboundIntent.self).isEmpty),
               (!has(RealmManualDialoguePerson.self) || from.objects(RealmManualDialoguePerson.self).filter("aiReviewState != ''").isEmpty),
               (!has(RealmManualDialogueAssignment.self) || from.objects(RealmManualDialogueAssignment.self).filter("aiReviewState != ''").isEmpty),
@@ -776,6 +779,17 @@ enum ManualDialogueStore {
         try requireNoLocalAIReviewBeforeCopy(from)
         try requireLegacyTransferSafe(to)
         try to.write {
+            // This is the same-device Realm mode conversion, not a backup or
+            // SyncObject path. Carry the local retry proof with canonical data.
+            let receiptClass = RealmManualDialogueAIPhaseReceipt.className()
+            if from.schema.objectSchema.contains(where: {$0.className == receiptClass}) {
+                let progress = from.objects(RealmManualDialogueAIPhaseReceipt.self)
+                    .filter("disposition == %@",AIAnalysisRealmStore.directProgress)
+                if !progress.isEmpty {
+                    guard to.schema.objectSchema.contains(where: {$0.className == receiptClass}) else {throw BackupGuardFailure.managed}
+                    for row in progress {to.add(RealmManualDialogueAIPhaseReceipt(value:row),update:.modified)}
+                }
+            }
             for p in from.objects(RealmManualDialoguePerson.self) { to.add(RealmManualDialoguePerson(value: p), update: .modified) }
             if FixedChapterDialogueAssignments.available(from),FixedChapterDialogueAssignments.available(to) {
                 for row in from.objects(RealmManualDialogueChapterAssignments.self) {

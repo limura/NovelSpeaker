@@ -9,8 +9,6 @@ import CryptoKit
 #endif
 
 enum AIAnalysisRealmStore {
-    struct AutoAssignment:Codable,Equatable {let id:String,updated:Date,personID:String,chapter:Int,hash:String,location:Int,length:Int}
-    struct AutoRunSummary:Identifiable {let id:String,first:Int,last:Int,applied:Int,cancelled:Bool}
     static let pendingState = "pending"
     static let rejectedState = "rejected"
 
@@ -403,139 +401,127 @@ enum AIAnalysisRealmStore {
 
     static func autoGuardID(novelID:String,chapter:Int,hash:String,range:NSRange)->String {AIAnalysisSnapshot.digest(novelID+"|\(chapter)|"+hash+"|\(range.location)|\(range.length)")}
     static func protectAutoRange(realm:Realm,novelID:String,chapter:Int,hash:String,range:NSRange){let row=RealmManualDialogueAutoGuard();row.id=autoGuardID(novelID:novelID,chapter:chapter,hash:hash,range:range);realm.add(row,update:.modified)}
-    private static func autoRecord(realm:Realm,draft:AIBatchDraft,create:Bool=false)throws->RealmManualDialogueAutoRun {
-        guard realm.isInWriteTransaction,let id=draft.autoRunID,UUID(uuidString:id) != nil else{throw AIAnalysisError.stale}
-        if let row=realm.object(ofType:RealmManualDialogueAutoRun.self,forPrimaryKey:id){guard row.novelID==draft.novelID,row.first==draft.first,row.last==draft.last else{throw AIAnalysisError.stale};return row}
-        guard create else{throw AIAnalysisError.stale}
-        let row=RealmManualDialogueAutoRun();row.id=id;row.novelID=draft.novelID;row.first=draft.first;row.last=draft.last;realm.add(row);return row
-    }
-    static func beginAutoRun(realm:Realm,draft:AIBatchDraft)throws {let row=try autoRecord(realm:realm,draft:draft,create:true);guard !row.cancelled else{throw AIAnalysisError.stale}}
-    // Page receipt and actual assignments share the same Realm transaction. JSON
-    // checkpoints can safely be replayed after a process interruption.
-    static func applyAutoPage(realm:Realm,draft:AIBatchDraft,page:AIBatchPage,excluded:Set<String>=[])throws->Int {
-        let row=try autoRecord(realm:realm,draft:draft);guard !row.cancelled,draft.autoCancelled != true else{throw AIAnalysisError.stale}
-        var pages=try JSONDecoder().decode([Int:[AutoAssignment]].self,from:Data(row.pagesJSON.utf8))
-        if pages[page.chapter] != nil{return 0}
-        guard page.dialogue != nil,try batchRule(realm:realm,novelID:draft.novelID)==draft.ruleIdentity else{throw AIAnalysisError.stale}
-        let current=try snapshot(realm:realm,novelID:draft.novelID,chapter:page.chapter)
-        guard current.hash==page.source.hash,current.quotes==page.source.quotes else{throw AIAnalysisError.stale}
-        let priorPersonIDs=Set(pages.values.flatMap{$0}.map(\.personID))
-        var recorded:[AutoAssignment]=[]
-        for proposal in draft.effectiveQuotes(page) where draft.mayApply(proposal) && !excluded.contains(proposal.id) {
-            guard let personID=proposal.personID,let quote=current.quotes.first(where:{$0.id==proposal.id}),!current.protects(quote.range),!page.source.protects(quote.range),realm.object(ofType:RealmManualDialogueAutoGuard.self,forPrimaryKey:autoGuardID(novelID:draft.novelID,chapter:page.chapter,hash:current.hash,range:quote.range))==nil else{continue}
-            if let existing=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:personID){guard !existing.isDeleted,existing.novelID==draft.novelID else{continue}}
-            else {
-                guard !priorPersonIDs.contains(personID),let candidate=draft.newPeople.first(where:{$0.id==personID}),AIPersonMatching.exact(candidate.name,in:current.people).isEmpty else{continue}
-                let person=RealmManualDialoguePerson();person.id=candidate.id;person.novelID=draft.novelID;person.name=candidate.name
-                if let voice=candidate.recommendedVoice,let origin=draft.pages.first(where:{$0.newPeople?.contains(where:{$0.id==candidate.id})==true}),let source=try? AIBatchDraft.source(origin.source,voiceCandidates:origin.extractionVoices ?? []){person.speakerID=(try? checkedVoice(voice,proposal:.init(id:candidate.id,name:candidate.name,evidence:candidate.evidence,selectedVoice:voice),snapshot:source,realm:realm)) ?? ""}
-                if let style=candidate.avatarStyle {person.avatarStyleJSON=String(decoding:try JSONEncoder().encode(style),as:UTF8.self)}
-                realm.add(person)
-            }
-            let assignment=RealmManualDialogueAssignment();assignment.novelID=draft.novelID;assignment.chapterNumber=page.chapter;assignment.contentHash=current.hash;assignment.location=quote.range.location;assignment.length=quote.range.length;assignment.kind="person";assignment.personID=personID
-            try FixedChapterDialogueAssignments.append(realm,[assignment]);recorded.append(.init(id:assignment.id,updated:assignment.updatedDate,personID:personID,chapter:page.chapter,hash:current.hash,location:quote.range.location,length:quote.range.length))
-        }
-        pages[page.chapter]=recorded;row.pagesJSON=String(decoding:try JSONEncoder().encode(pages),as:UTF8.self);return recorded.count
-    }
-    static func undoAutoRun(realm:Realm,draft:AIBatchDraft)throws->Int {
-        let row=try autoRecord(realm:realm,draft:draft);return try undoAutoRecord(realm:realm,novelID:draft.novelID,runID:row.id)
-    }
-    static func undoAutoRecord(realm:Realm,novelID:String,runID:String)throws->Int {
-        guard realm.isInWriteTransaction,let row=realm.object(ofType:RealmManualDialogueAutoRun.self,forPrimaryKey:runID),row.novelID==novelID else{throw AIAnalysisError.stale};row.cancelled=true
-        let pages=try JSONDecoder().decode([Int:[AutoAssignment]].self,from:Data(row.pagesJSON.utf8));var removed=0
-        for item in pages.values.flatMap({$0}) {
-            guard let a=FixedChapterDialogueAssignments.find(realm,novelID:novelID,chapter:item.chapter,id:item.id),!a.isDeleted,a.novelID==novelID,a.updatedDate==item.updated,a.kind=="person",a.personID==item.personID,a.chapterNumber==item.chapter,a.contentHash==item.hash,a.location==item.location,a.length==item.length,realm.object(ofType:RealmManualDialogueAutoGuard.self,forPrimaryKey:autoGuardID(novelID:novelID,chapter:item.chapter,hash:item.hash,range:NSRange(location:item.location,length:item.length)))==nil else{continue}
-            if !FixedChapterDialogueAssignments.legacyProjection(realm,novelID:novelID,chapter:item.chapter) {
-                try FixedChapterDialogueAssignments.replace(realm,row:a,with:nil)
-            }
-            else { RealmUtil.Delete(realm:realm,model:a) }
-            removed+=1
-        }
-        return removed
-    }
-    static func autoStatus(realm:Realm,draft:AIBatchDraft)throws->(Int,Bool) {
-        guard let id=draft.autoRunID,let row=realm.object(ofType:RealmManualDialogueAutoRun.self,forPrimaryKey:id) else{throw AIAnalysisError.stale}
-        guard row.novelID==draft.novelID,row.first==draft.first,row.last==draft.last else{throw AIAnalysisError.stale}
-        let pages=try JSONDecoder().decode([Int:[AutoAssignment]].self,from:Data(row.pagesJSON.utf8))
-        guard pages.keys.sorted()==Array(draft.first..<(draft.first+pages.count)),pages.count<=draft.completedPages else{throw AIAnalysisError.stale}
-        return (pages.count,row.cancelled)
-    }
-    static func autoHistory(realm:Realm,novelID:String)throws->[AutoRunSummary] {try realm.objects(RealmManualDialogueAutoRun.self).filter("novelID = %@",novelID).map{row in .init(id:row.id,first:row.first,last:row.last,applied:try JSONDecoder().decode([Int:[AutoAssignment]].self,from:Data(row.pagesJSON.utf8)).count,cancelled:row.cancelled)}}
     static func batchRule(realm:Realm,novelID:String,allowUnconfigured:Bool=false)throws->String {
         if let rule=DialogueRuleStore.configured(realm:realm,novelID:novelID){return rule.rawValue}
         if allowUnconfigured{return DialogueRuleStore.effective(realm:realm,novelID:novelID).rawValue}
         throw AIAnalysisError.stale
     }
-    private static func reviewReceiptID(_ draft:AIBatchDraft)->String? {
-        draft.reviewAdoptionID.map{"review-adoption:"+AIAnalysisSnapshot.digest(draft.novelID+"|"+$0+"|"+String(draft.first)+"|"+String(draft.completedPages))}
+    static let directProgress = "direct-progress"
+
+    /// One device-local overwrite-only checkpoint per book. The real persons
+    /// and chapter snapshot remain the only durable assignment values.
+    private static func directProgressID(_ novelID: String) -> String {
+        "direct-progress:" + AIAnalysisSnapshot.digest(novelID)
     }
-    static func hasAdoptedCompletedPages(realm:Realm,draft:AIBatchDraft)->Bool {
-        guard let id=reviewReceiptID(draft) else{return false}
-        return realm.object(ofType:RealmManualDialogueAutoGuard.self,forPrimaryKey:id) != nil
+
+    static func beginDirectRun(realm: Realm, draft: AIBatchDraft) throws {
+        guard realm.isInWriteTransaction, let run = draft.directRunID,
+              UUID(uuidString: run) != nil, draft.pages.count == 1,
+              draft.pages[0].dialogue == nil, !draft.phases.extractsPeople || draft.pages[0].newPeople == nil
+        else { throw AIAnalysisError.stale }
+        try draft.validateStructure()
+        let rule = try batchRule(realm: realm, novelID: draft.novelID, allowUnconfigured: !draft.phases.infersSpeakers)
+        let source = try snapshot(realm: realm, novelID: draft.novelID, chapter: draft.first)
+        guard rule == draft.ruleIdentity, source.hash == draft.pages[0].source.hash,
+              source.quotes == draft.pages[0].source.quotes, source.authoredGeneration == nil else { throw AIAnalysisError.stale }
+        let key = directProgressID(draft.novelID)
+        let row = realm.object(ofType: RealmManualDialogueAIPhaseReceipt.self, forPrimaryKey: key)
+            ?? RealmManualDialogueAIPhaseReceipt()
+        if row.realm == nil {
+            row.id = key; row.novelID = draft.novelID; row.disposition = directProgress
+            realm.add(row)
+        }
+        guard row.disposition == directProgress, row.novelID == draft.novelID else { throw AIAnalysisError.stale }
+        if row.runID == run { return }
+        row.runID = run; row.chapter = 0; row.phase = ""; row.contentHash = ""; row.ruleIdentity = rule
     }
-    static func adoptCompletedPages(realm:Realm,draft:AIBatchDraft)throws->AIAnalysisApplySummary {
-        guard realm.isInWriteTransaction,let id=reviewReceiptID(draft) else{throw AIAnalysisError.stale}
-        if hasAdoptedCompletedPages(realm:realm,draft:draft){return .init(unchanged:draft.completedPages)}
-        let result=try applyBatch(realm:realm,draft:draft.completedPrefix())
-        // Separate key namespace from SHA-only automatic protected ranges; this
-        // record type is device-local and excluded from CloudKit and backup.
-        let receipt=RealmManualDialogueAutoGuard();receipt.id=id;realm.add(receipt)
-        return result
-    }
-    static func applyBatch(realm:Realm,draft original:AIBatchDraft)throws->AIAnalysisApplySummary {
-        guard realm.isInWriteTransaction,original.complete,original.autoRunID==nil else{throw AIAnalysisError.stale}
-        let draft=try original.rebasedReview(rule:batchRule(realm:realm,novelID:original.novelID,allowUnconfigured:!original.phases.infersSpeakers)){try snapshot(realm:realm,novelID:original.novelID,chapter:$0)} ?? original
-        try draft.validateCurrent(rule:batchRule(realm:realm,novelID:draft.novelID,allowUnconfigured:!draft.phases.infersSpeakers)){try snapshot(realm:realm,novelID:draft.novelID,chapter:$0)}
-        var people:[RealmManualDialoguePerson]=[], assignments:[RealmManualDialogueAssignment]=[]
-        var existingVoiceUpdates:[(RealmManualDialoguePerson,String)]=[]
-        for detection in draft.existingDetections where draft.acceptedExistingVoices?.contains(detection.personID)==true {
-            guard let voice=detection.recommendation,
-                  let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:detection.personID),
-                  !person.isDeleted,person.novelID==draft.novelID,
-                  !hasValidSpeechSetting(person.speakerID,realm:realm),
-                  let page=draft.pages.first(where:{$0.existingDetections?.contains(detection)==true}) else{continue}
-            let snapshot=try AIBatchDraft.source(page.source,voiceCandidates:page.extractionVoices ?? [])
-            let proposal=AIPersonProposal(id:detection.personID,name:detection.name,evidence:detection.evidence,selectedVoice:voice)
-            existingVoiceUpdates.append((person,try checkedVoice(voice,proposal:proposal,snapshot:snapshot,realm:realm)))
+
+    static func applyDirectCompletedPhases(realm: Realm, draft: AIBatchDraft) throws -> AIAnalysisApplySummary {
+        guard realm.isInWriteTransaction, let run = draft.directRunID,
+              UUID(uuidString: run) != nil, draft.autoRunID == nil,
+              draft.localPendingRunID == nil, draft.reviewAdoptionID == nil else { throw AIAnalysisError.stale }
+        try draft.validateStructure()
+        let rule = try batchRule(realm: realm, novelID: draft.novelID, allowUnconfigured: !draft.phases.infersSpeakers)
+        guard rule == draft.ruleIdentity else { throw AIAnalysisError.stale }
+        let key = directProgressID(draft.novelID)
+        guard let saved = realm.object(ofType: RealmManualDialogueAIPhaseReceipt.self, forPrimaryKey: key),
+              saved.novelID == draft.novelID, saved.disposition == directProgress,
+              saved.runID == run, saved.ruleIdentity == rule else { throw AIAnalysisError.stale }
+        func order(_ mode: AIAnalysisMode) -> Int { mode == .people ? 0 : 1 }
+        let prior: (Int, Int)?
+        if saved.chapter == 0 {
+            guard saved.phase.isEmpty, saved.contentHash.isEmpty else { throw AIAnalysisError.stale }
+            prior = nil
+        } else {
+            guard let page = draft.pages.first(where: {$0.chapter == saved.chapter}),
+                  let mode = AIAnalysisMode(rawValue: saved.phase), page.source.hash == saved.contentHash,
+                  (mode == .people ? draft.phases.extractsPeople && page.newPeople != nil
+                                   : draft.phases.infersSpeakers && page.dialogue != nil) else { throw AIAnalysisError.stale }
+            prior = (saved.chapter, order(mode))
         }
-        var aliasUpdates:[(RealmManualDialoguePerson,String)]=[]
-        for base in draft.basePeople {
-            let aliases=draft.mergedAliases(base.id);guard !aliases.isEmpty else{continue}
-            guard let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:base.id),!person.isDeleted else{throw AIAnalysisError.stale}
-            let json=try CharacterAliases.encode(base.aliases+aliases,canonical:base.name)
-            try CharacterAliases.checkAmbiguity(aliases,personID:base.id,novelID:draft.novelID,realm:realm)
-            aliasUpdates.append((person,json))
-        }
-        for candidate in draft.newPeople where draft.isAccepted(candidate.id) {
-            guard realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:candidate.id)==nil else{throw AIAnalysisError.stale}
-            let person=RealmManualDialoguePerson();person.id=candidate.id;person.novelID=draft.novelID;person.name=draft.provisionalName(candidate)
-            person.aliasesJSON=try CharacterAliases.encode(draft.provisionalAliases(candidate)+draft.mergedAliases(candidate.id),canonical:person.name)
-            let voice:String
-            if let manual=draft.personVoices?[candidate.id] {
-                guard manual.isEmpty || hasValidSpeechSetting(manual,realm:realm) else{throw AIAnalysisError.stale};voice=manual
-            } else if let recommendation=candidate.recommendedVoice {
-                guard let page=draft.pages.first(where:{$0.newPeople?.contains(where:{$0.id==candidate.id})==true}) else{throw AIAnalysisError.invalidResult}
-                let snapshot=try AIBatchDraft.source(page.source,voiceCandidates:page.extractionVoices ?? [])
-                voice=try checkedVoice(recommendation,proposal:.init(id:candidate.id,name:candidate.name,evidence:candidate.evidence,selectedVoice:recommendation,voiceReason:candidate.voiceReason),snapshot:snapshot,realm:realm)
-            }else{voice=""}
-            person.speakerID=voice
-            if let manual=draft.personAvatars?[candidate.id]{person.avatarStyleJSON=manual}
-            else if let style=candidate.avatarStyle{person.avatarStyleJSON=String(decoding:try JSONEncoder().encode(style),as:UTF8.self)}
-            people.append(person)
-        }
-        for page in draft.pages where draft.phases.infersSpeakers {
-            guard page.dialogue != nil else{throw AIAnalysisError.stale}
-            for proposal in draft.effectiveQuotes(page) where draft.mayApply(proposal) {
-                guard let person=proposal.personID,let quote=page.source.quotes.first(where:{$0.id==proposal.id}),!page.source.protects(quote.range) else{throw AIAnalysisError.protectedAssignment}
-                let a=RealmManualDialogueAssignment();a.novelID=draft.novelID;a.chapterNumber=page.chapter;a.contentHash=page.source.hash;a.location=quote.range.location;a.length=quote.range.length;a.kind="person";a.personID=person;assignments.append(a)
+        var summary = AIAnalysisApplySummary()
+        for page in draft.pages {
+            let phases: [AIAnalysisMode] = (draft.phases.extractsPeople && page.newPeople != nil ? [.people] : [])
+                + (draft.phases.infersSpeakers && page.dialogue != nil ? [.dialogue] : [])
+            let remaining = phases.filter { mode in
+                guard let prior else { return true }
+                return (page.chapter, order(mode)) > prior
+            }
+            guard !remaining.isEmpty else { continue }
+            let fresh = try snapshot(realm: realm, novelID: draft.novelID, chapter: page.chapter)
+            guard fresh.hash == page.source.hash, fresh.quotes == page.source.quotes,
+                  fresh.authoredGeneration == nil, page.source.authoredGeneration == nil,
+                  !FixedChapterDialogueAssignments.legacyProjection(realm, novelID: draft.novelID, chapter: page.chapter)
+            else { throw AIAnalysisError.stale }
+            for mode in remaining {
+                if mode == .people {
+                    guard let candidates = page.newPeople else { throw AIAnalysisError.stale }
+                    let evidenceSource = try AIBatchDraft.source(page.source, voiceCandidates: page.extractionVoices ?? [])
+                    var currentPeople = fresh.people
+                    for candidate in candidates where draft.isAccepted(candidate.id) {
+                        // No write over a UUID already present (including tombstones),
+                        // no replacement based only on a shared display name.
+                        guard realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: candidate.id) == nil,
+                              AIPersonMatching.exact(candidate.name, in: currentPeople).isEmpty else { continue }
+                        let row = RealmManualDialoguePerson()
+                        row.id = candidate.id; row.novelID = draft.novelID; row.name = candidate.name
+                        if let voice = candidate.recommendedVoice {
+                            row.speakerID = (try? checkedVoice(voice, proposal: .init(id: candidate.id,
+                                name: candidate.name, evidence: candidate.evidence, selectedVoice: voice),
+                                snapshot: evidenceSource, realm: realm)) ?? ""
+                        }
+                        if let style = candidate.avatarStyle {
+                            row.avatarStyleJSON = String(decoding: try JSONEncoder().encode(style), as: UTF8.self)
+                        }
+                        realm.add(row)
+                        currentPeople.append(.init(id: row.id, name: row.name, speakerID: row.speakerID))
+                        summary.newPeople += 1
+                    }
+                } else {
+                    var rows: [RealmManualDialogueAssignment] = []
+                    let quotes = Dictionary(uniqueKeysWithValues: fresh.quotes.map { ($0.id, $0) })
+                    for proposal in draft.effectiveQuotes(page) where draft.mayApply(proposal) {
+                        guard let personID = proposal.personID, let quote = quotes[proposal.id],
+                              !fresh.protects(quote.range), !page.source.protects(quote.range),
+                              realm.object(ofType: RealmManualDialogueAutoGuard.self, forPrimaryKey:
+                                autoGuardID(novelID: draft.novelID, chapter: page.chapter, hash: fresh.hash, range: quote.range)) == nil,
+                              let person = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: personID),
+                              person.novelID == draft.novelID, !person.isDeleted, person.aiReviewState.isEmpty else { continue }
+                        let row = RealmManualDialogueAssignment()
+                        row.novelID = draft.novelID; row.chapterNumber = page.chapter; row.contentHash = fresh.hash
+                        row.location = quote.range.location; row.length = quote.range.length
+                        row.kind = "person"; row.personID = personID
+                        rows.append(row)
+                    }
+                    try FixedChapterDialogueAssignments.append(realm, rows)
+                    summary.assignments += rows.count
+                }
+                saved.chapter = page.chapter; saved.phase = mode.rawValue; saved.contentHash = fresh.hash
             }
         }
-        // All validation precedes mutation; the caller owns the single Realm transaction.
-        for (person,aliases) in aliasUpdates{person.aliasesJSON=aliases;person.updatedDate=Date()}
-        for (person,voice) in existingVoiceUpdates{person.speakerID=voice;person.updatedDate=Date()}
-        for person in people{realm.add(person)}
-        try FixedChapterDialogueAssignments.append(realm,assignments)
-        return .init(newPeople:people.count,assignments:assignments.count,voices:existingVoiceUpdates.count)
+        return summary
     }
+
     static func snapshot(realm:Realm,novelID:String,chapter:Int,includeVoiceOnly:Bool=false,excludingPendingRunID:String?=nil)throws->AIAnalysisSnapshot {
         guard let novel=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID),!novel.isDeleted,
               let bulk=RealmStoryBulk.SearchStoryBulkWith(realm:realm,novelID:novelID,chapterNumber:chapter),
@@ -1688,7 +1674,6 @@ final class IsolatedCurrentStateFixture {
     private let directory: URL
     private let config: Realm.Configuration
 
-    private var removeOnRelease = true
     init(objectTypes: [ObjectBase.Type]) throws {
         let nonce = UUID().uuidString
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ai-current-state-" + nonce, isDirectory: true)
@@ -1702,63 +1687,12 @@ final class IsolatedCurrentStateFixture {
         Self.lock.lock(); Self.files[file.resolvingSymlinksInPath().path] = key; Self.lock.unlock()
     }
 
-    #if KOTO_OFFLINE_PENDING_PREVIEW && DEBUG && targetEnvironment(simulator)
-    static func acceptsTrialDirectory(_ directory: URL) -> Bool {
-        #if KOTO_AUTHORED_SYNC_LAB
-        let alternateBundle = "com.limuraproducts.cloudkitoperationlab"
-        #else
-        let alternateBundle = "com.limuraproducts.kotosekai.offlinependingpreview"
-        #endif
-        guard Bundle.main.bundleIdentifier == alternateBundle,
-              ProcessInfo.processInfo.environment["REALM_DISABLE_UPDATE_CHECKER"] == "1",
-              let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-        else { return false }
-        #if KOTO_AUTHORED_SYNC_LAB && !KOTO_AUTHORED_SYNC_LAB_PEOPLE
-        let names = ["OfflineDialogueTrialV1"]
-        #elseif KOTO_AUTHORED_SYNC_LAB
-        let names = ["OfflineDialogueTrialV1","OfflinePeopleTrialV1"]
-        #else
-        let names = ["OfflineDialogueTrialV1","OfflinePeopleTrialV1","OfflineCastTrialV1","OfflineUnifiedAuthoredTrialV1"]
-        #endif
-        let expected = names.map { support.appendingPathComponent($0,isDirectory:true).resolvingSymlinksInPath().standardizedFileURL.path }
-        let resolved = directory.resolvingSymlinksInPath().standardizedFileURL
-        return resolved.path == directory.standardizedFileURL.path &&
-            expected.contains(resolved.deletingLastPathComponent().path) &&
-            resolved.lastPathComponent.hasPrefix("ai-current-state-")
-    }
-    init(objectTypes: [ObjectBase.Type], trialDirectory: URL, reopen: Bool) throws {
-        guard Self.acceptsTrialDirectory(trialDirectory) else { throw AIAnalysisError.stale }
-        let file = trialDirectory.appendingPathComponent("fixture.realm")
-        let keyFile = trialDirectory.appendingPathComponent("scratch.key")
-        let fm=FileManager.default
-        let key: Data
-        if reopen {
-            guard fm.fileExists(atPath:file.path),
-                  file.resolvingSymlinksInPath().path == file.standardizedFileURL.path,
-                  keyFile.resolvingSymlinksInPath().path == keyFile.standardizedFileURL.path,
-                  try keyFile.resourceValues(forKeys:[.fileSizeKey]).fileSize == 64 else { throw AIAnalysisError.stale }
-            key=try Data(contentsOf:keyFile)
-            guard key.count==64 else { throw AIAnalysisError.stale }
-        } else {
-            try fm.createDirectory(at:trialDirectory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
-            var random=SystemRandomNumberGenerator()
-            key=Data((0..<64).map{_ in UInt8.random(in:.min ... .max,using:&random)})
-            try key.write(to:keyFile,options:.withoutOverwriting)
-            try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:keyFile.path)
-        }
-        directory=trialDirectory
-        config = .init(fileURL:file,encryptionKey:key,schemaVersion:RealmUtil.currentSchemaVersion,objectTypes:objectTypes)
-        removeOnRelease=false
-        Self.lock.lock(); Self.files[file.resolvingSymlinksInPath().path]=key; Self.lock.unlock()
-    }
-    #endif
-    
     func open() throws -> Realm { try Realm(configuration: config) }
 
     deinit {
         let path = directory.appendingPathComponent("fixture.realm").resolvingSymlinksInPath().path
         Self.lock.lock(); Self.files.removeValue(forKey: path); Self.lock.unlock()
-        if removeOnRelease { try? FileManager.default.removeItem(at: directory) }
+        try? FileManager.default.removeItem(at: directory)
     }
 
     static func permits(_ realm: Realm) -> Bool {

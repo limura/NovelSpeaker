@@ -3655,3 +3655,152 @@ extension AIReviewCloudBoundaryTests {
     }
 }
 #endif
+
+#if targetEnvironment(simulator)
+extension AIReviewCloudBoundaryTests {
+    @MainActor func testRetiredAdoptionMigrationKeepsOrdinaryDataAndDirectCursor() throws {
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent("retired-ai-"+UUID().uuidString,isDirectory:true)
+        try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:false)
+        defer { try? FileManager.default.removeItem(at:dir) }
+        let file=dir.appendingPathComponent("synthetic.realm")
+        let types:[ObjectBase.Type]=[RealmManualDialogueAutoGuard.self,RealmManualDialoguePerson.self,
+                                    RealmManualDialogueChapterAssignments.self,RealmManualDialogueAIPhaseReceipt.self]
+        try autoreleasepool {
+            let old=try Realm(configuration:.init(fileURL:file,schemaVersion:37,objectTypes:types))
+            try old.write {
+                for id in ["review-adoption:"+String(repeating:"a",count:64),String(repeating:"b",count:64)] {
+                    let row=RealmManualDialogueAutoGuard();row.id=id;old.add(row)
+                }
+                let person=RealmManualDialoguePerson();person.id="confirmed-cast";person.novelID="fixture";person.name="人物";old.add(person)
+                let page=RealmManualDialogueChapterAssignments()
+                page.id="chapter";page.novelID="fixture";page.chapterNumber=1;page.payload=Data([1,2,3]);old.add(page)
+                let cursor=RealmManualDialogueAIPhaseReceipt()
+                cursor.id="direct-progress:fixture";cursor.disposition=AIAnalysisRealmStore.directProgress;old.add(cursor)
+            }
+        }
+        let realm=try Realm(configuration:.init(fileURL:file,schemaVersion:RealmUtil.currentSchemaVersion,
+                                               migrationBlock:RealmUtil.MigrateFunc,objectTypes:types))
+        XCTAssertEqual(Array(realm.objects(RealmManualDialogueAutoGuard.self).map(\.id)),[String(repeating:"b",count:64)])
+        XCTAssertEqual(realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"confirmed-cast")?.name,"人物")
+        XCTAssertEqual(realm.object(ofType:RealmManualDialogueChapterAssignments.self,forPrimaryKey:"chapter")?.payload,Data([1,2,3]))
+        XCTAssertEqual(realm.object(ofType:RealmManualDialogueAIPhaseReceipt.self,forPrimaryKey:"direct-progress:fixture")?.disposition,
+                       AIAnalysisRealmStore.directProgress)
+    }
+
+    @MainActor func testDirectPublicationAllModesIsCanonicalAndReplaySafe() throws {
+        for phases: AIBatchPhases in [.peopleOnly, .dialogueOnly, .both] {
+            let novel = "synthetic-direct-" + UUID().uuidString
+            let text = "アカリが来た。「一つ目」 次郎が言った。「二つ目」"
+            let rule = DialogueDetectionRule.japanese
+            let db = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString,
+                                                    schemaVersion: RealmUtil.currentSchemaVersion))
+            let existing = RealmManualDialoguePerson()
+            existing.novelID = novel; existing.name = "次郎"
+            let body = NovelSpeaker.Story(url: "", subtitle: "", content: text, novelID: novel,
+                                          chapterNumber: 1, downloadDate: Date())
+            try db.write {
+                let n = RealmNovel()
+                n.novelID = novel; n.type = .UserCreated; n.dialogueDetectionRuleRaw = rule.rawValue
+                db.add(n); db.add(existing)
+                RealmStoryBulk.SetStoryWith(realm: db, story: body)
+            }
+            let snapshot = try AIAnalysisRealmStore.snapshot(realm: db, novelID: novel, chapter: 1)
+            let first = try XCTUnwrap(snapshot.quotes.first)
+            let second = try XCTUnwrap(snapshot.quotes.last)
+            XCTAssertNotEqual(first.id, second.id)
+            let candidate = AIBatchPerson(id: UUID().uuidString, name: "アカリ", evidence: "アカリが来た")
+            var draft = try AIBatchDraft.begin(first: 1, last: 1, source: snapshot, rule: rule.rawValue,
+                connectionID: UUID().uuidString, identity: String(repeating: "b", count: 64), phases: phases)
+            draft.directRunID = UUID().uuidString
+            try db.write {try AIAnalysisRealmStore.beginDirectRun(realm:db,draft:draft)}
+            draft.pages[0].newPeople = phases.extractsPeople ? [candidate] : []
+            if phases.infersSpeakers {
+                // User edited one line while the request was in flight.
+                try db.write {
+                    try FixedChapterDialogueAssignments.edit(db, novelID: novel, chapter: 1, expectedBodyHash: snapshot.hash,
+                                                             ranges: [second.range], kind: "normal")
+                }
+                draft.pages[0].dialogue = .init(quotes: [
+                    .init(id: first.id, personID: phases.extractsPeople ? candidate.id : existing.id),
+                    .init(id: second.id, personID: existing.id)
+                ])
+            }
+            let result = try db.write {try AIAnalysisRealmStore.applyDirectCompletedPhases(realm: db, draft: draft)}
+            XCTAssertEqual(result.newPeople, phases.extractsPeople ? 1 : 0)
+            XCTAssertEqual(result.assignments, phases.infersSpeakers ? 1 : 0)
+            if phases.extractsPeople {
+                XCTAssertEqual(db.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: candidate.id)?.aiReviewState, "")
+            }
+            let before = try FixedChapterDialogueAssignments.read(db, novelID: novel, chapter: 1)
+            if phases.infersSpeakers {
+                XCTAssertEqual(before?.entries.first(where: {$0.range == second.range})?.kind, "normal")
+                XCTAssertEqual(before?.entries.first(where: {$0.range == first.range})?.personID,
+                               phases.extractsPeople ? candidate.id : existing.id)
+            } else { XCTAssertNil(before) }
+            XCTAssertTrue(db.objects(RealmManualDialogueAssignment.self).isEmpty)
+            XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).count, 1)
+
+            // Crash after the Realm commit but before deleting the old disk
+            // checkpoint. Deliberate edits must still survive cached replay.
+            try db.write {
+                if let inserted = db.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: candidate.id) {db.delete(inserted)}
+                if phases.infersSpeakers {
+                    try FixedChapterDialogueAssignments.edit(db, novelID: novel, chapter: 1, expectedBodyHash: snapshot.hash,
+                                                             ranges: [first.range], kind: nil)
+                }
+            }
+            let afterHandEdit = try FixedChapterDialogueAssignments.read(db, novelID: novel, chapter: 1)
+            XCTAssertEqual(try db.write { try AIAnalysisRealmStore.applyDirectCompletedPhases(realm: db, draft: draft) }, .init())
+            XCTAssertNil(db.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: candidate.id))
+            XCTAssertEqual(try FixedChapterDialogueAssignments.read(db, novelID: novel, chapter: 1), afterHandEdit)
+            XCTAssertNoThrow(try ManualDialogueStore.requireNoLocalAIReviewBeforeCopy(db))
+            let dest = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString,
+                                                       schemaVersion: RealmUtil.currentSchemaVersion))
+            try ManualDialogueStore.copy(from: db, to: dest)
+            XCTAssertEqual(dest.objects(RealmManualDialogueAIPhaseReceipt.self).first?.runID, draft.directRunID)
+            try db.write { ManualDialogueStore.pruneDetachedReceipts(db,novelID: novel,chapter: 1,oldHash: snapshot.hash) }
+            XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).count, 1)
+        }
+    }
+
+    @MainActor func testDirectPublicationKeepsEarlierPhaseAndCompletesExplicitZero() throws {
+        let novel = "synthetic-direct-partial-" + UUID().uuidString
+        let rule = DialogueDetectionRule.japanese
+        let text = "アカリが来た。「一つ目」"
+        let db = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString,
+                                                schemaVersion: RealmUtil.currentSchemaVersion))
+        func story(_ text: String) -> NovelSpeaker.Story {
+            .init(url: "", subtitle: "", content: text, novelID: novel,
+                  chapterNumber: 1, downloadDate: Date())
+        }
+        try db.write {
+            let n = RealmNovel()
+            n.novelID = novel; n.type = .UserCreated; n.dialogueDetectionRuleRaw = rule.rawValue
+            db.add(n); RealmStoryBulk.SetStoryWith(realm: db, story: story(text))
+        }
+        let snap = try AIAnalysisRealmStore.snapshot(realm: db, novelID: novel, chapter: 1)
+        var draft = try AIBatchDraft.begin(first: 1,last: 1,source: snap,rule: rule.rawValue,
+                       connectionID: UUID().uuidString,identity: String(repeating:"a",count:64),phases:.both)
+        draft.directRunID = UUID().uuidString
+        try db.write {try AIAnalysisRealmStore.beginDirectRun(realm:db,draft:draft)}
+        draft.pages[0].newPeople = [] // a real empty extraction; no person record
+        XCTAssertEqual(try db.write { try AIAnalysisRealmStore.applyDirectCompletedPhases(realm: db,draft:draft) }, .init())
+        XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).first?.phase, AIAnalysisMode.people.rawValue)
+        draft.pages[0].dialogue = .init(quotes:snap.quotes.map{.init(id:$0.id,personID:nil)})
+        try db.write {RealmStoryBulk.SetStoryWith(realm: db, story: story("追記。" + text))}
+        XCTAssertThrowsError(try db.write {try AIAnalysisRealmStore.applyDirectCompletedPhases(realm: db,draft:draft)})
+        XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).first?.phase, AIAnalysisMode.people.rawValue)
+        XCTAssertNil(try FixedChapterDialogueAssignments.read(db, novelID: novel, chapter: 1))
+        try db.write {RealmStoryBulk.SetStoryWith(realm: db, story: story(text))}
+        XCTAssertEqual(try db.write {try AIAnalysisRealmStore.applyDirectCompletedPhases(realm: db,draft:draft)}, .init())
+        XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).first?.phase, AIAnalysisMode.dialogue.rawValue)
+        XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).count, 1)
+        var next = try AIBatchDraft.begin(first: 1,last: 1,source: snap,rule: rule.rawValue,
+                       connectionID: UUID().uuidString,identity: String(repeating:"a",count:64),phases:.both)
+        next.directRunID = UUID().uuidString
+        try db.write {try AIAnalysisRealmStore.beginDirectRun(realm:db,draft:next)}
+        XCTAssertThrowsError(try db.write {try AIAnalysisRealmStore.applyDirectCompletedPhases(realm:db,draft:draft)})
+        XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).first?.runID, next.directRunID)
+    }
+}
+#endif

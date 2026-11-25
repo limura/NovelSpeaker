@@ -4353,6 +4353,15 @@ First release.
 "AIBatch_CloseAuto" = "Close automatic run (keep assignments)";
 "AIBatch_AutoDone" = "Automatic application finished.";
 "AIBatch_MaximumRange" = "Use maximum range (%d pages)";
+"AIBatch_MinimumRange" = "Use minimum range (1 page)";
+"AIBatch_LongRangeWarning" = "This range exceeds 10 pages. Because AI analyzes one page at a time, an early mistake may affect later pages. This can use a substantial amount of your AI allowance.";
+"AIBatch_FirstInput" = "First page";
+"AIBatch_LastInput" = "Last page";
+"AIBatch_InvalidRangeInput" = "Enter a first and last page between 1 and %d. The last page must not precede the first.";
+"AIBatch_RangeInputDone" = "Done";
+"AIBatch_DirectNotice" = "Each completed phase is applied immediately. Existing characters and dialogue assignments are kept.";
+"AIBatch_DirectDone" = "AI results have been applied.";
+"AIBatch_DiscardDirectWork" = "Discard unfinished work (keep applied results)";
 "AIBatch_NextStage" = "Next: page %d — %@";
 "AIBatch_SavedChunks" = "Saved request results: %d";
 "AIBatch_ResponseUnknown" = "The previous request may have been submitted, but its response was not saved. Explicit resume may send that request again.";

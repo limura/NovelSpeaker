@@ -114,7 +114,8 @@ final class MemoryTraceLogger {
     // 25 -> 26: optional per-setting Irodori system fallback; empty preserves existing behavior.
     // 26 -> 27: additive character aliases; empty JSON is serialized even when clearing cloud aliases.
     // 36 -> 37: additive chapter assignment snapshot table. Old rows are untouched.
-    static let currentSchemaVersion : UInt64 = 37
+    // 37 -> 38: drop the retired device-local automatic-application Undo journal.
+    static let currentSchemaVersion : UInt64 = 38
     // Fixed chapter assignments add an independent record type; older
     // releases may ignore that unpublished feature without losing ordinary sync.
     static let cloudCompatibleSchemaVersion:UInt64 = 31
@@ -236,6 +237,20 @@ final class MemoryTraceLogger {
     }
 
     static func MigrateFunc(migration:Migration, oldSchemaVersion:UInt64) {
+        // Remove only the retired device-local Undo ledger, not the
+        // ordinary people/assignments or the active direct-run cursor.
+        if oldSchemaVersion < 38 {
+            _ = migration.deleteData(forType: "RealmManualDialogueAutoRun")
+            let guards = RealmManualDialogueAutoGuard.className()
+            if migration.oldSchema.objectSchema.contains(where: {$0.className == guards}),
+               migration.newSchema.objectSchema.contains(where: {$0.className == guards}) {
+                migration.enumerateObjects(ofType: guards) { old, new in
+                    guard let key = old?["id"] as? String, key.hasPrefix("review-adoption:"),
+                          let new else { return }
+                    migration.delete(new)
+                }
+            }
+        }
         if oldSchemaVersion < 30,
            let old = migration.oldSchema.objectSchema.first(where: { $0.className == RealmManualDialoguePerson.className() }),
            !old.properties.contains(where: { $0.name == "avatarStyleJSON" }) {
@@ -4352,16 +4367,6 @@ extension RealmManualDialogueChapterAssignments:CanWriteIsDeleted {}
     override class func primaryKey()->String?{"id"}
 }
 
-// Device-local journal. Never registered with IceCream or included in manual backups.
-@objc final class RealmManualDialogueAutoRun: Object {
-    @objc dynamic var id=""
-    @objc dynamic var novelID=""
-    @objc dynamic var first=0
-    @objc dynamic var last=0
-    @objc dynamic var cancelled=false
-    @objc dynamic var pagesJSON="{}"
-    override class func primaryKey()->String?{"id"}
-}
 @objc final class RealmManualDialogueAutoGuard: Object {
     @objc dynamic var id=""
     override class func primaryKey()->String?{"id"}

@@ -2117,8 +2117,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         savePosition();preparePage()
     }
     #endif
-    var batchReviewContext:AIBatchPageReviewContext?
-    var onCloseBatchReview:(()->Void)?
     private var isEditableIsolatedTrial: Bool {
         #if DEBUG && targetEnvironment(simulator)
         return isIsolatedPreview && isolatedTrialAssignment != nil
@@ -2140,8 +2138,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         return false
         #endif
     }
-    private var batchDraft:AIBatchDraft?
-    private var batchMode:Bool{batchReviewContext != nil}
     fileprivate let documentView = ManualDialogueTextView()
     private struct Person: Equatable { let id: String; let name: String; let speakerID: String; let aliasesJSON: String; let avatar: ManualDialogueAvatarStyle?; var pending = false }
     private struct Assignment: Equatable { let id: String; let range: NSRange; let hash: String; let kind: String; let personID: String; let speakerID: String; var pending = false }
@@ -2165,10 +2161,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     private let assignButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
     private let actionBar = UIStackView()
-    private let aiConfirmButton = UIButton(type: .system)
-    private var aiConfirmHeight: NSLayoutConstraint?
     private let batchBar=UIStackView()
-    private let batchAdoptButton=UIButton(type:.system)
     private let batchResumeButton=UIButton(type:.system)
     private let batchSummaryButton=UIButton(type:.system)
     private var batchBarHeight:NSLayoutConstraint?
@@ -2176,17 +2169,11 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     private let ordinaryBatchOwner=UUID()
     private var ordinaryBatchDraft:AIBatchDraft?
     private var ownsOrdinaryBatch=false
-    private var documentDisplaysBatch=false
-    private var ordinaryBatchStatus=""
     #if DEBUG && targetEnvironment(simulator)
     private var batchFixtureStore:AIConnectionStore?
     private var batchFixtureCompatible:AICompatibleConnection?
     #endif
     private var restoreOnAppearance = false
-    private var aiReview: AISavedDialogueReview?
-    private var withheldAIRanges: [NSRange: String] = [:]
-    private var aiRanges: [NSRange: (id:String, person:String)] = [:]
-    private let aiReviews = AIDialogueReviewStore()
     private let selectionOutline = CAShapeLayer()
     private let invalidOutline = CAShapeLayer()
     private var peopleByID: [String: Person] = [:]
@@ -2247,17 +2234,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             button.titleLabel?.minimumScaleFactor = 0.7
         }
         view.addSubview(selectionBar)
-        aiConfirmButton.translatesAutoresizingMaskIntoConstraints = false
-        aiConfirmButton.accessibilityIdentifier = "ManualDialogueConfirmAI"
-        aiConfirmButton.addTarget(self, action:#selector(confirmAICandidates),for:.touchUpInside)
-        view.addSubview(aiConfirmButton)
-        aiConfirmHeight = aiConfirmButton.heightAnchor.constraint(equalToConstant:0)
-        aiConfirmHeight?.isActive = true
-        aiConfirmButton.isHidden = true
         batchBar.axis = .horizontal;batchBar.distribution = .fillEqually
         batchBar.backgroundColor = .secondarySystemBackground
         batchBar.translatesAutoresizingMaskIntoConstraints=false;view.addSubview(batchBar)
-        for (button,key,title,action) in [(batchAdoptButton,"Adopt","Adopt completed pages",#selector(adoptOrdinaryBatch)),(batchResumeButton,"Resume","Resume batch",#selector(resumeOrdinaryBatch)),(batchSummaryButton,"Summary","Summary",#selector(summaryOrdinaryBatch))] {
+        for (button,key,title,action) in [(batchResumeButton,"Resume","Resume batch",#selector(resumeOrdinaryBatch)),(batchSummaryButton,"Summary","Summary",#selector(summaryOrdinaryBatch))] {
             button.setTitle(NSLocalizedString("AIBatch_Ordinary"+key,value:title,comment:""),for:.normal)
             button.titleLabel?.adjustsFontSizeToFitWidth=true;button.titleLabel?.minimumScaleFactor=0.8
             button.accessibilityIdentifier="ManualDialogueBatch"+key;button.addTarget(self,action:action,for:.touchUpInside)
@@ -2282,13 +2262,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         NSLayoutConstraint.activate([
             documentView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
             documentView.leadingAnchor.constraint(equalTo: view.leadingAnchor), documentView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            documentView.bottomAnchor.constraint(equalTo: aiConfirmButton.topAnchor),
-            aiConfirmButton.bottomAnchor.constraint(equalTo: batchBar.topAnchor),
+            documentView.bottomAnchor.constraint(equalTo: batchBar.topAnchor),
             batchBar.leadingAnchor.constraint(equalTo:view.safeAreaLayoutGuide.leadingAnchor),
             batchBar.trailingAnchor.constraint(equalTo:view.safeAreaLayoutGuide.trailingAnchor),
             batchBar.bottomAnchor.constraint(equalTo:selectionBar.topAnchor),
-            aiConfirmButton.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
-            aiConfirmButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             selectionBar.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
             selectionBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
             selectionBar.heightAnchor.constraint(equalToConstant: 44), selectionBar.bottomAnchor.constraint(equalTo: actionBar.topAnchor),
@@ -2298,7 +2275,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let aiItem=UIBarButtonItem(title:"AI",style:.plain,target:self,action:#selector(openAIAttribution))
         aiItem.accessibilityLabel=NSLocalizedString("IrodoriL10n_Ask_AI_to_infer_dialogue_speakers", value: "Ask AI to infer dialogue speakers", comment: "Irodori and AI interface");aiItem.accessibilityIdentifier="ManualDialogueAI"
         peopleItem.accessibilityIdentifier="ManualDialoguePeople"
-        navigationItem.rightBarButtonItems = isIsolatedPreview ? [] : batchMode ? [peopleItem] : [peopleItem, aiItem]
+        navigationItem.rightBarButtonItems = isIsolatedPreview ? [] : [peopleItem, aiItem]
         #if DEBUG && targetEnvironment(simulator)
         if isIsolatedPreview {
             var items = isIsolatedCastTrial ? [peopleItem] : []
@@ -2308,7 +2285,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             navigationItem.rightBarButtonItems=items
         }
         #endif
-        if batchMode{let done=UIBarButtonItem(title:NSLocalizedString("AIBatch_ReviewDone",value:"Done",comment:""),style:.done,target:self,action:#selector(closeBatchReview));done.accessibilityIdentifier="AIBatchReviewDone";navigationItem.leftBarButtonItem=done}
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapDocument(_:)))
         tap.delegate = self; documentView.addGestureRecognizer(tap)
         documentView.didLayout = { [weak self] in self?.updateGutter() }
@@ -2317,7 +2293,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         userImageToken=NotificationCenter.default.addObserver(forName:ManualDialogueUserImageStore.changed,object:nil,queue:.main){[weak self] _ in self?.refreshMetadata(force:true)}
         batchLeaseToken=NotificationCenter.default.addObserver(forName:AIBatchReviewStore.leaseReleased,object:nil,queue:.main){[weak self] note in
             guard let self,(note.object as? String)==self.novelID,self.navigationController?.topViewController === self,
-                  !self.ownsOrdinaryBatch,#available(iOS 16,*),self.onCloseBatchReview==nil else{return}
+                  !self.ownsOrdinaryBatch,#available(iOS 16,*) else{return}
             if self.refreshOrdinaryBatch(){self.preparePage()}
         }
         RestartObservers()
@@ -2327,7 +2303,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     func RestartObservers() {
         StopObservers()
         preparePage()
-        if batchMode || isIsolatedPreview{return}
+        if isIsolatedPreview{return}
         RealmUtil.RealmBlock { realm in
             tokens = [DialogueRuleStore.observe(realm: realm, novelID: novelID) { [weak self] in
                 // Initial resolution writes during preparation. Its result is
@@ -2356,13 +2332,13 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         if !capturedToolbarState { toolbarWasHidden = navigationController?.isToolbarHidden ?? true; capturedToolbarState = true }
         applySemanticBars()
         navigationController?.setToolbarHidden(true, animated: animated)
-        if !isIsolatedPreview,#available(iOS 16,*),onCloseBatchReview==nil,refreshOrdinaryBatch() {preparePage()}
+        if !isIsolatedPreview,#available(iOS 16,*),refreshOrdinaryBatch() {preparePage()}
         else if document != nil { refreshMetadata(); applyDisplayStyle() }
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // A pushed overview can release its draft lease after viewWillAppear.
-        if !isIsolatedPreview,#available(iOS 16,*),onCloseBatchReview==nil,refreshOrdinaryBatch(){preparePage()}
+        if !isIsolatedPreview,#available(iOS 16,*),refreshOrdinaryBatch(){preparePage()}
         guard document != nil else { return }
         let restore = restoreOnAppearance
         restoreOnAppearance = false
@@ -2459,8 +2435,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             return
         }
         #endif
-        if #available(iOS 16,*),onCloseBatchReview==nil{_ = refreshOrdinaryBatch()}
-        if let context=batchReviewContext{prepareBatchPage(context);return}
+        if #available(iOS 16,*){_ = refreshOrdinaryBatch()}
         loading = true; updateControls()
         let token = UUID(); preparation = token
         let novel = novelID, requestedChapter = chapterNumber
@@ -2496,7 +2471,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         self.preparationCount += 1
         self.lastChapter = max(1, lastChapter); self.chapterNumber = min(max(1, requestedChapter), self.lastChapter)
         self.ruleReady = rule != nil
-        self.documentDisplaysBatch=false
         self.document = document
         _ = self.navigationState.recentIndices(chapter: self.chapterNumber, document: document)
         let saved = self.navigationState.pages[self.chapterNumber]
@@ -2520,29 +2494,8 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         #endif
         self.recordFeedbackGeometry(); if !self.isIsolatedPreview { self.offerRuleChoiceIfNeeded() }
     }
-    @objc private func closeBatchReview(){onCloseBatchReview?()}
-    private func prepareBatchPage(_ context:AIBatchPageReviewContext){
-        loading=true;updateControls()
-        do {
-            let draft=try context.current();guard let page=draft.pages.first(where:{$0.chapter==chapterNumber && draft.isReviewable($0)}),let rule=DialogueDetectionRule(rawValue:draft.ruleIdentity) else{throw AIAnalysisError.stale}
-            batchDraft=draft;let value=ManualDialogueEditorDocument(page.source.content,rule:rule)
-            guard value.hash==page.source.hash,value.candidates.map(\.range)==page.source.quotes.map(\.range) else{throw AIAnalysisError.stale}
-            documentDisplaysBatch=true;document=value;lastChapter=context.lastChapter;ruleReady=true;selected=[];activeByRange.removeAll()
-            let projected=DialogueDisplayProjection(value);projection=projected;documentView.text=projected.text
-            quoteElements=value.candidates.indices.map{ManualDialogueQuoteElement(editor:self,index:$0)}
-            loading=false;displaySignature="";setupAccessibility();applyDisplayStyle();refreshMetadata(force:true)
-            title=String(format:NSLocalizedString("IrodoriL10n_Characters_and_dialogue",value:"Characters and dialogue %@/%@",comment:""),String(chapterNumber),String(lastChapter))
-            navigationItem.prompt=NSLocalizedString("AIBatch_ReviewDraft",value:"AI draft — not applied",comment:"")
-            if onCloseBatchReview != nil {navigationItem.leftBarButtonItem?.title=String(format:NSLocalizedString("AIBatch_ReviewList",value:"Draft: %d pages",comment:""),draft.completedPages)}
-            restorePosition(navigationState.pages[chapterNumber]);updateControls()
-        }catch{loading=false;ruleReady=false;updateControls();maintenanceError(error)}
-    }
     private func refreshMetadata(force: Bool = false) {
         guard let document else { return }
-        if let context=batchReviewContext{
-            do{batchDraft=try context.current();ruleReady=true;navigationItem.prompt=NSLocalizedString("AIBatch_ReviewDraft",value:"AI draft — not applied",comment:"")}
-            catch{ruleReady=false;selected=[];aiRanges=[:];withheldAIRanges=[:];navigationItem.prompt=NSLocalizedString("AIBatch_ReviewStale",value:"Text or settings changed — editing unavailable",comment:"");patch(Set(candidates.indices));updateControls();return}
-        }
         let oldPeople = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) })
         let oldVoiceIDs = Set(voices.map { $0.0 }),oldVoiceLabels=voiceLabels
         let old = activeByRange
@@ -2559,7 +2512,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         if !isIsolatedPreview {RealmUtil.RealmBlock { realm in
             people = realm.objects(RealmManualDialoguePerson.self).filter("isDeleted = false AND novelID = %@ AND aiReviewState != %@", novelID, AIAnalysisRealmStore.rejectedState)
                 .map { Person(id: $0.id, name: $0.name, speakerID: $0.speakerID, aliasesJSON: $0.aliasesJSON, avatar: ManualDialogueAvatarStyle.decode($0.avatarStyleJSON), pending:$0.aiReviewState==AIAnalysisRealmStore.pendingState) }.sorted { $0.name < $1.name }
-            if let draft=batchDraft{people += draft.visibleNewPeople.filter{draft.isAccepted($0.id)}.map{Person(id:$0.id,name:draft.provisionalName($0),speakerID:draft.provisionalVoice($0),aliasesJSON:"[]",avatar:draft.provisionalAvatar($0))};people.sort{$0.name<$1.name}}
             voiceLabels=RealmSpeakerSetting.selectionLabels(realm:realm)
             voices = realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false")
                 .filter { $0.type != "IRODORI" || UUID(uuidString: $0.voiceIdentifier) != nil }
@@ -2594,7 +2546,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let previousSlots = isIsolatedPreview ? colorSlots : UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:]
         let seeded = ManualDialogueVisualStyle.slots(keys: colorKeys, preserving: previousSlots)
         let newSlots = ManualDialogueVisualStyle.slots(keys: Set(people.map { "person:" + $0.id }), preserving: seeded)
-        if !isIsolatedPreview,!batchMode,newSlots != previousSlots { UserDefaults.standard.set(newSlots, forKey: preferenceKey) }
+        if !isIsolatedPreview,newSlots != previousSlots { UserDefaults.standard.set(newSlots, forKey: preferenceKey) }
         let changedColorKeys = Set(colorSlots.keys).union(newSlots.keys).filter { colorSlots[$0] != newSlots[$0] }
         colorSlots = newSlots
         var changed = Set<Int>()
@@ -2602,20 +2554,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             let a = activeByRange[range]
             if force || old[range] != a || a.map({ changedPeople.contains($0.personID) || changedVoices.contains($0.speakerID) || changedVoices.contains(newPeople[$0.personID]?.speakerID ?? "") || changedColorKeys.contains(colorKey($0) ?? "") }) == true {
                 if let i = document.indexByRange[range] { changed.insert(i) }
-            }
-        }
-        let oldCandidates = aiRanges
-        let oldWithheld = withheldAIRanges
-        let oldAlternatives = aiReview?.alternatives
-        let oldConflicts = aiReview?.result.competingSpeakers
-        let previousCandidates = Set(oldCandidates.keys).union(oldWithheld.keys)
-        if !isIsolatedPreview {reloadAICandidates()}
-        for range in previousCandidates.union(aiRanges.keys).union(withheldAIRanges.keys) {
-            let oldCandidate = oldCandidates[range], newCandidate = aiRanges[range]
-            if oldCandidate?.id != newCandidate?.id || oldCandidate?.person != newCandidate?.person
-                || oldWithheld[range] != withheldAIRanges[range] || oldAlternatives != aiReview?.alternatives || oldConflicts != aiReview?.result.competingSpeakers
-                || newCandidate.map({ changedPeople.contains($0.person) || changedColorKeys.contains("person:" + $0.person) }) == true {
-                if let index = document.indexByRange[range] { changed.insert(index) }
             }
         }
         if force { changed.formUnion(candidates.indices) }
@@ -2687,7 +2625,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         return ceil(2 * lineHeight + lineSpacing)
     }
     private func avatarPerson(_ index: Int) -> Person? {
-        guard let id = assignment(index)?.personID ?? aiRanges[candidates[index].range]?.person else { return nil }
+        guard let id = assignment(index)?.personID else { return nil }
         return peopleByID[id]
     }
     private func avatarImage(_ index: Int) -> UIImage? {
@@ -2726,10 +2664,8 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             let number = String(format: NSLocalizedString("Dialogue_AccessibilityNumber", value: "Dialogue %d", comment: ""), index + 1)
             let details = String(format: NSLocalizedString("IrodoriL10n_Text_3592cf", value: "%@. %@. %@", comment: "Irodori and AI interface"), String(describing: candidateBadge(index) ?? label(a)), String(describing: candidates[index].text), String(describing: selected.contains(index) ? NSLocalizedString("IrodoriL10n_Selected", value: "Selected", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Not_selected", value: "Not selected", comment: "Irodori and AI interface")))
             element.accessibilityLabel = number + "。 " + details
-            element.accessibilityTraits = batchMode && !canEditBatch(index) ? .staticText : selected.contains(index) ? [.button, .selected] : .button
-            element.accessibilityHint = competingPeople(index).count > 1
-                ? NSLocalizedString("Dialogue_ConflictHint", value: "Double-tap to choose a candidate or toggle selection.", comment: "")
-                : NSLocalizedString("IrodoriL10n_Double_tap_to_toggle_selection_Use_the_assign_button_to_change_selec", value: "Double-tap to toggle selection. Use the assign button to change selected items together.", comment: "Irodori and AI interface")
+            element.accessibilityTraits = selected.contains(index) ? [.button, .selected] : .button
+            element.accessibilityHint = NSLocalizedString("IrodoriL10n_Double_tap_to_toggle_selection_Use_the_assign_button_to_change_selec", value: "Double-tap to toggle selection. Use the assign button to change selected items together.", comment: "Irodori and AI interface")
             let toggleTitle = selected.contains(index)
                 ? NSLocalizedString("Dialogue_DeselectLine", value: "Deselect dialogue", comment: "")
                 : NSLocalizedString("Dialogue_SelectLine", value: "Select dialogue", comment: "")
@@ -2741,7 +2677,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                     guard let self else { return false }; self.selectForAction(index); self.assignSelected(); return true
                 }]
             if isIsolatedPreview && !isEditableIsolatedTrial {actions.removeLast()}
-            if a != nil && !batchMode && !isIsolatedPreview {
+            if a != nil && !isIsolatedPreview {
                 actions.append(UIAccessibilityCustomAction(name: NSLocalizedString("IrodoriL10n_Clear_saved_assignment", value: "Clear saved assignment", comment: "Irodori and AI interface")) { [weak self] _ in
                     guard let self else { return false }; self.confirmClearAssignment(index); return true
                 })
@@ -2754,7 +2690,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 })
             }
             #endif
-            if batchMode && !canEditBatch(index){actions=[];element.accessibilityHint=nil}
             element.accessibilityCustomActions = actions
         }
         documentView.textStorage.endEditing()
@@ -2767,16 +2702,11 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         documentView.accessibilityElements = []
     }
     private func selectForAction(_ index: Int) {
-        guard !batchMode || canEditBatch(index) else{return}
         selected.insert(index); patch([index]); updateControls()
     }
-    private func canEditBatch(_ index:Int)->Bool{
-        guard ruleReady,candidates.indices.contains(index),assignment(index)==nil,let page=batchDraft?.pages.first(where:{$0.chapter==chapterNumber && $0.dialogue != nil}) else{return false}
-        return !page.source.protects(candidates[index].range)
-    }
+
     func toggle(_ index: Int) {
         guard !loading, candidates.indices.contains(index) else { return }
-        if batchMode && !canEditBatch(index){return}
         if !selected.insert(index).inserted { selected.remove(index) }
         patch([index]); updateControls()
         if UIAccessibility.isVoiceOverRunning {
@@ -2794,7 +2724,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }
     }
     private func confirmClearAssignment(_ index: Int) {
-        guard !batchMode,!isIsolatedPreview else{return}
+        guard !isIsolatedPreview else{return}
         let alert = UIAlertController(title: NSLocalizedString("IrodoriL10n_Clear_saved_assignment", value: "Clear saved assignment", comment: "Irodori and AI interface"), message: NSLocalizedString("IrodoriL10n_Return_this_dialogue_to_unassigned", value: "Return this dialogue to unassigned.", comment: "Irodori and AI interface"), preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Remove", value: "Remove", comment: "Irodori and AI interface"), style: .destructive) { [weak self] _ in self?.assignRanges([index], kind: nil) })
         alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"), style: .cancel)); showEditor(alert)
@@ -2812,18 +2742,13 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     private func updateControls() {
         assignButton.setTitle(String(format: NSLocalizedString("IrodoriL10n_Assign", value: "Assign (%@)", comment: "Irodori and AI interface"), String(describing: selected.count)), for: .normal)
-        assignButton.isEnabled = (!isIsolatedPreview || isEditableIsolatedTrial) && !loading && ruleReady && !selected.isEmpty && (!batchMode || batchDraft?.phases.infersSpeakers==true)
-        previousButton.isEnabled = !loading && (batchMode && onCloseBatchReview != nil ? batchDraft?.pages.contains(where:{$0.chapter==chapterNumber-1 && $0.dialogue != nil})==true : chapterNumber > 1)
-        nextButton.isEnabled = !loading && (batchMode && onCloseBatchReview != nil ? batchDraft?.pages.contains(where:{$0.chapter==chapterNumber+1 && $0.dialogue != nil})==true : chapterNumber < lastChapter)
+        assignButton.isEnabled = (!isIsolatedPreview || isEditableIsolatedTrial) && !loading && ruleReady && !selected.isEmpty
+        previousButton.isEnabled = !loading && chapterNumber > 1
+        nextButton.isEnabled = !loading && chapterNumber < lastChapter
         clearButton.isEnabled = !loading && !selected.isEmpty
         reselectButton.isEnabled = canReselectRecentTargets
-        let confirmable = batchMode ? 0 : confirmableAIIDs.count
-        aiConfirmHeight?.constant = confirmable == 0 || loading ? 0 : 44
-        aiConfirmButton.isHidden = confirmable == 0 || loading
-        aiConfirmButton.setTitle(String(format:NSLocalizedString("Dialogue_ConfirmAI", value:"Confirm AI candidates (%d)",comment:""),confirmable),for:.normal)
         let draft=ordinaryBatchDraft
-        batchAdoptButton.isHidden = (draft?.completedPages ?? 0)==0
-        batchResumeButton.isHidden = draft?.complete != false || draft?.reviewAdoptionID != nil
+        batchResumeButton.isHidden = draft==nil
         batchSummaryButton.isHidden = draft==nil
         let visible = draft != nil
         batchBar.isHidden = !visible;batchBarHeight?.constant=visible ? 44:0
@@ -2964,13 +2889,12 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             }
             let index = indices[0]
             let colors = dialogueAppearance(index)
-            let hasConflict = competingPeople(index).count > 1
             let lineHeight = (baseAttributes[.font] as? UIFont)?.lineHeight ?? 22
             button.setAvatar(avatarImage(index), size: avatarSize, custom: avatarPerson(index)?.avatar != nil, textColor: colors.text)
 
             button.setLines(entries.map { entry in
                 (entry.selected ? "✓ " : "") + "#\(entry.number) " + entry.name
-            }, conflictColor: hasConflict ? ManualDialogueVisualStyle.conflictText(on: colors.fill, traits: traitCollection) : nil, lineHeight: lineHeight)
+            }, conflictColor: nil, lineHeight: lineHeight)
             button.accessibilityIdentifier = "ManualDialogueGutter-\(indices[0])"
             button.backgroundColor = colors.fill
             // The real button still handles sighted taps; the quote element represents
@@ -3010,7 +2934,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     #if DEBUG && targetEnvironment(simulator)
     private func isolatedReviewTarget(_ index:Int)->AIReviewCloudBoundary.IsolatedBootstrapGate.DialogueReviewTarget? {
-        guard !batchMode,!loading,let bridge=isolatedDialogueReviewActions,isolatedDialogueReviewRefresh != nil,candidates.indices.contains(index),
+        guard !loading,let bridge=isolatedDialogueReviewActions,isolatedDialogueReviewRefresh != nil,candidates.indices.contains(index),
               let row=assignment(index),row.pending else{return nil}
         let target=AIReviewCloudBoundary.IsolatedBootstrapGate.DialogueReviewTarget(
             novelID:novelID,chapter:chapterNumber,contentHash:contentHash,range:candidates[index].range,rowID:row.id)
@@ -3050,8 +2974,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         #if DEBUG && targetEnvironment(simulator)
         if openIsolatedDialogueReview(index) {return}
         #endif
-        if competingPeople(index).count > 1 { chooseAIAlternative(index) }
-        else { toggle(index) }
+        toggle(index)
     }
     fileprivate var canReselectRecentTargets: Bool {
         guard !loading, let document else { return false }
@@ -3099,7 +3022,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         if let page = capturePosition() { navigationState.save(chapter: chapterNumber, page: page) }
     }
     private func offerRuleChoiceIfNeeded() {
-        guard !batchMode else{return}
         guard !ruleReady, !offeredRuleChoice, !loading, document != nil,
               navigationController?.topViewController === self, viewIfLoaded?.window != nil else { return }
         let hasNovel = RealmUtil.RealmBlock { realm in RealmNovel.SearchNovelWith(realm:realm,novelID:novelID) != nil }
@@ -3107,7 +3029,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         offeredRuleChoice = true; openRuleSettings()
     }
     @objc fileprivate func openRuleSettings() {
-        guard !batchMode,!isIsolatedPreview else{return}
+        guard !isIsolatedPreview else{return}
         guard let document, !loading else { return }
         var raw = ""
         RealmUtil.RealmBlock { realm in raw = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.dialogueDetectionRuleRaw ?? "" }
@@ -3127,137 +3049,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }
         navigationController?.pushViewController(screen, animated: true)
     }
-    private func reloadAICandidates() {
-        aiRanges = [:]
-        withheldAIRanges = [:]
-        aiReview = nil
-        if batchMode {
-            guard ruleReady,let draft=batchDraft,let page=draft.pages.first(where:{$0.chapter==chapterNumber && $0.dialogue != nil}),page.source.hash==contentHash else{return}
-            let proposals=Dictionary(uniqueKeysWithValues:draft.effectiveQuotes(page).map{($0.id,$0)})
-            for quote in page.source.quotes where !page.source.protects(quote.range) && activeByRange[quote.range]==nil {
-                if let proposal=proposals[quote.id],draft.mayApply(proposal),let person=proposal.personID{aiRanges[quote.range]=(quote.id,person)}else{withheldAIRanges[quote.range]="batch-hold"}
-            }
-            return
-        }
-        guard ruleReady, let review = try? aiReviews.load(novelID,chapterNumber),
-              review.snapshot.hash == contentHash,
-              review.snapshot.quotes.map(\.range) == candidates.map(\.range) else { return }
-        aiReview = review
-        let proposals = Dictionary(uniqueKeysWithValues: review.draft.effective(review.result.quotes).map { ($0.id,$0) })
-        for quote in review.snapshot.quotes where activeByRange[quote.range] == nil && !review.snapshot.protects(quote.range) {
-            withheldAIRanges[quote.range] = review.result.withheldQuotes?[quote.id]
-            if let person = proposals[quote.id]?.personID, peopleByID[person] != nil {
-                aiRanges[quote.range] = (quote.id,person)
-            }
-        }
-    }
     private func candidateBadge(_ index:Int) -> String? {
-        let range = candidates[index].range
-        if assignment(index)?.pending == true {return NSLocalizedString("AIBatch_LocalPendingBadge",value:"AI pending",comment:"")+" · "+shortLabel(assignment(index))}
-        if batchMode,assignment(index) != nil{return NSLocalizedString("AIBatch_ReviewProtected",value:"Already assigned",comment:"")+" · "+shortLabel(assignment(index))}
-        if competingPeople(index).count > 1 {
-            return NSLocalizedString("Dialogue_CompetingCandidates", value: "Candidates disagree", comment: "") + " · " + NSLocalizedString("Dialogue_AICandidate", value: "AI candidate", comment: "") + " · " + competingPeople(index).map(\.name).joined(separator: " / ")
-        }
-        let withheld = withheldAIRanges[range].map { reason in
-            switch reason {
-            case "batch-hold":return NSLocalizedString("AIBatch_Withheld",value:"On hold — not applied",comment:"")
-            case "quote-id": return NSLocalizedString("Dialogue_AIConflict", value: "AI returned conflicting speakers", comment: "")
-            case "person-id": return NSLocalizedString("Dialogue_AIInvalidPerson", value: "AI returned an unknown character", comment: "")
-            default: return NSLocalizedString("Dialogue_AIMissingQuote", value: "AI omitted this dialogue", comment: "")
-            }
-        }
-        guard let candidate = aiRanges[range], let person = peopleByID[candidate.person] else { return withheld }
-        let badge = NSLocalizedString("Dialogue_AICandidate",value:"AI candidate",comment:"")
-        if let other = aiReview?.alternatives?[candidate.id], let alternative = peopleByID[other] {
-            let change = NSLocalizedString("Dialogue_AIChange",value:"Changed proposal",comment:"")
-            return ([badge, change, person.name + " → " + alternative.name] + [withheld].compactMap { $0 }).joined(separator: " · ")
-        }
-        return ([badge, person.name] + [withheld].compactMap { $0 }).joined(separator: " · ")
-    }
-    @objc private func confirmAICandidates() {
-        guard !batchMode else{return}
-        let ids = confirmableAIIDs
-        guard let review = aiReview, !ids.isEmpty else { return }
-        var failure: Error?
-        let success = write { realm in
-            do {
-                let fresh = try AIAnalysisRealmStore.snapshot(realm:realm,novelID:novelID,chapter:chapterNumber)
-                guard fresh.hash == review.snapshot.hash, fresh.quotes == review.snapshot.quotes else { throw AIAnalysisError.stale }
-                _ = try AIAnalysisRealmStore.applyQuotes(realm:realm,snapshot:fresh,proposals:review.draft.effective(review.result.quotes),selected:ids)
-            } catch { failure = error }
-        }
-        if let failure { maintenanceError(failure); return }
-        if success {
-            let indices = Set(review.snapshot.quotes.enumerated().filter { ids.contains($0.element.id) }.map(\.offset))
-            removeAICandidates(ids)
-            if UIAccessibility.isVoiceOverRunning {
-                UIAccessibility.post(notification: .announcement, argument: String(format: NSLocalizedString("Dialogue_AccessibilityConfirmedCount", value: "Confirmed %d AI candidates", comment: ""), ids.count))
-            }
-            restoreAccessibilityFocus(to: indices)
-        }
-    }
-    private func removeAICandidates(_ ids:Set<String>) {
-        guard !ids.isEmpty, var review = aiReview else { return }
-        review.result.quotes = review.result.quotes.map { ids.contains($0.id) ? .init(id:$0.id,personID:nil) : $0 }
-        for id in ids {
-            review.result.withheldQuotes?.removeValue(forKey: id)
-            review.result.competingSpeakers?.removeValue(forKey: id)
-            review.draft.corrections.removeValue(forKey:id)
-            review.draft.selected.remove(id)
-            review.alternatives?.removeValue(forKey:id)
-        }
-        do { try aiReviews.save(review) } catch { maintenanceError(error) }
-        reloadAICandidates(); patch(Set(candidates.indices)); updateControls()
-    }
-    private func competingPeople(_ index: Int) -> [Person] {
-        guard candidates.indices.contains(index), let review = aiReview,
-              assignment(index) == nil, review.snapshot.quotes.indices.contains(index) else { return [] }
-        let quote = review.snapshot.quotes[index]
-        guard !review.snapshot.protects(quote.range) else { return [] }
-        let range = candidates[index].range
-        let ids = Set((review.result.competingSpeakers?[quote.id] ?? []) + [aiRanges[range]?.person, review.alternatives?[quote.id]].compactMap { $0 })
-        return ids.compactMap { peopleByID[$0] }.sorted { $0.name < $1.name }
-    }
-    private var confirmableAIIDs: Set<String> {
-        Set(aiRanges.compactMap { range, candidate in
-            guard let index = document?.indexByRange[range], competingPeople(index).count < 2 else { return nil }
-            return candidate.id
-        })
-    }
-    private func chooseAIAlternative(_ index:Int) {
-        guard let review = aiReview, review.snapshot.quotes.indices.contains(index) else { return }
-        let quote = review.snapshot.quotes[index]
-        let choices = competingPeople(index)
-        guard choices.count > 1 else { toggle(index); return }
-        let alert = sheet(NSLocalizedString("Dialogue_CompetingCandidates", value: "Candidates disagree · choose", comment: ""))
-        for person in choices {
-            let title = String(format: NSLocalizedString("Dialogue_AdoptCandidate", value: "Adopt %@", comment: ""), person.name)
-            alert.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in
-                guard let self, var latest = self.aiReview, latest.snapshot.hash == review.snapshot.hash,
-                      self.candidates.indices.contains(index), self.assignment(index) == nil,
-                      self.competingPeople(index).contains(where: { $0.id == person.id }),
-                      latest.snapshot.quotes[index].id == quote.id else { return }
-                latest.result.quotes = latest.result.quotes.map { $0.id == quote.id ? .init(id: $0.id, personID: person.id) : $0 }
-                latest.draft.corrections.removeValue(forKey: quote.id)
-                latest.alternatives?.removeValue(forKey: quote.id)
-                latest.result.competingSpeakers?.removeValue(forKey: quote.id)
-                latest.result.withheldQuotes?.removeValue(forKey: quote.id)
-                do { try self.aiReviews.save(latest) } catch { self.maintenanceError(error); return }
-                self.reloadAICandidates(); self.patch([index]); self.updateControls()
-                self.restoreAccessibilityFocus(to: [index])
-            })
-        }
-        let selectionTitle = selected.contains(index)
-            ? NSLocalizedString("Dialogue_DeselectLine", value: "Deselect dialogue", comment: "")
-            : NSLocalizedString("Dialogue_SelectLine", value: "Select dialogue", comment: "")
-        alert.addAction(UIAlertAction(title: selectionTitle, style: .default) { [weak self] _ in
-            self?.toggle(index)
-            self?.restoreAccessibilityFocus(to: [index])
-        })
-        alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel",value:"Cancel",comment:""),style:.cancel) { [weak self] _ in
-            self?.restoreAccessibilityFocus(to: [index])
-        })
-        showEditor(alert)
+        guard assignment(index)?.pending == true else{return nil}
+        return NSLocalizedString("AIBatch_LocalPendingBadge",value:"AI pending",comment:"")+" · "+shortLabel(assignment(index))
     }
     @objc private func openAIAttribution(){openAIAnalysis(mode:.dialogue)}
     fileprivate func openAIAnalysis(mode:AIAnalysisMode) {
@@ -3268,7 +3062,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             return
         }
         #endif
-        guard #available(iOS 16,*),!loading,onCloseBatchReview==nil else{return}
+        guard #available(iOS 16,*),!loading else{return}
         _ = refreshOrdinaryBatch()
         preview.stop();savePosition()
         var testingStore: AIConnectionStore?
@@ -3288,99 +3082,22 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             testingCompatible = AICompatibleConnection(store: store, http: AIAnalysisUIFixture.HTTP())
         }
         #endif
-        openBatchAnalysis(testingStore:testingStore,testingCompatible:testingCompatible,entryMode:mode)
+        openBatchAnalysis(testingStore:testingStore,testingCompatible:testingCompatible)
     }
 
     @available(iOS 16, *)
-    private func openLegacyAIReview(chapter:Int,mode:AIAnalysisMode,testingStore:AIConnectionStore?,testingCompatible:AICompatibleConnection?) {
-        do {if try aiReviews.load(novelID,chapter,mode:mode)==nil{return}}catch {}
-        guard let overview=navigationController?.topViewController else{return}
-        let inlineDialogue=mode == .dialogue && ordinaryBatchDraft==nil
-        let screen=AIAnalysisView(novelID:novelID,chapter:chapter,mode:mode,onFinished:{[weak self,weak overview] in
-            if inlineDialogue,let self,let navigation=self.navigationController {
-                self.chapterNumber=chapter;navigation.popToViewController(self,animated:true)
-            }else if let overview {overview.navigationController?.popToViewController(overview,animated:true)}
-        },addPerson:{[weak self] raw in
-            guard let self else{throw AIAnalysisError.stale}
-            let name=try CharacterAliases.name(raw),person=RealmManualDialoguePerson();person.novelID=self.novelID;person.name=name
-            guard self.write({realm in realm.add(person)}) else{throw AIConnectionError.storage_failed}
-            return AIAnalysisPerson(id:person.id,name:name,speakerID:person.speakerID)
-        },store:testingStore,compatible:testingCompatible,onChoosePage:{[weak overview] in
-            guard let overview else{return};overview.navigationController?.popToViewController(overview,animated:true)
-        },integratedDialogue:inlineDialogue,legacyReviewOnly:true,load:{[weak self] chapter in
-            guard let self else{throw AIAnalysisError.stale}
-            var result:Result<AIAnalysisSnapshot,Error>!
-            RealmUtil.RealmBlock{realm in result=Result{try AIAnalysisRealmStore.snapshot(realm:realm,novelID:self.novelID,chapter:chapter,includeVoiceOnly:mode == .people)}}
-            return try result.get()
-        },apply:{[weak self] snapshot,result,selected,merge in
-            guard let self,snapshot.novelID==self.novelID else{throw AIAnalysisError.stale}
-            var error:Error?,count=AIAnalysisApplySummary()
-            let saved=self.write {realm in
-                do {
-                    count = try mode == .people
-                        ? AIAnalysisRealmStore.applyPeople(realm:realm,snapshot:snapshot,proposals:result.people,selected:selected,mergeTargets:merge,plan:result.peoplePlan)
-                        : AIAnalysisApplySummary(assignments:AIAnalysisRealmStore.applyQuotes(realm:realm,snapshot:snapshot,proposals:result.quotes,selected:selected,assignmentIDs:result.assignmentIDs))
-                } catch let caught {error=caught}
-            }
-            if let error{throw error};guard saved else{throw AIConnectionError.storage_failed};return count
-        })
-        navigationController?.pushViewController(UIHostingController(rootView:screen),animated:true)
-    }
-    @available(iOS 16, *)
     private func detachOrdinaryBatch() {
         if ownsOrdinaryBatch {ordinaryBatchStore.release(novelID,owner:ordinaryBatchOwner);ownsOrdinaryBatch=false}
-        if onCloseBatchReview==nil {batchReviewContext=nil;ordinaryBatchDraft=nil;batchDraft=nil;navigationItem.prompt=nil}
-    }
-    @available(iOS 16, *)
-    private func ordinaryBatchLoad(_ chapter:Int)throws->AIAnalysisSnapshot {
-        try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.snapshot(realm:realm,novelID:novelID,chapter:chapter,includeVoiceOnly:true)}}.get()
-    }
-    @available(iOS 16, *)
-    private func ordinaryBatchRule()throws->String {
-        try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.batchRule(realm:realm,novelID:novelID,allowUnconfigured:true)}}.get()
-    }
-    @available(iOS 16, *)
-    private func batchCommitted(_ draft:AIBatchDraft)->Bool {
-        RealmUtil.RealmBlock{AIAnalysisRealmStore.hasAdoptedCompletedPages(realm:$0,draft:draft)}
+        ordinaryBatchDraft=nil
     }
     @available(iOS 16, *)
     @discardableResult private func refreshOrdinaryBatch()->Bool {
-        let previous=documentDisplaysBatch
-        guard onCloseBatchReview==nil,let draft=try? ordinaryBatchStore.load(novelID),draft.autoRunID==nil,draft.localPendingRunID==nil else{detachOrdinaryBatch();return previous}
-        if !ownsOrdinaryBatch{ownsOrdinaryBatch=ordinaryBatchStore.acquire(novelID,owner:ordinaryBatchOwner)}
+        guard let active=try? ordinaryBatchStore.loadActive(novelID,allowPending:false) else{detachOrdinaryBatch();updateControls();return false}
+        if !ownsOrdinaryBatch {ownsOrdinaryBatch=ordinaryBatchStore.acquire(novelID,owner:ordinaryBatchOwner)}
         guard ownsOrdinaryBatch else{return false}
-        let active:AIBatchDraft
-        do{
-            guard let recovered=try AIBatchReviewAdoption.recover(draft,store:ordinaryBatchStore,rule:ordinaryBatchRule,load:ordinaryBatchLoad,committed:batchCommitted) else{detachOrdinaryBatch();return previous}
-            active=recovered
-        }catch{detachOrdinaryBatch();return previous}
         ordinaryBatchDraft=active
-        lastChapter=max(lastChapter,active.last,RealmUtil.RealmBlock{RealmNovel.SearchNovelWith(realm:$0,novelID:novelID)?.lastChapterNumber ?? 1})
-        if active.pages.contains(where:{$0.chapter==chapterNumber && active.isReviewable($0)}) {
-            let context=AIBatchPageReviewContext(novelID:novelID,chapter:chapterNumber,lastChapter:lastChapter,store:ordinaryBatchStore,owner:ordinaryBatchOwner,load:{[weak self] chapter in guard let self else{throw AIAnalysisError.stale};return try self.ordinaryBatchLoad(chapter)},rule:{[weak self] in guard let self else{throw AIAnalysisError.stale};return try self.ordinaryBatchRule()})
-            batchReviewContext=(try? context.current()) != nil ? context:nil
-        }else{batchReviewContext=nil;batchDraft=nil;navigationItem.prompt=nil}
         updateControls()
-        return previous != (batchReviewContext != nil)
-    }
-    @objc private func adoptOrdinaryBatch() {
-        guard #available(iOS 16,*),ownsOrdinaryBatch,(ordinaryBatchDraft?.completedPages ?? 0)>0 else{return}
-        let title=NSLocalizedString("AIBatch_OrdinaryAdopt",value:"Adopt completed pages",comment:"")
-        let alert=UIAlertController(title:title,message:NSLocalizedString("AIBatch_ApplyNotice",value:"Only selected new characters and compatible dialogue candidates will be saved. Existing assignments will not be overwritten.",comment:""),preferredStyle:.alert)
-        alert.addAction(.init(title:NSLocalizedString("AIBatch_Cancel",value:"Cancel",comment:""),style:.cancel))
-        alert.addAction(.init(title:title,style:.default){[weak self] _ in
-            guard let self,self.ownsOrdinaryBatch else{return}
-            do {
-                guard let draft=try self.ordinaryBatchStore.load(self.novelID) else{throw AIAnalysisError.stale}
-                _ = try AIBatchReviewAdoption.adopt(draft,store:self.ordinaryBatchStore,rule:self.ordinaryBatchRule,load:self.ordinaryBatchLoad,apply:{intent in
-                    var failure:Error?,summary=AIAnalysisApplySummary()
-                    guard self.write(reportError:{failure=$0},allowBatchAdoption:true,{realm in summary=try AIAnalysisRealmStore.adoptCompletedPages(realm:realm,draft:intent)}) else{throw failure ?? AIConnectionError.storage_failed}
-                    return summary
-                },committed:self.batchCommitted)
-                self.preparePage()
-            }catch{self.maintenanceError(error)}
-        })
-        showEditor(alert)
+        return false
     }
     @objc private func resumeOrdinaryBatch() {
         guard #available(iOS 16,*) else{return}
@@ -3402,9 +3119,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
 
     @available(iOS 16, *)
-    private func openBatchAnalysis(testingStore:AIConnectionStore?=nil,testingCompatible:AICompatibleConnection?=nil,directlyResume:Bool=false,entryMode:AIAnalysisMode?=nil,additionalMode:AIAnalysisMode?=nil) {
+    private func openBatchAnalysis(testingStore:AIConnectionStore?=nil,testingCompatible:AICompatibleConnection?=nil,directlyResume:Bool=false) {
         // Overview is part of this editor's flow. Share its lease and keep the
-        // rendered draft intact while the overview is on top.
+        // resumable work intact while the overview is on top.
         if !ownsOrdinaryBatch {ownsOrdinaryBatch=ordinaryBatchStore.acquire(novelID,owner:ordinaryBatchOwner)}
         var batchStore=testingStore,batchCompatible=testingCompatible
         #if DEBUG && targetEnvironment(simulator)
@@ -3420,23 +3137,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             },rule:{[weak self] in
                 guard let self else{throw AIAnalysisError.stale}
                 return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.batchRule(realm:realm,novelID:self.novelID,allowUnconfigured:true)}}.get()
-            },apply:{[weak self] draft in
-                guard let self,draft.novelID==self.novelID else{throw AIAnalysisError.stale}
-                var failure:Error?,summary=AIAnalysisApplySummary()
-                guard self.write(reportError:{failure=$0},{realm in summary=try AIAnalysisRealmStore.adoptCompletedPages(realm:realm,draft:draft)}) else{throw failure ?? AIConnectionError.storage_failed};return summary
-            },reviewCommitted:{draft in
-                RealmUtil.RealmBlock{AIAnalysisRealmStore.hasAdoptedCompletedPages(realm:$0,draft:draft)}
-            },onReviewAvailable:{[weak self] chapter,status in
-                guard let self else{return};self.chapterNumber=chapter;self.ordinaryBatchStatus=status
-                let active=try? self.ordinaryBatchStore.load(self.novelID)
-                let mode=entryMode ?? additionalMode ?? (active?.phases == .peopleOnly || active?.speakerWasFirst == true ? .people:.dialogue)
-                if mode == .people,active?.onePageEntry==true,let people=self.navigationController?.viewControllers.last(where:{$0 is ManualDialoguePeopleViewController}) {
-                    if self.refreshOrdinaryBatch(){self.preparePage()}else{self.refreshMetadata(force:true)}
-                    self.navigationController?.popToViewController(people,animated:true)
-                    self.showSingleExtractionNotice(active)
-                } else {
-                    self.navigationController?.popToViewController(self,animated:true)
-                }
             },localLoad:localPending ? {[weak self] chapter,run in
                 guard let self else{throw AIAnalysisError.stale}
                 return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.snapshot(realm:realm,novelID:self.novelID,chapter:chapter,includeVoiceOnly:true,excludingPendingRunID:run)}}.get()
@@ -3470,48 +3170,19 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 return changed
             }:nil,hasConfiguredRule:ruleReady,onConfigureRule:{[weak self] in
                 guard let self else{return};self.navigationController?.popToViewController(self,animated:false);self.openRuleSettings()
-            },onLegacyReview:{[weak self] chapter,mode in
-                self?.openLegacyAIReview(chapter:chapter,mode:mode,testingStore:batchStore,testingCompatible:batchCompatible)
-            },initialStatus:ordinaryBatchStatus,directlyResume:directlyResume,sharedOwner:ordinaryBatchOwner,entryMode:entryMode,additionalMode:additionalMode,autoBegin:{draft in
-                guard !RealmUtil.IsUseCloudRealm() else{throw AIAnalysisError.stale}
-                try RealmUtil.RealmBlock{realm in Result{try realm.write{try AIAnalysisRealmStore.beginAutoRun(realm:realm,draft:draft)}}}.get()
-            },autoApply:{[weak self] draft in
-                guard let self,!RealmUtil.IsUseCloudRealm() else{throw AIAnalysisError.stale}
-                let status=try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.autoStatus(realm:realm,draft:draft)}}.get();guard !status.1 else{throw AIAnalysisError.stale}
-                for page in draft.pages.filter({$0.dialogue != nil}).dropFirst(status.0) {
-                    // Existing single-page review choices belong to the user, not this run.
-                    let saved=try self.aiReviews.load(draft.novelID,page.chapter)
-                    let excluded=Set(saved?.snapshot.hash==page.source.hash ? saved?.snapshot.quotes.map(\.id) ?? []:[])
-                    var failure:Error?
-                    guard self.write(reportError:{failure=$0},{realm in _=try AIAnalysisRealmStore.applyAutoPage(realm:realm,draft:draft,page:page,excluded:excluded)}) else{throw failure ?? AIConnectionError.storage_failed}
-                }
-                return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.autoStatus(realm:realm,draft:draft)}}.get().0
-            },autoStatus:{draft in
-                guard !RealmUtil.IsUseCloudRealm() else{throw AIAnalysisError.stale}
-                return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.autoStatus(realm:realm,draft:draft)}}.get()
-            },autoUndo:{[weak self] runID in
-                guard let self,!RealmUtil.IsUseCloudRealm() else{throw AIAnalysisError.stale};var failure:Error?,count=0
-                guard self.write(reportError:{failure=$0},{realm in count=try AIAnalysisRealmStore.undoAutoRecord(realm:realm,novelID:self.novelID,runID:runID)}) else{throw failure ?? AIConnectionError.storage_failed};return count
-            },autoHistory:{[weak self] in
-                guard let self,!RealmUtil.IsUseCloudRealm() else{return []}
-                return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.autoHistory(realm:realm,novelID:self.novelID)}}.get()
+            },directlyResume:directlyResume,sharedOwner:ordinaryBatchOwner,beginDirect:{[weak self] draft in
+                guard let self,draft.novelID==self.novelID else{throw AIAnalysisError.stale}
+                try RealmUtil.RealmBlock{realm in Result{try realm.write{
+                    try AIAnalysisRealmStore.beginDirectRun(realm:realm,draft:draft)
+                }}}.get()
+            },publishDirect:{[weak self] draft in
+                guard let self,draft.novelID==self.novelID else{throw AIAnalysisError.stale}
+                var failure:Error?
+                guard self.write(reportError:{failure=$0},{realm in
+                    _ = try AIAnalysisRealmStore.applyDirectCompletedPhases(realm:realm,draft:draft)
+                }) else{throw failure ?? AIConnectionError.storage_failed}
             },windowScene:self.navigationController?.view.window?.windowScene)
             self.navigationController?.pushViewController(UIHostingController(rootView:screen),animated:true)
-    }
-
-    private func showSingleExtractionNotice(_ draft:AIBatchDraft?) {
-        guard let draft,draft.complete,draft.phases.extractsPeople,draft.newPeople.isEmpty else{return}
-        let title=NSLocalizedString("AIBatch_NoNewPeople",value:"No new characters found",comment:"")
-        let names=Array(Set(draft.existingDetections.map(\.name))).sorted()
-        let hasVoice=draft.existingDetections.contains{$0.recommendation != nil}
-        var lines:[String]=[]
-        if !names.isEmpty{lines.append(NSLocalizedString("AIBatch_AlreadyRegistered",value:"Already registered: ",comment:"")+names.joined(separator:", "))}
-        if hasVoice{lines.append(NSLocalizedString("AIBatch_ExistingVoiceAvailable",value:"Voice suggestions are available for registered characters.",comment:""))}
-        let alert=UIAlertController(title:title,message:lines.isEmpty ? nil:lines.joined(separator:"\n"),preferredStyle:.alert)
-        alert.addAction(.init(title:"OK",style:.default))
-        if let coordinator=navigationController?.transitionCoordinator {
-            coordinator.animate(alongsideTransition:nil){[weak self] _ in self?.showEditor(alert)}
-        }else{showEditor(alert)}
     }
 
     @objc private func openPeople() {
@@ -3531,10 +3202,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     fileprivate func editAvatar(_ index: Int) {
         guard people.indices.contains(index) else { return }
         let person = people[index]
-        let draftPerson=batchPersonAccepted(index) != nil
-        guard !draftPerson || batchDraft?.mergedPeople?[person.id]==nil else{return}
         let initialCategory = RealmUtil.RealmBlock { realm -> ManualDialogueAvatar.Category? in
-            if self.batchMode {return ManualDialogueAvatar.initialArtworkCategory(speaker:RealmSpeakerSetting.SearchFromWith(realm:realm,name:person.speakerID),realm:realm)}
             guard let current = realm.object(ofType: RealmManualDialoguePerson.self,forPrimaryKey:person.id),
                   !current.isDeleted,current.novelID==self.novelID,!current.speakerID.isEmpty else { return nil }
             return ManualDialogueAvatar.initialArtworkCategory(speaker:RealmSpeakerSetting.SearchFromWith(realm:realm,name:current.speakerID),realm:realm)
@@ -3546,7 +3214,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 guard let data = try? JSONEncoder().encode(style) else { return false }
                 json = String(decoding: data, as: UTF8.self)
             } else { json = "" }
-            if draftPerson,let context=self.batchReviewContext{do{try context.setAvatar(person.id,style:json);self.refreshMetadata(force:true);return true}catch{return false}}
             var found = false
             let saved = self.write { realm in
                 guard let current = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: person.id),
@@ -3566,7 +3233,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             }
             navigation.popViewController(animated: true)
         },
-            style: person.avatar ?? ManualDialogueAvatar.initial(personID: person.id),allowImageManagement:!draftPerson)
+            style: person.avatar ?? ManualDialogueAvatar.initial(personID: person.id),allowImageManagement:true)
         navigationController?.pushViewController(UIHostingController(rootView: screen), animated: true)
     }
     fileprivate func peopleRows() -> [(String, String)] { people.map { person in
@@ -3574,87 +3241,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         return (person.name,person.pending ? NSLocalizedString("AIBatch_LocalPendingBadge",value:"AI pending",comment:"")+" · "+voice:voice)
     } }
     fileprivate func peopleIDs() -> [String] { people.map(\.id) }
-    fileprivate var isBatchReview:Bool{batchMode}
-    fileprivate var isBatchReviewReady:Bool{batchMode && ruleReady}
-    fileprivate func batchPersonAccepted(_ index:Int)->Bool?{
-        guard let draft=batchDraft,people.indices.contains(index),draft.newPeople.contains(where:{$0.id==people[index].id}) else{return nil}
-        return draft.isAccepted(people[index].id)
-    }
-    fileprivate func batchVoiceDescription(_ index:Int)->String? {
-        guard let draft=batchDraft,people.indices.contains(index),let p=draft.newPeople.first(where:{$0.id==people[index].id}),draft.personVoices?[p.id]==nil,let voice=p.recommendedVoice else{return nil}
-        let proposal=AIPersonProposal(id:p.id,name:p.name,evidence:p.evidence,selectedVoice:voice,voiceReason:p.voiceReason)
-        return String(format:NSLocalizedString("AIBatch_VoiceRecommendation",value:"Recommended voice: %@ — %@",comment:""),voiceLabel(voice.speakerID),proposal.displayVoiceReason)
-    }
-    fileprivate func batchPersonIsMerged(_ index:Int)->Bool{people.indices.contains(index) && batchDraft?.mergedPeople?[people[index].id] != nil}
-    fileprivate func batchCanEditPerson(_ index:Int)->Bool {guard ruleReady,batchPersonAccepted(index) != nil,people.indices.contains(index) else{return false};return batchDraft?.mergedPeople?[people[index].id]==nil}
-    fileprivate func batchMergePerson(_ index:Int){
-        guard batchCanEditPerson(index),let context=batchReviewContext,let draft=batchDraft else{return}
-        let source=people[index]
-        let rows=people.filter{$0.id != source.id && draft.isAccepted($0.id)}.map{($0.id,$0.name)}
-        let picker=ManualPersonMergeTargetPicker(rows:rows){[weak self] target in
-            guard let self else{return};let name=self.peopleByID[target]?.name ?? ""
-            let alert=UIAlertController(title:NSLocalizedString("IrodoriL10n_Merge_characters",value:"Merge characters?",comment:""),message:String(format:NSLocalizedString("AIBatch_MergeNotice",value:"Merge %@ into %@ in this draft? All pending assignments will follow the target. Its voice and icon will be kept.",comment:""),source.name,name),preferredStyle:.alert)
-            alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel",value:"Cancel",comment:""),style:.cancel))
-            alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Merge_characters",value:"Merge characters",comment:""),style:.default){[weak self] _ in guard let self else{return};do{try context.merge(source.id,into:target);self.refreshMetadata(force:true);if let screen=self.navigationController?.viewControllers.last(where:{$0 is ManualDialoguePeopleViewController}){self.navigationController?.popToViewController(screen,animated:true)}else{self.navigationController?.popViewController(animated:true)}}catch{self.maintenanceError(error)}})
-            self.navigationController?.topViewController?.present(alert,animated:true)
-        };navigationController?.pushViewController(picker,animated:true)
-    }
-    fileprivate func batchPersonEvidence(_ index:Int)->String? {
-        guard let draft=batchDraft,people.indices.contains(index) else{return nil}
-        let id=people[index].id
-        return draft.pages.flatMap{page in (page.newPeople ?? []).filter{draft.resolvedPerson($0.id)==id}.map{person in
-            String(format:NSLocalizedString("AIBatch_OriginEntry",value:"Page %d: %@",comment:""),page.chapter,person.name)+"\n"+person.evidence
-        }}.joined(separator:"\n\n")
-    }
-    fileprivate func existingVoiceDraftRows()->[(id:String,name:String,voice:String,accepted:Bool)] {
-        guard let draft=batchDraft,draft.onePageEntry==true else{return []}
-        return RealmUtil.RealmBlock{realm in
-            draft.existingDetections.compactMap{item in
-                guard let recommendation=item.recommendation,let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:item.personID),
-                      !person.isDeleted,person.novelID==novelID,!AIAnalysisRealmStore.hasValidSpeechSetting(person.speakerID,realm:realm) else{return nil}
-                return (id:item.personID,name:person.name,voice:voiceLabel(recommendation.speakerID),accepted:draft.acceptedExistingVoices?.contains(item.personID)==true)
-            }
-        }
-    }
-    fileprivate func toggleExistingVoiceDraft(_ id:String,accepted:Bool) {
-        guard let context=batchReviewContext else{return}
-        do{try context.setExistingVoiceChoice(id,accepted:accepted);refreshMetadata(force:true)}catch{maintenanceError(error)}
-    }
-    fileprivate func rejectedDraftPeople()->[(id:String,name:String)] {
-        guard let draft=batchDraft else{return []}
-        return draft.visibleNewPeople.filter{draft.rejectedPeople.contains($0.id)}.map{($0.id,draft.provisionalName($0))}
-    }
-    fileprivate func restoreDraftPerson(_ id:String){
-        guard let context=batchReviewContext else{return}
-        do{try context.setAccepted(personID:id,accepted:true);refreshMetadata(force:true)}catch{maintenanceError(error)}
-    }
-    fileprivate func rejectDraftPerson(_ index:Int){
-        guard batchCanEditPerson(index),let context=batchReviewContext,let draft=batchDraft else{return}
-        let person=people[index],count=draft.draftReferenceCount(person.id)
-        let title=NSLocalizedString("AIBatch_ReviewRejected",value:"Not accepted",comment:"")
-        let message=String(format:NSLocalizedString("AIBatch_RejectImpact",value:"Reject %@? %d dialogue lines in this draft will be left unassigned. You can restore this character from Rejected candidates.",comment:""),person.name,count)
-        let alert=UIAlertController(title:title,message:message,preferredStyle:.alert)
-        alert.addAction(.init(title:NSLocalizedString("AIBatch_Cancel",value:"Cancel",comment:""),style:.cancel))
-        alert.addAction(.init(title:title,style:.destructive){[weak self] _ in
-            guard let self else{return}
-            do{try context.rejectPerson(person.id,expectedCount:count);self.refreshMetadata(force:true)}catch{self.maintenanceError(error)}
-        })
-        showEditor(alert)
-    }
-    private func renameProvisionalPerson(_ index:Int) {
-        guard batchCanEditPerson(index),let context=batchReviewContext,let draft=batchDraft else{return}
-        let person=people[index]
-        guard let candidate=draft.newPeople.first(where:{$0.id==person.id}) else{return}
-        let editor=ManualCharacterEditor(name:person.name,aliases:draft.provisionalAliases(candidate),save:{[weak self] name,aliases in
-            guard let self else{throw AIAnalysisError.stale}
-            try context.editPerson(person.id,name:name,aliases:aliases)
-            self.refreshMetadata(force:true);self.navigationController?.popViewController(animated:true)
-        },merge:{[weak self] in
-            guard let self,let current=self.people.firstIndex(where:{$0.id==person.id}) else{return}
-            self.batchMergePerson(current)
-        })
-        navigationController?.pushViewController(UIHostingController(rootView:editor),animated:true)
-    }
     fileprivate func novelDefaultSpeakerLabel() -> String {
         RealmUtil.RealmBlock { realm in RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle ?? "" }
     }
@@ -3676,7 +3262,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
 
     fileprivate func staleRows() -> [String] { stale.map { label($0) } }
     fileprivate func peopleAction(_ index: Int) { if people.indices.contains(index) { chooseVoice(person: people[index]) } }
-    fileprivate func renamePerson(_ index: Int) { if people.indices.contains(index) { if batchPersonAccepted(index) != nil {renameProvisionalPerson(index)}else{nameDialog(person: people[index])} } }
+    fileprivate func renamePerson(_ index: Int) { if people.indices.contains(index) { nameDialog(person: people[index]) } }
     fileprivate func removeStale(_ index: Int) {
         guard stale.indices.contains(index) else { return }; let id = stale[index].id
         let alert = UIAlertController(title: NSLocalizedString("IrodoriL10n_Clear_expired_records", value: "Clear expired records", comment: "Irodori and AI interface"), message: NSLocalizedString("IrodoriL10n_Delete_assignments_for_the_previous_text", value: "Delete assignments for the previous text.", comment: "Irodori and AI interface"), preferredStyle: .alert)
@@ -3689,10 +3275,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }); alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"), style: .cancel)); showEditor(alert)
     }
     @discardableResult
-    private func write(reportError: ((Error) -> Void)? = nil, allowBatchAdoption:Bool=false, _ body: (Realm) throws -> Void) -> Bool {
+    private func write(reportError: ((Error) -> Void)? = nil, _ body: (Realm) throws -> Void) -> Bool {
         guard !isIsolatedPreview else{return false}
-        guard onCloseBatchReview==nil || !batchMode || allowBatchAdoption else{reportError?(AIAnalysisError.stale);return false}
-        preview.stop()
+                preview.stop()
         #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
         let localPreview = DeveloperAuthoredProfile.selectedBundle
         #else
@@ -3888,7 +3473,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let page = chapterNumber, hash = contentHash
         picker.onSelect = { [weak self] id in
             guard let self else {return}
-            if self.batchDraft?.newPeople.contains(where:{$0.id==person.id})==true,let context=self.batchReviewContext{do{try context.setVoice(person.id,voice:id);self.refreshMetadata(force:true)}catch{self.maintenanceError(error)};return}
             let saved = self.write { realm in
                 if let stored = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: person.id), !stored.isDeleted,stored.aiReviewState != AIAnalysisRealmStore.rejectedState {
                     stored.speakerID = id; stored.updatedDate = Date()
@@ -3920,7 +3504,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     @objc private func assignSelected() {
         guard !selected.isEmpty else { return }
-        if batchMode{assignBatchSelected();return}
         let title = String(format: NSLocalizedString("IrodoriL10n_Assign_to_selected_dialogue", value: "Assign to selected dialogue (%@)", comment: "Irodori and AI interface"), String(describing: selected.count))
         #if DEBUG && targetEnvironment(simulator)
         if isEditableIsolatedTrial {
@@ -3970,17 +3553,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         host.modalPresentationStyle = .pageSheet
         present(host, animated: true)
     }
-    private func assignBatchSelected(){
-        guard ruleReady,let draft=batchDraft,!selected.isEmpty else{return}
-        let title=String(format:NSLocalizedString("IrodoriL10n_Assign_to_selected_dialogue",value:"Assign to selected dialogue (%@)",comment:""),String(selected.count))
-        let provisional=Set(draft.newPeople.map(\.id))
-        let rows=people.filter{draft.isAccepted($0.id)}.map{person in
-            DialogueAssignmentPicker.Row(title:person.name+(provisional.contains(person.id) ? " · "+NSLocalizedString("Dialogue_AICandidate",value:"AI candidate",comment:""):""),image:ManualDialogueAvatar.image(personID:person.id,style:person.avatar)){[weak self] in self?.assign(kind:"person",personID:person.id)}
-        }
-        let hold=DialogueAssignmentPicker.Row(title:NSLocalizedString("AIBatch_HoldDialogue",value:"Put on hold",comment:""),image:nil){[weak self] in self?.assign(kind:nil)}
-        let picker=DialogueAssignmentPicker(title:title,groups:[rows,[hold]]){[weak self] action in self?.dismiss(animated:true){action?()}}
-        let host=UIHostingController(rootView:picker);host.modalPresentationStyle = .pageSheet;present(host,animated:true)
-    }
     private func addPersonForSelection() {
         guard let navigation = navigationController else {return}
         let screen = DialogueNewPersonForm { [weak self,weak navigation] raw,withVoice in
@@ -4003,13 +3575,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     private func assignRanges(_ indices: Set<Int>, kind: String?, personID: String = "", speakerID: String = "") {
         guard !loading, ruleReady, let document else { return }
-        if let context=batchReviewContext{
-            guard kind==nil || kind=="person",let page=batchDraft?.pages.first(where:{$0.chapter==chapterNumber}) else{return}
-            let valid=indices.filter{candidates.indices.contains($0)};let ranges=Set(valid.map{candidates[$0].range})
-            let ids=Set(page.source.quotes.filter{ranges.contains($0.range)}.map(\.id));guard ids.count==valid.count,!ids.isEmpty else{return}
-            do{try context.revise(chapter:chapterNumber,quotes:ids,personID:kind==nil ? nil:personID);selected=[];navigationState.rememberTargets(chapter:chapterNumber,document:document,indices:valid);refreshMetadata(force:true);savePosition();restoreAccessibilityFocus(to:valid)}catch{maintenanceError(error)}
-            return
-        }
         let validIndices = indices.filter { candidates.indices.contains($0) }
         guard !validIndices.isEmpty else { return }
         let ranges = validIndices.map { candidates[$0].range }
@@ -4025,7 +3590,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             return
         }
         #endif
-        let superseded = Set((aiReview?.snapshot.quotes ?? []).filter { ranges.contains($0.range) }.map(\.id))
         var actuallyApplied=false
         let succeeded = write { realm in
             guard DialogueRuleStore.configured(realm: realm, novelID: novelID) == document.rule else { return }
@@ -4049,7 +3613,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 let recent = UserDefaults.standard.stringArray(forKey:key) ?? []
                 UserDefaults.standard.set(Array(([personID]+recent.filter{$0 != personID}).prefix(3)),forKey:key)
             }
-            removeAICandidates(superseded)
             navigationState.rememberTargets(chapter: chapterNumber, document: document, indices: validIndices)
             clearSelectedDialogues(announce: false); savePosition(); metadataChanged?()
             if UIAccessibility.isVoiceOverRunning {
@@ -4125,13 +3688,6 @@ private struct DialogueNewPersonForm:View {
     }
 }
 
-private final class ManualDraftVoiceRowIdentity:UIStackView {
-    var activateVoice:(()->Void)?
-    override func accessibilityActivate()->Bool {
-        guard let activateVoice else{return false};activateVoice();return true
-    }
-}
-
 private final class ManualDialoguePeopleViewController: UITableViewController {
     weak var editor: ManualDialogueViewController?
     var avatarFocusIndex: Int?
@@ -4172,7 +3728,6 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
         if selectingForDeletion && isMovingFromParent { selectingForDeletion=false; deletionIDs.removeAll(); navigationController?.setToolbarHidden(true,animated:animated) }
     }
     private func updateNavigation() {
-        navigationItem.prompt=editor?.isBatchReview==true ? NSLocalizedString("AIBatch_ReviewDraft",value:"AI draft — not applied",comment:""):nil
         if editor?.isIsolatedCastTrial == true {
             navigationItem.rightBarButtonItems=[];toolbarItems=nil
             return
@@ -4226,13 +3781,11 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             self.selectingForDeletion=false;self.deletionIDs.removeAll();self.updateNavigation();self.refreshPeopleRows()
         }
     }
-    override func numberOfSections(in tableView: UITableView) -> Int { if editor?.isIsolatedCastTrial == true{return 1};if editor?.existingVoiceDraftRows().isEmpty == false{return 5};return editor?.rejectedDraftPeople().isEmpty == false ? 4:3 }
+    override func numberOfSections(in tableView: UITableView) -> Int { editor?.isIsolatedCastTrial == true ? 1:3 }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 4 ? editor?.existingVoiceDraftRows().count ?? 0 : section == 3 ? editor?.rejectedDraftPeople().count ?? 0 : section == 0 ? editor?.peopleRows().count ?? 0 : section == 1 ? 3 : editor?.staleRows().count ?? 0
+        section == 0 ? editor?.peopleRows().count ?? 0 : section == 1 ? 3 : editor?.staleRows().count ?? 0
     }
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
-        if section==4{return NSLocalizedString("AIBatch_ExistingVoices",value:"Voice suggestions for registered characters",comment:"")}
-        if section==3{return editor?.rejectedDraftPeople().isEmpty == false ? NSLocalizedString("AIBatch_RejectedCandidates",value:"Rejected candidates",comment:""):nil}
         return section == 0 ? NSLocalizedString("IrodoriL10n_Characters_names_voices_previews", value: "Characters (names, voices, previews)", comment: "Irodori and AI interface") : section == 1 ? NSLocalizedString("IrodoriL10n_Voice_settings", value: "Voice settings", comment: "Irodori and AI interface") : (editor?.staleRows().isEmpty == false ? NSLocalizedString("DialogueRule_Inactive", value: "Inactive assignments — review required", comment: "") : nil)
     }
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
@@ -4241,27 +3794,6 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
     override func tableView(_ tableView: UITableView, cellForRowAt path: IndexPath) -> UITableViewCell {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         cell.textLabel?.numberOfLines = 0; cell.detailTextLabel?.numberOfLines = 0; cell.accessoryType = .disclosureIndicator
-        if path.section==4,let rows=editor?.existingVoiceDraftRows(),rows.indices.contains(path.row) {
-            let suggestion=rows[path.row]
-            cell.textLabel?.text=suggestion.name;cell.detailTextLabel?.text=suggestion.voice
-            let accept=UISwitch();accept.isOn=suggestion.accepted
-            accept.accessibilityIdentifier="AIBatchVoiceOnly-"+suggestion.id
-            accept.accessibilityLabel=NSLocalizedString("IrodoriL10n_Accept_only_this_character_s_voice",value:"Accept only this character's voice",comment:"")+" "+suggestion.name
-            accept.addAction(UIAction{[weak self,weak accept] _ in
-                guard let accept else{return};self?.editor?.toggleExistingVoiceDraft(suggestion.id,accepted:accept.isOn)
-            },for:.valueChanged)
-            cell.accessoryType = .none;cell.accessoryView=accept;cell.selectionStyle = .none
-            return cell
-        }
-        if path.section==3,let rejected=editor?.rejectedDraftPeople()[path.row] {
-            cell.textLabel?.text=rejected.name
-            let restore=UIButton(type:.system);restore.setTitle(NSLocalizedString("AIBatch_RestoreCandidate",value:"Restore",comment:""),for:.normal)
-            restore.frame.size=CGSize(width:56,height:44);restore.titleLabel?.adjustsFontSizeToFitWidth=true;restore.titleLabel?.minimumScaleFactor=0.75;restore.accessibilityIdentifier="AIBatchRestoreCandidate-"+rejected.id
-            restore.accessibilityLabel=String(format:NSLocalizedString("AIBatch_RestoreCandidateAccessibility",value:"Restore %@ to AI candidates",comment:""),rejected.name)
-            restore.addAction(UIAction{[weak self] _ in self?.editor?.restoreDraftPerson(rejected.id)},for:.touchUpInside)
-            cell.accessoryType = .none;cell.accessoryView=restore;cell.selectionStyle = .none
-            return cell
-        }
         if path.section == 0, let row = editor?.peopleRows()[path.row] {
             cell.textLabel?.text = row.0; cell.detailTextLabel?.text = row.1
             cell.imageView?.image = editor?.peopleAvatar(path.row)?.withRenderingMode(.alwaysOriginal)
@@ -4270,9 +3802,6 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             cell.imageView?.clipsToBounds = true
             cell.imageView?.isAccessibilityElement = false
             cell.imageView?.accessibilityElementsHidden = true
-            if let accepted=editor?.batchPersonAccepted(path.row) {
-                return candidateCell(at:path,row:row,accepted:accepted)
-            }
             if selectingForDeletion, let ids=editor?.peopleIDs(),ids.indices.contains(path.row) {
                 let id=ids[path.row], selected=deletionIDs.contains(id)
                 let icon=UIImageView(image:UIImage(systemName:selected ? "checkmark.circle.fill" : "circle"))
@@ -4340,53 +3869,8 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             preview.widthAnchor.constraint(equalToConstant: 44).isActive = true; rename.widthAnchor.constraint(equalToConstant: 44).isActive = true
         return actions
     }
-    private func candidateCell(at path:IndexPath,row:(String,String),accepted:Bool)->UITableViewCell {
-        let cell=UITableViewCell(style:.default,reuseIdentifier:nil),index=path.row
-        cell.backgroundColor=UIColor.systemBlue.withAlphaComponent(0.09)
-        cell.isAccessibilityElement=false
-        let identifier=editor?.peopleIDs()[index] ?? String(index)
-        cell.accessibilityIdentifier="AIBatchReviewPerson-"+identifier
-        func label(_ value:String,_ style:UIFont.TextStyle)->UILabel {
-            let label=UILabel();label.text=value;label.font = .preferredFont(forTextStyle:style)
-            label.adjustsFontForContentSizeCategory=true;label.numberOfLines=0
-            return label
-        }
-        let name=label(row.0,.body),voice=label(row.1,.subheadline)
-        voice.textColor = .secondaryLabel
-        let image=UIImageView(image:editor?.peopleAvatar(index)?.withRenderingMode(.alwaysOriginal))
-        image.contentMode = .scaleAspectFit;image.isAccessibilityElement=false
-        NSLayoutConstraint.activate([image.widthAnchor.constraint(equalToConstant:36),image.heightAnchor.constraint(equalToConstant:36)])
-        let text=UIStackView(arrangedSubviews:[name,voice]);text.axis = .vertical
-        let identity=ManualDraftVoiceRowIdentity(arrangedSubviews:[image,text]);identity.activateVoice={[weak self] in self?.editor?.peopleAction(index)};identity.axis = .horizontal;identity.alignment = .center;identity.spacing=8
-        identity.isAccessibilityElement=true;identity.accessibilityLabel=[row.0,row.1].filter{!$0.isEmpty}.joined(separator:", ")
-        identity.accessibilityTraits = .button;identity.accessibilityIdentifier="AIBatchReviewVoice-"+identifier
-        let controls=personControls(index:index,name:row.0)
-        let header=UIStackView(arrangedSubviews:[identity,controls])
-        header.axis=traitCollection.preferredContentSizeCategory.isAccessibilityCategory ? .vertical:.horizontal
-        header.alignment=header.axis == .horizontal ? .center:.leading
-        header.spacing=8
-        let status=NSLocalizedString(accepted ? "AIBatch_ReviewAccepted":"AIBatch_ReviewRejected",value:accepted ? "Accepted":"Not accepted",comment:"")
-        let badge=NSLocalizedString("Dialogue_AICandidate",value:"AI candidate",comment:"")+" · "+status
-        let statusText=label(badge,.subheadline);statusText.accessibilityIdentifier="AIBatchReviewStatus-"+identifier
-        let reject=UIButton(type:.system)
-        reject.setTitle(NSLocalizedString("AIBatch_ReviewRejected",value:"Not accepted",comment:""),for:.normal)
-        reject.accessibilityIdentifier="AIBatchRejectCandidate-"+identifier
-        reject.accessibilityLabel=(reject.title(for:.normal) ?? "")+" "+row.0
-        reject.addAction(UIAction{[weak self] _ in self?.editor?.rejectDraftPerson(index)},for:.touchUpInside)
-        NSLayoutConstraint.activate([reject.widthAnchor.constraint(greaterThanOrEqualToConstant:44),reject.heightAnchor.constraint(equalToConstant:44)])
-        let strip=UIStackView(arrangedSubviews:[statusText,reject]);strip.axis = .horizontal;strip.alignment = .center
-        let details=[editor?.batchPersonEvidence(index),editor?.batchVoiceDescription(index)].compactMap{$0}.filter{!$0.isEmpty}.joined(separator:"\n")
-        let column=UIStackView(arrangedSubviews:[header,strip])
-        if !details.isEmpty {column.addArrangedSubview(label(details,.footnote))}
-        column.axis = .vertical;column.spacing=4;column.translatesAutoresizingMaskIntoConstraints=false
-        cell.contentView.addSubview(column)
-        let margins=cell.contentView.layoutMarginsGuide
-        NSLayoutConstraint.activate([column.topAnchor.constraint(equalTo:margins.topAnchor),column.bottomAnchor.constraint(equalTo:margins.bottomAnchor),column.leadingAnchor.constraint(equalTo:margins.leadingAnchor),column.trailingAnchor.constraint(equalTo:margins.trailingAnchor)])
-        return cell
-    }
     override func tableView(_ tableView: UITableView, didSelectRowAt path: IndexPath) {
         tableView.deselectRow(at: path, animated: true)
-        if path.section==0,editor?.batchPersonAccepted(path.row) != nil{if !selectingForDeletion,editor?.batchCanEditPerson(path.row)==true{editor?.peopleAction(path.row)};return}
         if selectingForDeletion {
             guard path.section==0,let ids=editor?.peopleIDs(),ids.indices.contains(path.row) else{return}
             let id=ids[path.row];if !deletionIDs.insert(id).inserted {deletionIDs.remove(id)}
@@ -4402,7 +3886,6 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
         else if path.section==2 { editor?.removeStale(path.row) }
     }
     override func tableView(_ tableView:UITableView,willSelectRowAt indexPath:IndexPath)->IndexPath? {
-        if indexPath.section==0,editor?.batchPersonAccepted(indexPath.row) != nil{return !selectingForDeletion && editor?.batchCanEditPerson(indexPath.row)==true ? indexPath:nil}
         return selectingForDeletion && indexPath.section != 0 ? nil : indexPath
     }
 }
@@ -4445,7 +3928,8 @@ enum ManualDialogueUITestFixture {
                     let novel = RealmNovel(); novel.dialogueDetectionRuleRaw = ProcessInfo.processInfo.arguments.contains("-DialogueRuleTestingChoose") ? "choose" : "japanese"; novel.novelID = novelID; novel.title = "手動割り当て検証"; novel.type = .UserCreated
                     let id = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: 1)
                     let mergeFixture=ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchMergeFixture")
-                    novel.m_lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: mergeFixture ? 3 : 2)
+                    let largeRangeFixture=ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchLargeRangeFixture")
+                    novel.m_lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: largeRangeFixture ? 102 : (mergeFixture ? 3 : 2))
                     novel.m_readingChapterStoryID = id
                     realm.add(novel)
                     let voice = RealmSpeakerSetting(); voice.name = "検証用システム音声"; voice.type = "AVSpeechSynthesizer"
@@ -4475,6 +3959,9 @@ enum ManualDialogueUITestFixture {
                     RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "検証ページ", content: scrollText + "😀地の文。「最初のセリフです」 前後の文脈。『二つ目のセリフです』\n「外側『内側』終わり」", novelID: novelID, chapterNumber: 1, downloadDate: Date()))
                     RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "次のページ", content: (mergeFixture ? "次郎太が登場。" : "")+"別のページ。\n「ページを切り替えました」", novelID: novelID, chapterNumber: 2, downloadDate: Date()))
                     if mergeFixture {RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:"",subtitle:"第三ページ",content:"太次郎が登場。\n「三番目のページ」",novelID:novelID,chapterNumber:3,downloadDate:Date()))}
+                    if largeRangeFixture {for chapter in 3...102 {
+                        RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:"",subtitle:"合成",content:"検証ページ \(chapter)。「合成セリフ」",novelID:novelID,chapterNumber:chapter,downloadDate:Date()))
+                    }}
                     if ProcessInfo.processInfo.arguments.contains("-ManualDialoguePeopleEditing") {
                         for (id,name,gender) in [("male","男性声検証","masculine"),("female","女性声検証","feminine"),("neutral","中性声検証","neutral"),("unset","未設定声検証","")] {
                             let person=RealmManualDialoguePerson();person.id="people-fixture-"+id;person.name=name;person.novelID=novelID

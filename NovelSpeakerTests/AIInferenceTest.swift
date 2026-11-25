@@ -29,68 +29,6 @@ import CloudKit
             return String(decoding:try JSONSerialization.data(withJSONObject:result),as:UTF8.self)
         }
     }
-    func testBatchVoiceRecommendationsShareSinglePageValidationAndResume()async throws {
-        final class VoiceModel:AITextCompleting {
-            var calls:[AIAnalysisPrompt]=[],failDialogue=true
-            func complete(_ prompt:AIAnalysisPrompt)async throws->String {
-                calls.append(prompt)
-                let input=try XCTUnwrap(try JSONSerialization.jsonObject(with:Data(prompt.user.utf8)) as? [String:Any])
-                let body=try XCTUnwrap(input["page_text"] as? String)
-                if let targets=input["targets"] as? [[String:Any]] {
-                    XCTAssertNil(input["voice_candidates"])
-                    if failDialogue{failDialogue=false;throw AIAnalysisError.quota}
-                    return String(decoding:try JSONSerialization.data(withJSONObject:["assignments":targets.map{["quote_id":$0["quote_id"] as! String,"person_id":"UNKNOWN"]}]),as:UTF8.self)
-                }
-                let pool=try XCTUnwrap(input["voice_candidates"] as? [[String:String]]);XCTAssertEqual(pool.count,1)
-                let id=try XCTUnwrap(pool.first?["candidate_id"]);XCTAssertEqual(Set(pool.first!.keys),["candidate_id","gender_impression","age_impression","voice_features","other_features"])
-                let names=body.contains("新規甲") ? ["新規甲","新規乙","新規丙","花子"]:["新規丁"]
-                let rows:[[String:Any]]=names.enumerated().map{index,name in
-                    var row:[String:Any]=["candidate_id":"p\(index)","name":name,"evidence":name+"がいた"]
-                    if name=="新規乙" {row["voice_candidate_id"]="UNKNOWN";row["voice_reason"]=""}
-                    else if name=="新規丙" {row["avatar_id"]="invalid"}
-                    else if name=="新規甲" {row["voice_candidate_id"]=id;row["voice_reason"]="七十歳の年齢印象"}
-                    else {row["voice_candidate_id"]=id;row["voice_reason"]="落ち着いたセリフ";row["avatar_id"]=1}
-                    return row
-                }
-                return String(decoding:try JSONSerialization.data(withJSONObject:["people":rows]),as:UTF8.self)
-            }
-        }
-        let db=try realm();try seed(db);let novel="synthetic-novel"
-        try db.write {
-            for (name,allowed) in [("fixed-voice",true),("manual-voice",false)] {let row=RealmSpeakerSetting();row.name=name;row.type="AVSpeechSynthesizer";row.voiceIdentifier="";row.aiVoiceFeatures="synthetic";row.aiVoiceBinding=SpeakerAIProfile.binding(row);row.aiVoiceCandidate=allowed;db.add(row)}
-            db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-            for (i,body) in ["七十歳の新規甲がいた。新規乙がいた。新規丙がいた。花子がいた。「一」","黒髪の新規丁がいた。「静かにしましょう」"].enumerated(){RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:body,novelID:novel,chapterNumber:i+1,downloadDate:Date()))}
-        }
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)},rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);defer{try? FileManager.default.removeItem(at:dir)}
-        let log=AIResponseLogStore(file:dir.appendingPathComponent("log.json"),responseRecording:{_ in false},successRecording:{_ in false}),store=AIBatchReviewStore(directory:dir.appendingPathComponent("draft")),model=VoiceModel()
-        let initial=try AIBatchDraft.begin(first:1,last:2,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"synthetic")
-        try store.save(initial)
-        let singleModel=VoiceModel()
-        let single=try await AIAnalysisRunner.run(snapshot:load(1),mode:.people,context:32000,client:singleModel,failureLog:log){_,_ in}
-        XCTAssertEqual(singleModel.calls.count,1)
-        XCTAssertEqual(single.people.count,4)
-        XCTAssertEqual(single.people.first{$0.name=="新規甲"}?.voiceReason,"七十歳の年齢印象")
-        XCTAssertNil(single.people.first{$0.name=="新規乙"}?.selectedVoice)
-        let fallback=try XCTUnwrap(single.people.first{$0.name=="新規丙"})
-        XCTAssertNil(fallback.selectedVoice);XCTAssertNil(fallback.recommendedArtwork);XCTAssertNotNil(fallback.avatarStyle)
-        let existing=try XCTUnwrap(single.people.first{$0.name=="花子"})
-        XCTAssertNil(existing.selectedVoice);XCTAssertNil(existing.recommendedArtwork);XCTAssertNil(existing.avatarStyle)
-        do{_ = try await AIBatchRunner.run(initial,load:load,rule:rule,client:model,context:32000,failureLog:log,checkpoint:{try store.save($0)},progress:{_,_ in});XCTFail("expected quota") }catch{XCTAssertEqual(error as? AIAnalysisError,.quota)}
-        var partial=try XCTUnwrap(store.load(novel));XCTAssertEqual(model.calls.count,2);XCTAssertEqual(partial.newPeople.count,3);XCTAssertEqual(model.calls.first?.system,singleModel.calls.first?.system);XCTAssertEqual(model.calls.first?.user,singleModel.calls.first?.user);XCTAssertEqual(model.calls.first?.outputBudget,singleModel.calls.first?.outputBudget);XCTAssertEqual(partial.pages[0].extractionVoices?.count,1)
-        let a=try XCTUnwrap(partial.newPeople.first{$0.name=="新規甲"}),b=try XCTUnwrap(partial.newPeople.first{$0.name=="新規乙"}),c=try XCTUnwrap(partial.newPeople.first{$0.name=="新規丙"})
-        XCTAssertEqual(a.recommendedVoice?.speakerID,"fixed-voice");XCTAssertEqual(a.voiceReason,"七十歳の年齢印象");XCTAssertNil(b.recommendedVoice);XCTAssertNil(c.recommendedVoice)
-        XCTAssertEqual(try log.load().first?.details?["voiceRecommendation"],"requested=true; candidates=1");XCTAssertEqual(try log.load().first?.response,"")
-        partial.personVoices=[a.id:"manual-voice"];try store.save(partial)
-        let complete=try await AIBatchRunner.run(partial,load:load,rule:rule,client:model,context:32000,failureLog:log,checkpoint:{try store.save($0)},progress:{_,_ in})
-        XCTAssertEqual(model.calls.count,5);XCTAssertEqual(complete.provisionalVoice(a),"manual-voice");XCTAssertEqual(complete.newPeople.count,4);XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:a.id))
-        let d=try XCTUnwrap(complete.newPeople.first{$0.name=="新規丁"});XCTAssertEqual(d.recommendedVoice?.speakerID,"fixed-voice");XCTAssertEqual(d.voiceReason,"落ち着いたセリフ");XCTAssertEqual(d.avatarStyle?.artwork,1)
-        try db.write{db.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:"fixed-voice")?.aiVoiceCandidate=false}
-        XCTAssertThrowsError(try db.write{_ = try AIAnalysisRealmStore.applyBatch(realm:db,draft:complete)})
-        try db.write{db.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:"fixed-voice")?.aiVoiceCandidate=true}
-        try db.write{_ = try AIAnalysisRealmStore.applyBatch(realm:db,draft:complete)}
-        XCTAssertEqual(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:a.id)?.speakerID,"manual-voice");XCTAssertEqual(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:d.id)?.speakerID,"fixed-voice");XCTAssertEqual(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-a")?.speakerID,"fixed-voice")
-    }
     @MainActor func testActualAuthoredAIOutboundBuildsCommittedCurrentRowsForOfflinePeer() async throws {
         guard #available(iOS 16, *) else { throw XCTSkip("requires ordinary batch preview") }
         typealias Wire = AIAnalysisRealmStore.IsolatedAuthoredPhaseReceiver
@@ -726,7 +664,7 @@ import CloudKit
         XCTAssertNotNil(view.offlineScope)
         XCTAssertTrue(view.reviews === preview.reviews)
         let ordinaryDefaults=AIBatchAnalysisView(novelID:preview.novelID,initialChapter:1,lastChapter:2,store:preview.store,
-            chatGPT:view.chatGPT,compatible:view.compatible,load:view.load,rule:view.rule,apply:view.apply)
+            chatGPT:view.chatGPT,compatible:view.compatible,load:view.load,rule:view.rule)
         XCTAssertNil(ordinaryDefaults.offlineScope)
         XCTAssertNotEqual(ordinaryDefaults.reviews.directory,view.reviews.directory)
         let initialHand=try XCTUnwrap(preview.realm.objects(RealmManualDialogueAssignment.self).first)
@@ -1091,100 +1029,6 @@ import CloudKit
             XCTAssertTrue(result.complete);XCTAssertEqual(result.completedPages,2)
             XCTAssertEqual(model.calls,phases == .both ? [.people,.dialogue,.dialogue,.people,.dialogue]:phases == .peopleOnly ? [.people,.people,.people]:[.dialogue,.dialogue,.dialogue])
             XCTAssertEqual(result.pages.allSatisfy{$0.dialogue != nil},phases.infersSpeakers)
-            if phases != .both {
-                XCTAssertThrowsError(try AIBatchDraft.begin(first:1,last:2,source:initial,rule:"rule",connectionID:connection,identity:"model",automatic:true,phases:phases))
-            }
-        }
-    }
-    func testBatchPrefixAdoptionReceiptAndFreshContinuation()async throws {
-        let db=try realm();try seed(db);let novel="synthetic-novel"
-        try db.write{
-            db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-            for (i,body) in ["次郎が登場して「一」","次郎は続けた「二」"].enumerated() {
-                RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:body,novelID:novel,chapterNumber:i+1,downloadDate:Date()))
-            }
-        }
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)}
-        let rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        defer{try? FileManager.default.removeItem(at:dir)}
-        let store=AIBatchReviewStore(directory:dir),model=BatchModel()
-        let initial=try AIBatchDraft.begin(first:1,last:2,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"m")
-        do{_ = try await AIBatchRunner.run(initial,load:load,rule:rule,client:model,context:8192,checkpoint:{try store.save($0)}){_,_ in};XCTFail("expected interrupted second page")}
-        catch {XCTAssertEqual(error as? AIAnalysisError,.incomplete)}
-        var saved=try XCTUnwrap(store.load(novel));XCTAssertEqual(saved.completedPages,1);XCTAssertEqual(saved.nextPage,2)
-        var cross=saved
-        let unfinished=AIBatchPerson(id:UUID().uuidString,name:"二",evidence:"「二」")
-        cross.pages[1].newPeople=[unfinished]
-        let firstQuote=try XCTUnwrap(cross.pages[0].source.quotes.first)
-        try cross.revise(chapter:1,quotes:[firstQuote.id],personID:unfinished.id)
-        XCTAssertThrowsError(try cross.completedPrefix()){XCTAssertEqual($0 as? AIAnalysisError,.batchUnfinishedReference)}
-        try cross.revise(chapter:1,quotes:[firstQuote.id],personID:nil)
-        XCTAssertEqual(try cross.completedPrefix().rejectedQuotes,[firstQuote.id])
-        saved.reviewAdoptionID=UUID().uuidString;try store.save(saved)
-        let committed:(AIBatchDraft)->Bool={AIAnalysisRealmStore.hasAdoptedCompletedPages(realm:db,draft:$0)}
-        XCTAssertFalse(committed(saved))
-        try db.write{let applied=try AIAnalysisRealmStore.adoptCompletedPages(realm:db,draft:saved);XCTAssertEqual(applied.newPeople,1);XCTAssertEqual(applied.assignments,1)}
-        // Simulate stopping immediately after the transaction, before JSON rollover.
-        let disk=try XCTUnwrap(AIBatchReviewStore(directory:dir).load(novel));XCTAssertTrue(committed(disk))
-        try db.write{XCTAssertEqual(try AIAnalysisRealmStore.adoptCompletedPages(realm:db,draft:disk).unchanged,1)}
-        let resumed=try XCTUnwrap(AIBatchReviewAdoption.recover(disk,store:store,rule:rule,load:load,committed:committed))
-        XCTAssertEqual(resumed.first,2);XCTAssertNil(resumed.reviewAdoptionID);XCTAssertTrue(resumed.basePeople.contains{$0.name=="次郎"})
-        XCTAssertEqual(FixedChapterDialogueAssignments.rows(db,novelID:novel).count,1)
-        XCTAssertTrue(db.objects(RealmManualDialogueAssignment.self).isEmpty)
-        let before=model.requests.count
-        let final=try await AIBatchRunner.run(resumed,load:load,rule:rule,client:model,context:8192,checkpoint:{try store.save($0)}){_,_ in}
-        XCTAssertTrue(final.complete)
-        XCTAssertTrue(model.requests.dropFirst(before).allSatisfy{$0.contains("次郎は続けた")})
-    }
-    func testOnePageSharedPhasesPreservePriorResultsAndVoiceOnlyAdoption()async throws {
-        final class Model:AITextCompleting {
-            var calls:[AIAnalysisMode]=[]
-            func complete(_ prompt:AIAnalysisPrompt)async throws->String {
-                let payload=try XCTUnwrap(JSONSerialization.jsonObject(with:Data(prompt.user.utf8)) as? [String:Any])
-                let result:[String:Any]
-                if let targets=payload["targets"] as? [[String:String]] {
-                    calls.append(.dialogue)
-                    result=["assignments":targets.map{["quote_id":$0["quote_id"]!,"person_id":"p-a"]}]
-                }else{
-                    calls.append(.people)
-                    XCTAssertEqual(payload["voice_only_person_ids"] as? [String],["p-b"])
-                    let id=try XCTUnwrap((payload["voice_candidates"] as? [[String:String]])?.first?["candidate_id"])
-                    result=["people":[["candidate_id":"x","name":"太郎","evidence":"太郎は答えた","voice_candidate_id":id,"voice_reason":"synthetic"]]]
-                }
-                return String(decoding:try JSONSerialization.data(withJSONObject:result),as:UTF8.self)
-            }
-        }
-        for initial in [AIBatchPhases.peopleOnly,.dialogueOnly] {
-            let db=try realm();try seed(db);let novel="synthetic-novel"
-            let preset=RealmSpeakerSetting();preset.name="fixed-voice";preset.type="AVSpeechSynthesizer";preset.aiVoiceFeatures="calm";preset.aiVoiceBinding=SpeakerAIProfile.binding(preset);preset.aiVoiceCandidate=true
-            try db.write{db.add(preset);db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue}
-            let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0,includeVoiceOnly:true)}
-            let rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-            let model=Model()
-            let original=try AIBatchDraft.begin(first:1,last:1,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"fixture",phases:initial,onePageEntry:true)
-            let first=try await AIBatchRunner.run(original,load:load,rule:rule,client:model,context:8192,checkpoint:{_ in}){_,_ in}
-            XCTAssertEqual(model.calls,[initial.firstMode]);XCTAssertTrue(first.complete)
-            let secondMode:AIAnalysisMode=initial == .peopleOnly ? .dialogue:.people
-            let combined=try first.addingOnePagePhase(secondMode)
-            XCTAssertTrue(combined.isReviewable(combined.pages[0]))
-            XCTAssertEqual(try combined.phasePlan(rule:rule(),load:load).remaining,[.init(chapter:1,mode:secondMode)])
-            var final=try await AIBatchRunner.run(combined,load:load,rule:rule,client:model,context:8192,checkpoint:{_ in}){_,_ in}
-            XCTAssertEqual(model.calls,[initial.firstMode,secondMode])
-            XCTAssertTrue(final.newPeople.isEmpty);XCTAssertEqual(final.existingDetections.map(\.name),["太郎"])
-            XCTAssertEqual(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-b")?.speakerID,"")
-            final.acceptedExistingVoices=["p-b"]
-            if initial == .dialogueOnly {
-                try db.write{
-                    let manual=RealmSpeakerSetting();manual.name="manual-before-adopt";manual.type="AVSpeechSynthesizer";db.add(manual)
-                    db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-b")?.speakerID=manual.name
-                }
-            }
-            try db.write{
-                let applied=try AIAnalysisRealmStore.applyBatch(realm:db,draft:final)
-                XCTAssertEqual(applied.voices,initial == .peopleOnly ? 1:0)
-            }
-            XCTAssertEqual(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-b")?.speakerID,initial == .peopleOnly ? "fixed-voice":"manual-before-adopt")
         }
     }
     func testCurrentBatchExpansionSkipsSavedSixteenAndEmptySeventeenExtraction()async throws {
@@ -1219,107 +1063,6 @@ import CloudKit
         let rerun=try await AIBatchRunner.run(complete,load:load,rule:{"rule"},client:model,context:8192,checkpoint:{_ in}){_,_ in}
         XCTAssertEqual(rerun.completedPages,3);XCTAssertEqual(model.calls.count,3)
     }
-    func testBatchCheckpointResumeAndAtomicApply()async throws {
-        let db=try realm();try seed(db)
-        let novel="synthetic-novel",bodies=["次郎が登場。「一」","次郎は続けた。「二」「手動」","次郎は答えた。「三」"]
-        try db.write {
-            db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-            for (index,body) in bodies.enumerated(){RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:body,novelID:novel,chapterNumber:index+1,downloadDate:Date()))}
-            let a=RealmManualDialogueAssignment();a.novelID=novel;a.chapterNumber=2;a.contentHash=ManualDialogueDetector.hash(bodies[1]);let range=ManualDialogueDetector.candidates(bodies[1]).last!.range;a.location=range.location;a.length=range.length;a.kind="person";a.personID="p-a";db.add(a)
-        }
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)}
-        let rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);defer{try? FileManager.default.removeItem(at:dir)}
-        let store=AIBatchReviewStore(directory:dir),client=BatchModel()
-        let initial=try AIBatchDraft.begin(first:1,last:3,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"synthetic")
-        try store.save(initial)
-        do{_ = try await AIBatchRunner.run(initial,load:load,rule:rule,client:client,context:32000,checkpoint:{try store.save($0)},progress:{_,_ in});XCTFail("Expected failure") }catch{XCTAssertEqual(error as? AIAnalysisError,.incomplete)}
-        let partial=try XCTUnwrap(store.load(novel));XCTAssertEqual(partial.pages.count,2);XCTAssertEqual(partial.completedPages,1);XCTAssertNotNil(partial.pages[1].newPeople);XCTAssertNil(partial.pages[1].dialogue);XCTAssertEqual(partial.newPeople.count,1);XCTAssertEqual(client.requests.count,4)
-        let id=try XCTUnwrap(partial.newPeople.first?.id);XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id))
-        let finished=try await AIBatchRunner.run(partial,load:load,rule:rule,client:client,context:32000,checkpoint:{try store.save($0)},progress:{_,_ in})
-        XCTAssertEqual(finished.completedPages,3);XCTAssertEqual(client.requests.count,7);XCTAssertEqual(Set(client.speakerIDs),[id]);XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).count,1)
-        var rejected=finished;rejected.rejectedPeople.insert(id);XCTAssertEqual(rejected.pages.flatMap{$0.dialogue?.quotes ?? []}.filter{rejected.mayApply($0)}.count,0)
-        try db.write{let result=try AIAnalysisRealmStore.applyBatch(realm:db,draft:rejected);XCTAssertEqual(result.newPeople,0);XCTAssertEqual(result.assignments,0)}
-        XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id));XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).count,1)
-        let manualPerson=RealmManualDialoguePerson();manualPerson.id="manual-later";manualPerson.novelID=novel;manualPerson.name="手動追加"
-        let added=RealmManualDialogueAssignment();added.novelID=novel;added.chapterNumber=3;added.contentHash=ManualDialogueDetector.hash(bodies[2]);let range=ManualDialogueDetector.candidates(bodies[2]).first!.range;added.location=range.location;added.length=range.length;added.kind="normal"
-        try db.write{
-            db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-a")?.name="変更"
-            db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-a")?.speakerID="manual-voice"
-            db.add(added);db.add(manualPerson)
-        }
-        var rebased=try XCTUnwrap(try finished.rebasedReview(rule:rule(),load:load))
-        XCTAssertEqual(rebased.completedPages,3)
-        XCTAssertEqual(rebased.basePeople.first{$0.id=="p-a"}?.name,"変更")
-        XCTAssertTrue(rebased.basePeople.contains{$0.id==manualPerson.id})
-        XCTAssertNil(rebased.pages[2].dialogue?.quotes.first?.personID)
-        XCTAssertThrowsError(try rebased.editDraftPerson(id,name:"次郎改",aliases:["変更"]))
-        try rebased.editDraftPerson(id,name:"次郎改",aliases:["次郎","手紙の送り主"])
-        XCTAssertEqual(rebased.draftReferenceCount(id),2)
-        var held=rebased
-        let secondQuote=try XCTUnwrap(held.pages[1].source.quotes.first)
-        try held.revise(chapter:2,quotes:[secondQuote.id],personID:"p-a")
-        XCTAssertEqual(held.draftReferenceCount(id),1)
-        held.rejectedPeople.insert(id)
-        XCTAssertEqual(held.draftReferenceCount(id),0)
-        held.rejectedPeople.remove(id)
-        XCTAssertEqual(held.draftReferenceCount(id),1)
-        XCTAssertEqual(rebased.newPeople.first?.name,"次郎")
-        XCTAssertEqual(rebased.newPeople.first?.evidence,"次郎が登場")
-        XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id))
-        try db.write{let summary=try AIAnalysisRealmStore.applyBatch(realm:db,draft:rebased);XCTAssertEqual(summary.newPeople,1);XCTAssertEqual(summary.assignments,2)}
-        let committed=try XCTUnwrap(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id))
-        XCTAssertEqual(committed.name,"次郎改")
-        XCTAssertEqual(try CharacterAliases.decode(committed.aliasesJSON,canonical:committed.name),["次郎","手紙の送り主"])
-        XCTAssertEqual(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-a")?.speakerID,"manual-voice")
-        XCTAssertEqual(FixedChapterDialogueAssignments.rows(db,novelID:novel).filter{$0.personID=="p-a"}.count,1)
-        XCTAssertEqual(FixedChapterDialogueAssignments.rows(db,novelID:novel).filter{$0.personID==id}.count,2)
-        XCTAssertEqual(added.kind,"normal")
-    }
-    func testBatchAutoPageReceiptsUndoAndResume()async throws {
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);try FileManager.default.createDirectory(at:dir,withIntermediateDirectories:true);defer{try? FileManager.default.removeItem(at:dir)}
-        let config=Realm.Configuration(fileURL:dir.appendingPathComponent("synthetic.realm"),schemaVersion:RealmUtil.currentSchemaVersion)
-        let db=try Realm(configuration:config);try seed(db);let novel="synthetic-novel",bodies=["次郎が登場。「一」「二」「三」","次郎は続けた。「四」「五」","次郎は答えた。「六」"]
-        try db.write {
-            db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-            for (i,body) in bodies.enumerated(){RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:body,novelID:novel,chapterNumber:i+1,downloadDate:Date()))}
-            let range=ManualDialogueDetector.candidates(bodies[1]).last!.range;AIAnalysisRealmStore.protectAutoRange(realm:db,novelID:novel,chapter:2,hash:ManualDialogueDetector.hash(bodies[1]),range:range)
-        }
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)},rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        var initial=try AIBatchDraft.begin(first:1,last:3,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"synthetic");initial.autoRunID=UUID().uuidString
-        let store=AIBatchReviewStore(directory:dir.appendingPathComponent("draft")),model=BatchModel()
-        try db.write{try AIAnalysisRealmStore.beginAutoRun(realm:db,draft:initial)};try store.save(initial)
-        func checkpoint(_ value:AIBatchDraft)throws {try store.save(value);for page in value.pages where page.dialogue != nil{try db.write{_ = try AIAnalysisRealmStore.applyAutoPage(realm:db,draft:value,page:page)}}}
-        do{_ = try await AIBatchRunner.run(initial,load:load,rule:rule,client:model,context:32000,checkpoint:checkpoint,progress:{_,_ in});XCTFail("expected failure")}catch{XCTAssertEqual(error as? AIAnalysisError,.incomplete)}
-        let partial=try XCTUnwrap(store.load(novel));XCTAssertEqual(partial.completedPages,1);XCTAssertEqual(try AIAnalysisRealmStore.autoStatus(realm:db,draft:partial).0,1)
-        let person=try XCTUnwrap(partial.newPeople.first?.id)
-        func rows(_ page:Int?=nil)->[RealmManualDialogueAssignment] { FixedChapterDialogueAssignments.rows(db,novelID:novel,chapter:page) }
-        let first=rows(1).sorted{$0.location<$1.location}
-        XCTAssertEqual(first.count,3)
-        let undoID=try XCTUnwrap(first.last?.id)
-        try db.write{
-            for (a,newPerson) in [(first[0],person),(first[1],"p-b")] {
-                try ManualDialogueStore.setDialogueRanges(realm:db,novelID:novel,chapter:1,hash:a.contentHash,
-                    ranges:[NSRange(location:a.location,length:a.length)],kind:"person",personID:newPerson,speakerID:"")
-            }
-        }
-        let manualIDs=Set(rows(1).filter{$0.id != undoID}.map(\.id))
-        XCTAssertEqual(manualIDs.count,2)
-        XCTAssertTrue(manualIDs.isDisjoint(with:Set(first.map(\.id))))
-        let reopened=try Realm(configuration:config);XCTAssertEqual(try AIAnalysisRealmStore.autoStatus(realm:reopened,draft:partial).0,1)
-        let complete=try await AIBatchRunner.run(partial,load:load,rule:rule,client:model,context:32000,checkpoint:checkpoint,progress:{_,_ in})
-        XCTAssertEqual(model.requests.count,7);XCTAssertEqual(try AIAnalysisRealmStore.autoStatus(realm:db,draft:complete).0,3);XCTAssertEqual(rows().count,5)
-        try db.write{XCTAssertEqual(try AIAnalysisRealmStore.undoAutoRun(realm:db,draft:complete),3)}
-        XCTAssertEqual(Set(rows().map(\.id)),manualIDs)
-        XCTAssertEqual(rows(1).sorted{$0.location<$1.location}.map(\.personID),[person,"p-b"])
-        XCTAssertNotNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:person))
-        XCTAssertTrue(try AIAnalysisRealmStore.autoStatus(realm:reopened,draft:complete).1);XCTAssertThrowsError(try db.write{_ = try AIAnalysisRealmStore.applyAutoPage(realm:db,draft:complete,page:complete.pages[0])})
-        var second=try AIBatchDraft.begin(first:1,last:1,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"second");second.autoRunID=UUID().uuidString;second.pages[0].newPeople=[];second.pages[0].dialogue = .init(quotes:second.pages[0].source.quotes.map{.init(id:$0.id,personID:second.pages[0].source.protects($0.range) ? nil:"p-b")})
-        try db.write{try AIAnalysisRealmStore.beginAutoRun(realm:db,draft:second);XCTAssertEqual(try AIAnalysisRealmStore.applyAutoPage(realm:db,draft:second,page:second.pages[0]),1)}
-        let newer=try XCTUnwrap(rows(1).first{!manualIDs.contains($0.id)}?.id)
-        try db.write{XCTAssertEqual(try AIAnalysisRealmStore.undoAutoRun(realm:db,draft:complete),0)}
-        XCTAssertNotNil(FixedChapterDialogueAssignments.find(db,novelID:novel,chapter:1,id:newer))
-    }
     func testFiftyPageInferenceStageRequestBudgetsAreIndependent()async throws {
         // Exercises the production request runner, not the still-bounded
         // five-page batch UI/checkpoint format.
@@ -1331,24 +1074,6 @@ import CloudKit
             _=try await AIAnalysisRunner.run(snapshot:snapshot,mode:.dialogue,context:32000,client:model){_,_ in}
         }
         XCTAssertEqual(model.calls.count,100)
-    }
-    func testAutomaticRunCannotResumeApplyOrUndoInUnrelatedRealm()async throws {
-        let original=try realm(),other=try realm();try seed(original);try seed(other)
-        let novel="synthetic-novel"
-        for db in [original,other] {try db.write{db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue}}
-        let source=try AIAnalysisRealmStore.snapshot(realm:original,novelID:novel,chapter:1)
-        var draft=try AIBatchDraft.begin(first:1,last:1,source:source,rule:"japanese",connectionID:UUID().uuidString,identity:"synthetic",automatic:true)
-        try original.write{try AIAnalysisRealmStore.beginAutoRun(realm:original,draft:draft)}
-        draft.pages[0].newPeople=[];draft.pages[0].dialogue = .init(quotes:source.quotes.map{.init(id:$0.id,personID:"p-a")})
-        try original.write{XCTAssertEqual(try AIAnalysisRealmStore.applyAutoPage(realm:original,draft:draft,page:draft.pages[0]),source.quotes.count)}
-        XCTAssertThrowsError(try AIAnalysisRealmStore.autoStatus(realm:other,draft:draft))
-        XCTAssertThrowsError(try other.write{_ = try AIAnalysisRealmStore.applyAutoPage(realm:other,draft:draft,page:draft.pages[0])})
-        XCTAssertThrowsError(try other.write{_ = try AIAnalysisRealmStore.undoAutoRun(realm:other,draft:draft)})
-        XCTAssertTrue(FixedChapterDialogueAssignments.rows(other,novelID:novel).isEmpty)
-        XCTAssertEqual(FixedChapterDialogueAssignments.rows(original,novelID:novel).count,source.quotes.count)
-        XCTAssertTrue(original.objects(RealmManualDialogueAssignment.self).isEmpty)
-        try original.write{XCTAssertEqual(try AIAnalysisRealmStore.undoAutoRun(realm:original,draft:draft),source.quotes.count)}
-        XCTAssertThrowsError(try original.write{_ = try AIAnalysisRealmStore.applyAutoPage(realm:original,draft:draft,page:draft.pages[0])})
     }
     func testLongBatchFiftyReviewResumesAtPage49AfterQuota()async throws {
         final class LongModel:AITextCompleting {
@@ -1365,7 +1090,7 @@ import CloudKit
         let model=LongModel(),store=AIBatchReviewStore(directory:dir),novel="fifty-review"
         let load:(Int)throws->AIAnalysisSnapshot={page in let body="合成\(page)。「一」";return try .init(novelID:novel,chapter:page,content:body,people:self.people,ranges:ManualDialogueDetector.candidates(body).map(\.range),protectedRanges:[])}
         let initial=try AIBatchDraft.begin(first:1,last:50,source:load(1),rule:"japanese",connectionID:UUID().uuidString,identity:"synthetic")
-        XCTAssertThrowsError(try AIBatchDraft.begin(first:1,last:51,source:load(1),rule:"japanese",connectionID:UUID().uuidString,identity:"synthetic"))
+        XCTAssertEqual(try initial.extending(to:51).last,51)
         try store.save(initial)
         do{_ = try await AIBatchRunner.run(initial,load:load,rule:{"japanese"},client:model,context:32000,checkpoint:{try store.save($0)},progress:{_,_ in});XCTFail("quota expected")}catch{XCTAssertEqual(error as? AIAnalysisError,.quota)}
         let reopened=AIBatchReviewStore(directory:dir),partial=try XCTUnwrap(reopened.load(novel));XCTAssertEqual(partial.completedPages,48);XCTAssertEqual(partial.pages.last?.chapter,49);XCTAssertNotNil(partial.pages.last?.newPeople);XCTAssertEqual(partial.pages.last?.stage?.mode,.dialogue);XCTAssertEqual(partial.pages.last?.stage?.responseUnknown,false)
@@ -1379,25 +1104,50 @@ import CloudKit
         XCTAssertEqual(completed.completedPages,50);XCTAssertEqual(model.calls.count,101);XCTAssertEqual(model.calls[97].user,model.calls[98].user);XCTAssertEqual(Set(model.calls.map(\.user)).count,100)
         XCTAssertTrue(try XCTUnwrap(AIBatchReviewStore(directory:dir).load(novel)).complete)
     }
-    func testLongBatchAutomaticAcrossInternalWindow()async throws {
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);defer{try? FileManager.default.removeItem(at:dir)}
-        let db=try realm();try seed(db);let novel="synthetic-novel"
-        try db.write{db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue;for page in 1...51{RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:"合成\(page)。「一」",novelID:novel,chapterNumber:page,downloadDate:Date()))}}
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)},rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        let initial=try AIBatchDraft.begin(first:1,last:51,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"synthetic",automatic:true)
-        try db.write{try AIAnalysisRealmStore.beginAutoRun(realm:db,draft:initial)}
-        let store=AIBatchReviewStore(directory:dir),model=Model();try store.save(initial)
-        let complete=try await AIBatchRunner.run(initial,load:load,rule:rule,client:model,context:32000,checkpoint:{value in
-            try store.save(value);let count=try AIAnalysisRealmStore.autoStatus(realm:db,draft:value).0
-            for page in value.pages.filter({$0.dialogue != nil}).dropFirst(count){try db.write{_ = try AIAnalysisRealmStore.applyAutoPage(realm:db,draft:value,page:page)}}
-        },progress:{_,_ in})
-        XCTAssertEqual(complete.completedPages,51);XCTAssertEqual(model.calls.count,102);XCTAssertEqual(try AIAnalysisRealmStore.autoStatus(realm:db,draft:complete).0,51)
-        XCTAssertEqual(FixedChapterDialogueAssignments.rows(db,novelID:novel).count,51)
-        try db.write{XCTAssertEqual(try AIAnalysisRealmStore.undoAutoRun(realm:db,draft:complete),51)}
-        XCTAssertTrue(FixedChapterDialogueAssignments.rows(db,novelID:novel).isEmpty)
-        XCTAssertEqual(db.objects(RealmManualDialogueChapterAssignments.self).count,51)
-        XCTAssertTrue(db.objects(RealmManualDialogueAssignment.self).isEmpty)
+    func testActiveBatchLoaderIgnoresRetiredAndPreservesDirect()throws {
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer{try? FileManager.default.removeItem(at:dir)}
+        let source=try snapshot()
+        let store=AIBatchReviewStore(directory:dir)
+        var draft=try AIBatchDraft.begin(first:1,last:2,source:source,rule:"japanese",connectionID:UUID().uuidString,identity:"fixture")
+        try store.save(draft)
+        let pageDir=dir.appendingPathComponent(AIAnalysisSnapshot.digest(source.novelID)+".pages")
+        try FileManager.default.removeItem(at:pageDir)
+        XCTAssertNil(try AIBatchReviewStore(directory:dir).loadActive(source.novelID,allowPending:false),
+                     "Retired manifests never read their page payloads")
+        draft.directRunID=UUID().uuidString
+        try AIBatchReviewStore(directory:dir).save(draft)
+        XCTAssertEqual(try AIBatchReviewStore(directory:dir).loadActive(source.novelID,allowPending:false)?.directRunID,draft.directRunID)
     }
+
+    func testBatchRangeOverLegacyLimitsAndWarningThreshold()async throws {
+        XCTAssertFalse(AIBatchDraft.requiresLongRangeWarning(first:20,last:29))
+        XCTAssertTrue(AIBatchDraft.requiresLongRangeWarning(first:20,last:30))
+        XCTAssertFalse(AIBatchDraft.requiresLongRangeWarning(first:20,last:19))
+        XCTAssertFalse(AIBatchDraft.validRange(first:1,last:Int.max))
+        XCTAssertEqual(AIBatchDraft.chapterNumber(" １０２ ",in:1...102),102)
+        for invalid in ["","-1","0","103","2e1","２.５","99999999999999999999999999999"] {
+            XCTAssertNil(AIBatchDraft.chapterNumber(invalid,in:1...102))
+        }
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer{try? FileManager.default.removeItem(at:dir)}
+        let load:(Int)throws->AIAnalysisSnapshot={chapter in
+            try .init(novelID:"wide-range-fixture",chapter:chapter,content:"合成ページ \(chapter)。",people:self.people,ranges:[],protectedRanges:[])
+        }
+        let connection=UUID().uuidString
+        let first=try load(1)
+        let initial=try AIBatchDraft.begin(first:1,last:99,source:first,rule:"japanese",connectionID:connection,identity:"synthetic",phases:.peopleOnly).extending(to:105)
+        XCTAssertEqual(try initial.phasePlan(rule:"japanese",load:load).remaining.count,105)
+        struct EmptyPeople:AITextCompleting {func complete(_ prompt:AIAnalysisPrompt)async throws->String {#"{"people":[]}"#}}
+        let store=AIBatchReviewStore(directory:dir)
+        let completed=try await AIBatchRunner.run(initial,load:load,rule:{"japanese"},client:EmptyPeople(),context:32000,checkpoint:{_ in },progress:{_,_ in})
+        try store.save(completed)
+        let restored=try XCTUnwrap(AIBatchReviewStore(directory:dir).load(first.novelID))
+        XCTAssertTrue(restored.complete)
+        XCTAssertEqual(restored.pages.count,105)
+        XCTAssertEqual(restored.pages.last?.chapter,105)
+    }
+
     func testSplitCheckpointSkipsVerifiedChunksAndDistinguishesUnknown()async throws {
         let value=String(repeating:"地の文。「合成セリフです」\n",count:80),snapshot=try snapshot(value)
         let model=Model();model.failAt=2;var saved:AIAnalysisStageCheckpoint?
@@ -1461,67 +1211,6 @@ import CloudKit
         let fast=Model();XCTAssertTrue(start(saved,fast));XCTAssertFalse(start(saved,fast))
         for _ in 0..<1000 where session.busy {try await Task.sleep(nanoseconds:1_000_000)}
         XCTAssertFalse(session.running);XCTAssertFalse(session.busy);XCTAssertFalse(awake);XCTAssertEqual(completed,1);XCTAssertEqual(failed,0);XCTAssertEqual(saved.completedPages,2);XCTAssertEqual(fast.calls.count,2)
-    }
-    func testBatchMergeThreePagesPreservesProvenanceAndExistingAssignments()throws {
-        let db=try realm();try seed(db)
-        let novel="synthetic-novel",names=["ラディック","バーボ・ラディック","バーボ"]
-        let bodies=names.map{$0+"が言った。「候補」「手動」"}
-        try db.write{
-            let voice=RealmSpeakerSetting();voice.name="fixed-voice";voice.type="AVSpeechSynthesizer";db.add(voice)
-            db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-            for (index,body) in bodies.enumerated(){RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:body,novelID:novel,chapterNumber:index+1,downloadDate:Date()))}
-            let a=RealmManualDialogueAssignment();a.novelID=novel;a.chapterNumber=1;a.contentHash=ManualDialogueDetector.hash(bodies[0]);let r=ManualDialogueDetector.candidates(bodies[0]).last!.range;a.location=r.location;a.length=r.length;a.kind="person";a.personID="p-a";db.add(a)
-        }
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)},rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        let ids=names.map{_ in UUID().uuidString}
-        var draft=try AIBatchDraft.begin(first:1,last:3,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"test")
-        for i in 0..<3 {
-            let source=try AIBatchDraft.source(load(i+1));let p=AIBatchPerson(id:ids[i],name:names[i],evidence:names[i]+"が言った")
-            let page=AIBatchPage(source:source,newPeople:[p],dialogue:.init(quotes:source.quotes.map{.init(id:$0.id,personID:source.protects($0.range) ? nil:ids[i])}))
-            if i==0{draft.pages[0]=page}else{draft.pages.append(page)}
-        }
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);defer{try? FileManager.default.removeItem(at:dir)}
-        let store=AIBatchReviewStore(directory:dir),owner=UUID();XCTAssertTrue(store.acquire(novel,owner:owner));defer{store.release(novel,owner:owner)};try store.save(draft)
-        let context=AIBatchPageReviewContext(novelID:novel,chapter:1,lastChapter:3,store:store,owner:owner,load:load,rule:rule)
-        try context.merge(ids[1],into:ids[0]);try context.merge(ids[2],into:ids[0]);try context.setVoice(ids[0],voice:"fixed-voice")
-        let avatar=String(decoding:try JSONEncoder().encode(ManualDialogueAvatarStyle(artwork:27)),as:UTF8.self)
-        try context.setAvatar(ids[0],style:avatar)
-        let saved=try context.current();XCTAssertEqual(saved.detectedPages(ids[0]),[1,2,3]);XCTAssertEqual(saved.newPeople.map(\.name),names)
-        XCTAssertEqual(saved.visibleNewPeople.map(\.id),[ids[0]]);XCTAssertEqual(saved.newPeople.map(\.evidence),names.map{$0+"が言った"})
-        XCTAssertEqual(saved.inferenceDictionary.first{$0.id==ids[0]}?.aliases,Array(names.dropFirst()));XCTAssertFalse(saved.inferenceDictionary.contains{$0.id==ids[1] || $0.id==ids[2]})
-        XCTAssertEqual(saved.pages.flatMap{saved.effectiveQuotes($0)}.compactMap(\.personID),Array(repeating:ids[0],count:5));XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).count,1)
-        XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:ids[0]));XCTAssertThrowsError(try context.setVoice("p-a",voice:""))
-        var existing=saved;try existing.mergePerson(ids[0],into:"p-b");XCTAssertEqual(existing.pages.flatMap{existing.effectiveQuotes($0)}.compactMap(\.personID),Array(repeating:"p-b",count:5));XCTAssertTrue(existing.newPeople.allSatisfy{!existing.isAccepted($0.id)})
-        try db.write{let result=try AIAnalysisRealmStore.applyBatch(realm:db,draft:existing);XCTAssertEqual(result.newPeople,0);XCTAssertEqual(result.assignments,5);let p=try XCTUnwrap(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:"p-b"));XCTAssertEqual(p.speakerID,"");XCTAssertEqual(p.avatarStyleJSON,"");XCTAssertEqual(try CharacterAliases.decode(p.aliasesJSON,canonical:p.name),names);XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("personID = 'p-a'").count,1);db.cancelWrite()}
-        try db.write{let result=try AIAnalysisRealmStore.applyBatch(realm:db,draft:saved);XCTAssertEqual(result.newPeople,1);XCTAssertEqual(result.assignments,5)}
-        let target=try XCTUnwrap(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:ids[0]));XCTAssertEqual(target.speakerID,"fixed-voice");XCTAssertEqual(target.avatarStyleJSON,avatar);XCTAssertEqual(try CharacterAliases.decode(target.aliasesJSON,canonical:target.name),Array(names.dropFirst()));XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("personID = 'p-a'").count,1)
-    }
-    func testBatchPageReviewPersistsCorrectionsDuringPartialRunAndProtectsRealm()async throws {
-        let db=try realm();try seed(db);let novel="synthetic-novel",body1="次郎が登場。「一」「保護」",body2="次郎は続けた。「二」"
-        try db.write{
-            db.object(ofType:RealmNovel.self,forPrimaryKey:novel)?.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-            for (i,body) in [body1,body2].enumerated(){RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:body,novelID:novel,chapterNumber:i+1,downloadDate:Date()))}
-            let a=RealmManualDialogueAssignment();a.novelID=novel;a.chapterNumber=1;a.contentHash=ManualDialogueDetector.hash(body1);let range=ManualDialogueDetector.candidates(body1).last!.range;a.location=range.location;a.length=range.length;a.kind="person";a.personID="p-a";db.add(a)
-        }
-        let load:(Int)throws->AIAnalysisSnapshot={try AIAnalysisRealmStore.snapshot(realm:db,novelID:novel,chapter:$0)},rule={try AIAnalysisRealmStore.batchRule(realm:db,novelID:novel)}
-        var partial=try AIBatchDraft.begin(first:1,last:2,source:load(1),rule:rule(),connectionID:UUID().uuidString,identity:"synthetic")
-        let person=UUID().uuidString,first=partial.pages[0].source.quotes[0].id,protected=partial.pages[0].source.quotes[1].id
-        partial.pages[0].newPeople=[.init(id:person,name:"次郎",evidence:"次郎が登場")];partial.pages[0].dialogue = .init(quotes:[.init(id:first,personID:person),.init(id:protected,personID:nil)])
-        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString);defer{try? FileManager.default.removeItem(at:dir)}
-        let store=AIBatchReviewStore(directory:dir),owner=UUID();XCTAssertTrue(store.acquire(novel,owner:owner));defer{store.release(novel,owner:owner)};try store.save(partial)
-        let context=AIBatchPageReviewContext(novelID:novel,chapter:1,lastChapter:2,store:store,owner:owner,load:load,rule:rule)
-        XCTAssertThrowsError(try context.revise(chapter:1,quotes:[protected],personID:"p-b"));XCTAssertThrowsError(try context.revise(chapter:2,quotes:[first],personID:"p-b"))
-        try context.revise(chapter:1,quotes:[first],personID:nil);var saved=try context.current();XCTAssertFalse(saved.mayApply(saved.effectiveQuotes(saved.pages[0])[0]))
-        try context.revise(chapter:1,quotes:[first],personID:"p-b");saved=try context.current();XCTAssertEqual(saved.effectiveQuotes(saved.pages[0])[0].personID,"p-b")
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).count,1);XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:person))
-        let model=BatchModel();model.failDialogue=false
-        var complete=try await AIBatchRunner.run(saved,load:load,rule:rule,client:model,context:32000,checkpoint:{try store.save($0)},progress:{_,_ in})
-        XCTAssertEqual(complete.effectiveQuotes(complete.pages[0])[0].personID,"p-b");XCTAssertEqual(model.requests.count,2)
-        try context.setAccepted(personID:person,accepted:false);complete=try context.current();XCTAssertFalse(complete.mayApply(complete.effectiveQuotes(complete.pages[1])[0]))
-        XCTAssertThrowsError(try context.setAccepted(personID:"p-a",accepted:false))
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).count,1);XCTAssertNil(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:person))
-        try db.write{let summary=try AIAnalysisRealmStore.applyBatch(realm:db,draft:complete);XCTAssertEqual(summary.newPeople,0);XCTAssertEqual(summary.assignments,1)}
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("personID = 'p-a'").count,1);XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("personID = 'p-b'").count,1)
     }
     final class Model:AITextCompleting {
         var calls:[AIAnalysisPrompt]=[],rejectOnce=false,failAt:Int?,hold:CheckedContinuation<String,Error>?
@@ -3565,9 +3254,6 @@ extension AIInferenceTest {
         typealias Receiver=AIAnalysisRealmStore.IsolatedAuthoredPhaseReceiver
         typealias Assignment=AIReviewCloudBoundary.CurrentAssignment
         typealias Authority=AIAnalysisRealmStore.IsolatedBodyRetirement
-        #if KOTO_OFFLINE_PENDING_PREVIEW
-        guard ProcessInfo.processInfo.environment["REALM_DISABLE_UPDATE_CHECKER"]=="1" else{return XCTFail("SDK opt-out must precede launch")}
-        #endif
         let novel="synthetic-cast-"+UUID().uuidString, a=UUID(), b=UUID(), c=UUID(), writer=UUID()
         let voiceA=UUID().uuidString,voiceB=UUID().uuidString
         let authoredAt=Date(timeIntervalSince1970:100)

@@ -3,7 +3,7 @@ import CoreFoundation
 import CryptoKit
 
 enum AIAnalysisError: Error, LocalizedError, Equatable {
-    case authentication,quota,refusal,serverRejected, invalidResult, contextLimit, outputLimit, incomplete, modelMismatch, stale, protectedAssignment, noModel, noConnection, limit, invalidEndpoint,batchUnfinishedReference,batchStorageLimit,overlappingSingleDraft,dialogueOnlyNoCharacters
+    case authentication,quota,refusal,serverRejected, invalidResult, contextLimit, outputLimit, incomplete, modelMismatch, stale, protectedAssignment, noModel, noConnection, limit, invalidEndpoint,batchStorageLimit,dialogueOnlyNoCharacters
     var errorDescription:String? {
         switch self {
         case .authentication:return NSLocalizedString("IrodoriL10n_AI_connection_authentication_or_access_was_denied_HTTP_401_403", value: "AI connection authentication or access was denied (HTTP 401/403).", comment: "Irodori and AI interface")
@@ -21,8 +21,6 @@ enum AIAnalysisError: Error, LocalizedError, Equatable {
         case .noConnection:return NSLocalizedString("IrodoriL10n_Add_an_AI_connection_first", value: "Add an AI connection first.", comment: "Irodori and AI interface")
         case .limit:return NSLocalizedString("IrodoriL10n_This_page_exceeds_the_per_operation_limit_Choose_a_model_with_a_larg", value: "This page exceeds the per-operation limit. Choose a model with a larger context or a shorter page. The text was not truncated.", comment: "Irodori and AI interface")
         case .dialogueOnlyNoCharacters:return NSLocalizedString("AIBatch_DialogueOnlyNoCharacters",value:"Add a character in Characters & Voices, or choose a mode that extracts characters first.",comment:"")
-        case .overlappingSingleDraft:return NSLocalizedString("AIBatch_OverlappingSingleDraft",value:"A requested page already has a single-page AI review. Check or adopt that review, or discard it explicitly before sending this phase again. No results were changed.",comment:"")
-        case .batchUnfinishedReference:return NSLocalizedString("AIBatch_UnfinishedReference",value:"A completed page refers to a temporary character from an unfinished page. Change that assignment or merge before adopting the completed pages.",comment:"")
         case .batchStorageLimit:return NSLocalizedString("AIBatch_StorageLimit",value:"The local draft storage limit was reached (4 MiB per page, 64 MiB per run). Saved results are kept; this is not an AI allowance limit.",comment:"")
         case .invalidEndpoint:return NSLocalizedString("IrodoriL10n_Check_the_connection_URL_Only_HTTPS_or_an_explicitly_specified_on_de", value: "Check the connection URL. Only HTTPS or an explicitly specified on-device or local-network HTTP connection is allowed.", comment: "Irodori and AI interface")
         }
@@ -631,6 +629,7 @@ struct AISavedDialogueReview:Codable {
         return merged
     }
 }
+#if DEBUG
 @MainActor final class AIDialogueReviewStore {
     let directory:URL
     init(directory:URL?=nil) {
@@ -639,6 +638,16 @@ struct AISavedDialogueReview:Codable {
     private func url(_ novel:String,_ chapter:Int,_ mode:AIAnalysisMode)->URL {directory.appendingPathComponent(AIAnalysisSnapshot.digest(novel)+(mode == .people ? "-people" : "-"+String(chapter))+".json")}
     func exists(_ novel:String,_ chapter:Int,mode:AIAnalysisMode)->Bool {
         FileManager.default.fileExists(atPath:url(novel,chapter,mode).path)
+    }
+    func dialogueChapters(_ novel:String,in bounds:ClosedRange<Int>)throws->[Int] {
+        guard FileManager.default.fileExists(atPath:directory.path) else{return []}
+        let prefix=AIAnalysisSnapshot.digest(novel)+"-"
+        return try FileManager.default.contentsOfDirectory(atPath:directory.path).compactMap{ name in
+            guard name.hasPrefix(prefix),name.hasSuffix(".json"),
+                  let chapter=Int(name.dropFirst(prefix.count).dropLast(5)),bounds.contains(chapter),
+                  name==prefix+String(chapter)+".json" else{return nil}
+            return chapter
+        }.sorted()
     }
     func load(_ novel:String,_ chapter:Int,mode:AIAnalysisMode = .dialogue)throws->AISavedDialogueReview? {
         let file=url(novel,chapter,mode)
@@ -685,6 +694,8 @@ struct AISavedDialogueReview:Codable {
     }
 }
 
+
+#endif
 
 struct AIPeopleApplyPlan:Codable,Equatable {
     let newIDs:[String:String]
@@ -734,10 +745,19 @@ enum AIBatchPhases:String,CaseIterable,Codable {
     }
 }
 struct AIBatchDraft:Codable {
-    static let maximumPages=50
-    static let maximumAutomaticPages=100
     static let processingWindow=50
-    static func pageLimit(automatic:Bool)->Int{automatic ? maximumAutomaticPages:maximumPages}
+    static let longRangeWarningThreshold=10
+    static func chapterNumber(_ text:String,in limits:ClosedRange<Int>)->Int? {
+        let value=text.trimmingCharacters(in:.whitespacesAndNewlines).precomposedStringWithCompatibilityMapping
+        guard !value.isEmpty,value.utf8.allSatisfy({(48...57).contains($0)}),
+              let chapter=Int(value),limits.contains(chapter) else{return nil}
+        return chapter
+    }
+    // Keep nextPage (the completion sentinel) representable for every draft.
+    static func validRange(first:Int,last:Int)->Bool {first>0 && last>=first && last<Int.max}
+    static func requiresLongRangeWarning(first:Int,last:Int)->Bool {
+        validRange(first:first,last:last) && last-first>=longRangeWarningThreshold
+    }
     let version:Int
     let novelID:String
     let first:Int
@@ -760,6 +780,9 @@ struct AIBatchDraft:Codable {
     var savedPhases:AIBatchPhases?=nil
     var onePageEntry:Bool?=nil
     var localPendingRunID:String?=nil
+    // Durable identity for ordinary direct application; unlike autoRunID,
+    // this does not register legacy auto-history or undo records.
+    var directRunID:String?=nil
     var acceptedExistingVoices:Set<String>?=nil
     var speakerWasFirst:Bool?=nil
     // An adoption intent is saved before its Realm transaction. A device-local
@@ -767,9 +790,16 @@ struct AIBatchDraft:Codable {
     var reviewAdoptionID:String?=nil
     var phases:AIBatchPhases { savedPhases ?? .both }
     func isComplete(_ page:AIBatchPage)->Bool {(!phases.extractsPeople || page.newPeople != nil) && (!phases.infersSpeakers || page.dialogue != nil)}
-    func isReviewable(_ page:AIBatchPage)->Bool {isComplete(page) || (onePageEntry==true && (page.dialogue != nil || (phases.extractsPeople && page.newPeople != nil)))}
     var complete:Bool {pages.count==last-first+1 && completedPages==pages.count}
     var completedPages:Int {pages.prefix{isComplete($0)}.count}
+    var latestDirectPhase:PhaseWork? {
+        for page in pages.reversed() {
+            if phases.infersSpeakers,page.dialogue != nil {return .init(chapter:page.chapter,mode:.dialogue)}
+            if phases.extractsPeople,page.newPeople != nil {return .init(chapter:page.chapter,mode:.people)}
+        }
+        return nil
+    }
+    var hasCompletedDirectPhase:Bool {latestDirectPhase != nil}
     var nextPage:Int {first+completedPages}
     var nextStage:AIAnalysisMode {
         guard phases.extractsPeople else{return .dialogue}
@@ -812,38 +842,16 @@ struct AIBatchDraft:Codable {
         var notNeeded:[PhaseWork]=[]
     }
     func extending(to lastPage:Int)throws->Self {
-        guard autoRunID==nil, reviewAdoptionID==nil,(onePageEntry != true || lastPage==last),lastPage>=last,lastPage-first<Self.maximumPages else{throw AIAnalysisError.stale}
+        guard autoRunID==nil, reviewAdoptionID==nil,(onePageEntry != true || lastPage==last),lastPage>=last,Self.validRange(first:first,last:last) else{throw AIAnalysisError.stale}
         var value=self;value.last=lastPage;try value.validateStructure();return value
-    }
-    func addingOnePagePhase(_ mode:AIAnalysisMode)throws->Self {
-        guard onePageEntry==true,first==last,autoRunID==nil,reviewAdoptionID==nil,complete else{throw AIAnalysisError.stale}
-        if mode == .people && phases.extractsPeople || mode == .dialogue && phases.infersSpeakers {return self}
-        var value=self;value.speakerWasFirst=phases == .dialogueOnly ? true:nil
-        value.savedPhases=nil
-        if phases == .dialogueOnly {value.pages[0].newPeople=nil}
-        try value.validateStructure()
-        return value
-    }
-    func droppingUnfinishedOnePagePhase()throws->Self {
-        guard onePageEntry==true,phases == .both,!complete,reviewAdoptionID==nil,
-              pages.count==1,isReviewable(pages[0]) else{throw AIAnalysisError.stale}
-        var result=self
-        result.speakerWasFirst=nil
-        result.pages[0].stage=nil
-        if pages[0].dialogue != nil {
-            result.savedPhases = .dialogueOnly;result.pages[0].newPeople=[]
-        }else{
-            result.savedPhases = .peopleOnly
-        }
-        try result.validateStructure()
-        return result
     }
     var existingDetections:[AIBatchExistingDetection] {pages.flatMap{$0.existingDetections ?? []}}
     func phasePlan(rule:String,load:(Int)throws->AIAnalysisSnapshot,phaseAlreadySaved:(AIAnalysisSnapshot,AIAnalysisMode)throws->Bool={_,_ in false})throws->PhasePlan {
         try validateCurrent(rule:rule,load:load)
         var plan=PhasePlan()
         for chapter in first...last {
-            let page=pages.first{$0.chapter==chapter}
+            let offset=chapter-first
+            let page=pages.indices.contains(offset) ? pages[offset]:nil
             let source=try load(chapter)
             if phases.extractsPeople {
                 let phase=PhaseWork(chapter:chapter,mode:.people)
@@ -859,23 +867,6 @@ struct AIBatchDraft:Codable {
         return plan
     }
 
-    func completingLocalPhases(rule:String,load:(Int)throws->AIAnalysisSnapshot)throws->Self {
-        let plan=try phasePlan(rule:rule,load:load)
-        guard plan.remaining.isEmpty,autoRunID==nil,reviewAdoptionID==nil else{throw AIAnalysisError.stale}
-        var value=self
-        for work in plan.notNeeded {
-            let chapter=work.chapter,index=chapter-first
-            if index==value.pages.count {value.pages.append(.init(source:try Self.source(load(chapter))))}
-            guard value.pages.indices.contains(index),work.mode == .dialogue else{throw AIAnalysisError.stale}
-            let page=value.pages[index]
-            value.pages[index].newPeople=page.newPeople ?? []
-            value.pages[index].dialogue = .init(quotes:page.source.quotes.map{.init(id:$0.id,personID:nil)})
-            value.pages[index].stage=nil
-        }
-        guard value.complete else{throw AIAnalysisError.stale}
-        try value.validateStructure()
-        return value
-    }
     static func source(_ snapshot:AIAnalysisSnapshot,people:[AIAnalysisPerson]?=nil,voiceCandidates:[SpeakerAICandidate]=[],localAvatarStyles:[ManualDialogueAvatarStyle]?=nil,voiceOnlyPersonIDs:Set<String>?=nil)throws->AIAnalysisSnapshot {
         // The stored source describes text and committed identities only. A
         // people request gets its approved voice pool separately at extraction.
@@ -883,74 +874,21 @@ struct AIBatchDraft:Codable {
                   people:people ?? snapshot.people,ranges:snapshot.quotes.map(\.range),
                   protectedRanges:snapshot.protectedRanges,existingSpeakers:snapshot.existingSpeakers,voiceCandidates:voiceCandidates,localAvatarStyles:localAvatarStyles,voiceOnlyPersonIDs:voiceOnlyPersonIDs,authoredGeneration:snapshot.authoredGeneration)
     }
-    static func begin(first:Int,last:Int,source:AIAnalysisSnapshot,rule:String,connectionID:String,identity:String,automatic:Bool=false,phases:AIBatchPhases = .both,onePageEntry:Bool=false)throws->Self {
-        guard first>0,last>=first,last-first<pageLimit(automatic:automatic),source.chapter==first,UUID(uuidString:connectionID) != nil,(!automatic || phases == .both),(!onePageEntry || (first==last && !automatic)) else{throw AIAnalysisError.limit}
+    static func begin(first:Int,last:Int,source:AIAnalysisSnapshot,rule:String,connectionID:String,identity:String,phases:AIBatchPhases = .both,onePageEntry:Bool=false)throws->Self {
+        guard validRange(first:first,last:last),source.chapter==first,UUID(uuidString:connectionID) != nil,(!onePageEntry || first==last) else{throw AIAnalysisError.limit}
         let snapshot=try Self.source(source)
         var value=Self(version:1,novelID:snapshot.novelID,first:first,last:last,ruleIdentity:rule,
                      connectionID:connectionID,identityHash:AIAnalysisSnapshot.digest(identity),basePeople:snapshot.people,
                      pages:[.init(source:snapshot)])
         if phases != .both{value.savedPhases=phases}
         if onePageEntry{value.onePageEntry=true}
-        if automatic{value.autoRunID=UUID().uuidString};return value
-    }
-    func completedPrefix()throws->Self {
-        guard autoRunID==nil,completedPages>0 else{throw AIAnalysisError.stale}
-        let completed=Array(pages.prefix(completedPages))
-        var value=Self(version:version,novelID:novelID,first:first,last:first+completed.count-1,ruleIdentity:ruleIdentity,
-                       connectionID:connectionID,identityHash:identityHash,basePeople:basePeople,pages:completed)
-        value.savedPhases=savedPhases;value.localPendingRunID=localPendingRunID;value.onePageEntry=onePageEntry;value.acceptedExistingVoices=acceptedExistingVoices;value.speakerWasFirst=speakerWasFirst
-        let prefixPeople=Set(value.newPeople.map(\.id))
-        let allowed=prefixPeople.union(basePeople.map(\.id))
-        let prefixQuotes=Set(completed.flatMap{$0.dialogue?.quotes.map(\.id) ?? []})
-        value.rejectedPeople=rejectedPeople.intersection(prefixPeople)
-        value.rejectedQuotes=rejectedQuotes.intersection(prefixQuotes)
-        value.personAliases=personAliases?.filter{prefixPeople.contains($0.key)}
-        value.personNames=personNames?.filter{prefixPeople.contains($0.key)}
-        value.personVoices=personVoices?.filter{prefixPeople.contains($0.key)}
-        value.personAvatars=personAvatars?.filter{prefixPeople.contains($0.key)}
-        value.mergedPeople=mergedPeople?.filter{prefixPeople.contains($0.key)}
-        value.quoteCorrections=quoteCorrections?.filter{prefixQuotes.contains($0.key) && !rejectedQuotes.contains($0.key)}
-        // Never apply an unfinished page's draft-only identity or quietly change
-        // the user's decision about a completed page.
-        guard (value.mergedPeople ?? [:]).values.allSatisfy({allowed.contains($0)}),
-              (value.quoteCorrections ?? [:]).values.allSatisfy({allowed.contains(resolvedPerson($0))}),
-              completed.flatMap({effectiveQuotes($0)}).filter({mayApply($0)}).allSatisfy({$0.personID.map{allowed.contains($0)} ?? true})
-        else{throw AIAnalysisError.batchUnfinishedReference}
-        try value.validateStructure()
         return value
     }
-
-    func continuation(rule:String,load:(Int)throws->AIAnalysisSnapshot)throws->Self? {
-        guard nextPage<=last else{return nil}
-        let fresh=try load(nextPage)
-        var value=Self(version:version,novelID:novelID,first:nextPage,last:last,ruleIdentity:rule,
-                       connectionID:connectionID,identityHash:identityHash,basePeople:fresh.people,pages:[.init(source:try Self.source(fresh))])
-        value.savedPhases=savedPhases
-        // A saved chunk is reusable only if the runner's full phase input hash
-        // still matches. Completed extraction on the unfinished page does not
-        // currently store this hash; do not assume it is safe to reuse.
-        if rule==ruleIdentity,let previous=pages.first(where:{$0.chapter==nextPage}),let stage=previous.stage,
-           phaseInputMayResume(stage:stage) {
-            let snapshot = stage.mode == .people
-                ? try Self.source(fresh,voiceCandidates:fresh.voiceCandidates,localAvatarStyles:fresh.localAvatarStyles ?? [])
-                : value.pages[0].source
-            if try AIAnalysisStageCheckpoint.hash(snapshot,mode:stage.mode,onlyUnassigned:stage.mode == .dialogue)==stage.inputHash {
-                if stage.mode == .dialogue {value.pages[0].newPeople=[]}
-                value.pages[0].stage=stage
-            }
-        }
-        try value.validateStructure()
-        return value
-    }
-
-    private func phaseInputMayResume(stage:AIAnalysisStageCheckpoint)->Bool {
-        stage.mode == .people || phases == .dialogueOnly
-    }
-
     func validateStructure()throws {
-        guard version==1,first>0,last>=first,last-first<Self.pageLimit(automatic:autoRunID != nil),!pages.isEmpty,
+        guard version==1,Self.validRange(first:first,last:last),!pages.isEmpty,
               pages.count<=last-first+1,UUID(uuidString:connectionID) != nil,identityHash.count==64 else{throw AIAnalysisError.invalidResult}
-        guard localPendingRunID.map({UUID(uuidString:$0) != nil && autoRunID==nil && reviewAdoptionID==nil}) ?? true,
+        guard directRunID.map({UUID(uuidString:$0) != nil && autoRunID==nil && reviewAdoptionID==nil && localPendingRunID==nil && onePageEntry != true}) ?? true,
+              localPendingRunID.map({UUID(uuidString:$0) != nil && autoRunID==nil && reviewAdoptionID==nil}) ?? true,
               onePageEntry != true || (first==last && autoRunID==nil),
               speakerWasFirst != true || (onePageEntry==true && phases == .both),
               (acceptedExistingVoices ?? []).isSubset(of:Set(existingDetections.filter{$0.recommendation != nil}.map(\.personID))) else{throw AIAnalysisError.invalidResult}
@@ -1015,11 +953,12 @@ struct AIBatchDraft:Codable {
             guard allQuotes.contains(id),allowed.contains(person),pages.contains(where:{page in page.dialogue != nil && page.source.quotes.contains(where:{$0.id==id && !page.source.protects($0.range)})}) else{throw AIAnalysisError.invalidResult}
         }
     }
+    #if DEBUG
     // The database remains authoritative. A draft may take a new snapshot
     // of confirmed people and existing assignments, but not a different body
     // or detection rule. Finished proposals never trigger another request.
     func rebasedReview(rule:String,load:(Int)throws->AIAnalysisSnapshot)throws->Self? {
-        guard autoRunID==nil,reviewAdoptionID==nil else{return nil}
+        guard autoRunID==nil,directRunID==nil,reviewAdoptionID==nil else{return nil}
         guard rule==ruleIdentity else{throw AIAnalysisError.stale}
         let sources=try pages.map{try load($0.chapter)}
         guard let fresh=sources.first else{throw AIAnalysisError.stale}
@@ -1068,30 +1007,7 @@ struct AIBatchDraft:Codable {
         return revised
     }
 
-    mutating func renameDraftPerson(_ id:String,name raw:String)throws {
-        guard let person=newPeople.first(where:{$0.id==id}),mergedPeople?[id]==nil else{throw AIAnalysisError.stale}
-        let name=try CharacterAliases.name(raw)
-        guard AIPersonMatching.exact(name,in:dictionary.filter{$0.id != id}).isEmpty else{throw CharacterAliasError.ambiguous(name)}
-        var names=personNames ?? [:];names[id]=name==person.name ? nil:name;personNames=names
-        if let index=pages.indices.last,pages[index].stage != nil {pages[index].stage=nil}
-        try validateStructure()
-    }
-
-    mutating func editDraftPerson(_ id:String,name raw:String,aliases rawAliases:[String])throws {
-        guard let original=newPeople.first(where:{$0.id==id}),mergedPeople?[id]==nil else{throw AIAnalysisError.stale}
-        let name=try CharacterAliases.name(raw)
-        let aliases=try CharacterAliases.normalized(rawAliases,canonical:name)
-        let others=inferenceDictionary.filter{$0.id != id}
-        for value in [name]+aliases where !AIPersonMatching.exact(value,in:others).isEmpty {throw CharacterAliasError.ambiguous(value)}
-        var names=personNames ?? [:];names[id]=name==original.name ? nil:name;personNames=names
-        var prior=personAliases ?? [:];prior[id]=aliases;personAliases=prior
-        if let index=pages.indices.last,pages[index].stage != nil{pages[index].stage=nil}
-        try validateStructure()
-    }
-    func draftReferenceCount(_ id:String)->Int {
-        Set(pages.flatMap{page in effectiveQuotes(page).filter{$0.personID==id && mayApply($0)}.map(\.id)}).count
-    }
-
+    #endif
     func validateCurrent(rule:String,load:(Int)throws->AIAnalysisSnapshot)throws {
         try validateStructure()
         guard rule==ruleIdentity else{throw AIAnalysisError.stale}
@@ -1101,10 +1017,11 @@ struct AIBatchDraft:Codable {
     }
     func validatePage(_ page:AIBatchPage,rule:String,current:AIAnalysisSnapshot)throws {
             guard rule==ruleIdentity else{throw AIAnalysisError.stale}
-            if autoRunID != nil {
-                // Earlier automatic assignments and added people intentionally change Realm.
-                // The frozen text and original dictionary must still be valid.
-                guard autoCancelled != true,current.hash==page.source.hash,current.quotes==page.source.quotes,current.authoredGeneration==page.source.authoredGeneration,basePeople.allSatisfy({current.people.contains($0)}) else{throw AIAnalysisError.stale}
+            if directRunID != nil {
+                guard current.novelID==page.source.novelID,current.chapter==page.chapter,
+                      current.hash==page.source.hash,current.quotes==page.source.quotes,
+                      current.authoredGeneration==page.source.authoredGeneration,
+                      page.source.people.allSatisfy({current.people.contains($0)}) else{throw AIAnalysisError.stale}
             }else{guard try Self.source(current)==page.source else{throw AIAnalysisError.stale}}
     }
     func mayApply(_ quote:AIQuoteProposal)->Bool {
@@ -1118,28 +1035,37 @@ struct AIBatchDraft:Codable {
         var seen=Set<String>()
         return newPeople.filter{mergedPeople?[$0.id]==id}.flatMap{[provisionalName($0),$0.name]+provisionalAliases($0)}.filter{seen.insert($0).inserted}
     }
-    mutating func mergePerson(_ source:String,into target:String)throws {
-        guard newPeople.contains(where:{$0.id==source}),mergedPeople?[source]==nil,source != target,dictionary.contains(where:{$0.id==target}),isAccepted(target) else{throw AIAnalysisError.stale}
-        var merges=mergedPeople ?? [:]
-        for key in Array(merges.keys) where merges[key]==source{merges[key]=target}
-        merges[source]=target;mergedPeople=merges
-        if let person=dictionary.first(where:{$0.id==target}) {_ = try CharacterAliases.encode(person.aliases+mergedAliases(target),canonical:person.name)}
-        try validateStructure()
-    }
     func effectiveQuotes(_ page:AIBatchPage)->[AIQuoteProposal] {
         (page.dialogue?.quotes ?? []).map{.init(id:$0.id,personID:(quoteCorrections?[$0.id] ?? $0.personID).map(resolvedPerson))}
-    }
-    mutating func revise(chapter:Int,quotes:Set<String>,personID:String?)throws {
-        guard let page=pages.first(where:{$0.chapter==chapter}),page.dialogue != nil,!quotes.isEmpty,
-              quotes.isSubset(of:Set(page.source.quotes.filter{!page.source.protects($0.range)}.map(\.id))) else{throw AIAnalysisError.protectedAssignment}
-        if let personID {guard dictionary.contains(where:{$0.id==personID}),isAccepted(personID) else{throw AIAnalysisError.stale};var corrections=quoteCorrections ?? [:];for id in quotes{corrections[id]=personID;rejectedQuotes.remove(id)};quoteCorrections=corrections}
-        else{rejectedQuotes.formUnion(quotes)}
-        try validateStructure()
     }
 }
 
 @MainActor final class AIBatchReviewStore {
     private struct Manifest:Codable {let format:Int;let header:AIBatchDraft;let pages:[String]}
+    private struct ActiveHeader:Decodable {
+        let format:Int
+        let header:Identity
+        struct Identity:Decodable {
+            let directRunID:String?
+            let localPendingRunID:String?
+            let autoRunID:String?
+            let reviewAdoptionID:String?
+        }
+    }
+    func loadActive(_ novel:String,allowPending:Bool)throws->AIBatchDraft? {
+        let file=url(novel)
+        guard FileManager.default.fileExists(atPath:file.path) else{return nil}
+        guard (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=20_000_000 else{throw AIAnalysisError.limit}
+        let data=try Data(contentsOf:file)
+        // Classify the manifest before reading any referenced page; old
+        // uncommitted files remain inert and can be replaced by the next run.
+        guard let probe=try? JSONDecoder().decode(ActiveHeader.self,from:data) else{return nil}
+        guard probe.format==2,probe.header.autoRunID==nil,probe.header.reviewAdoptionID==nil else{return nil}
+        let isDirect=probe.header.directRunID != nil && probe.header.localPendingRunID==nil
+        let isPending=allowPending && probe.header.localPendingRunID != nil && probe.header.directRunID==nil
+        guard isDirect || isPending else{return nil}
+        return try decode(novel,data:data)
+    }
     // The manifest owns the base dictionary; each page owns its body exactly
     // once. Quote text is reconstructed from its verified UTF-16 range.
     private struct StoredPage:Codable {
@@ -1181,10 +1107,13 @@ struct AIBatchDraft:Codable {
     func load(_ novel:String)throws->AIBatchDraft? {
         let file=url(novel);guard FileManager.default.fileExists(atPath:file.path) else{return nil}
         guard (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=20_000_000 else{throw AIAnalysisError.limit}
-        let data=try Data(contentsOf:file),decoder=JSONDecoder();var value:AIBatchDraft
-        if let manifest=try? decoder.decode(Manifest.self,from:data){
-            guard manifest.format==2,manifest.header.novelID==novel,manifest.header.pages.isEmpty,manifest.pages.count<=AIBatchDraft.maximumAutomaticPages,Set(manifest.pages).count==manifest.pages.count,manifest.pages.allSatisfy(validReference) else{throw AIAnalysisError.invalidResult}
-            value=manifest.header;var sizes:[Int]=[],total=data.count
+        return try decode(novel,data:Data(contentsOf:file))
+    }
+    private func decode(_ novel:String,data:Data)throws->AIBatchDraft {
+        let decoder=JSONDecoder()
+        let manifest=try decoder.decode(Manifest.self,from:data)
+            guard manifest.format==2,manifest.header.novelID==novel,manifest.header.pages.isEmpty,AIBatchDraft.validRange(first:manifest.header.first,last:manifest.header.last),manifest.pages.count<=manifest.header.last-manifest.header.first+1,Set(manifest.pages).count==manifest.pages.count,manifest.pages.allSatisfy(validReference) else{throw AIAnalysisError.invalidResult}
+            var value=manifest.header;var sizes:[Int]=[],total=data.count
             for ref in manifest.pages {
                 let path=pageDirectory(novel).appendingPathComponent(ref);let size=try path.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max
                 guard size<=Self.pageByteLimit,total<=Self.totalByteLimit-size else{throw AIAnalysisError.batchStorageLimit}
@@ -1192,8 +1121,6 @@ struct AIBatchDraft:Codable {
                 value.pages.append(try decoder.decode(StoredPage.self,from:bytes).restore(novel:novel,people:value.basePeople));sizes.append(size);total+=size
             }
             cached[novel]=Cached(pages:value.pages,refs:manifest.pages,sizes:sizes)
-        }else{value=try decoder.decode(AIBatchDraft.self,from:data);cached.removeValue(forKey:novel)}
-        guard value.novelID==novel else{throw AIAnalysisError.invalidResult}
         try value.validateStructure();return value
     }
     func save(_ value:AIBatchDraft)throws {
@@ -1234,14 +1161,14 @@ struct AIBatchDraft:Codable {
         guard draft.reviewAdoptionID == nil else{throw AIAnalysisError.stale}
         try draft.validateCurrent(rule:rule(),load:load)
         try draft.validateSpeakerOnlyCast()
-        if draft.autoRunID != nil {guard draft.autoCancelled != true else{throw AIAnalysisError.stale};try checkpoint(draft)}
+        guard draft.autoRunID == nil else{throw AIAnalysisError.stale}
         while !draft.complete {
             try Task.checkCancellation()
             if let last=draft.pages.last,draft.isComplete(last) {
                 if draft.completedPages.isMultiple(of:AIBatchDraft.processingWindow){try draft.validateCurrent(rule:rule(),load:load);await Task.yield();try Task.checkCancellation()}
                 let chapter=draft.first+draft.pages.count
                 progress(chapter,draft.phases.firstMode)
-                let source=try AIBatchDraft.source(load(chapter),people:draft.autoRunID != nil ? draft.basePeople:nil)
+                let source=try AIBatchDraft.source(load(chapter),people:draft.directRunID != nil ? draft.basePeople:nil)
                 guard source.novelID==draft.novelID,source.chapter==chapter,source.people==draft.basePeople else{throw AIAnalysisError.stale}
                 draft.pages.append(.init(source:source));try checkpoint(draft)
             }
@@ -1651,7 +1578,7 @@ struct AIAnalysisFailure:Identifiable,Equatable {
             case .refusal:set(NSLocalizedString("IrodoriL10n_AI_refused_to_answer", value: "AI refused to answer", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_The_destination_reported_a_refusal_to_answer", value: "The destination reported a refusal to answer.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_diagnostics_then_consider_another_page_or_configure_it_manual", value: "Review diagnostics, then consider another page or configure it manually.", comment: "Irodori and AI interface"),.source)
             case .contextLimit:set(NSLocalizedString("IrodoriL10n_AI_context_limit_exceeded", value: "AI context limit exceeded", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_The_input_cannot_be_split_as_required_or_available_capacity_is_insuf", value: "The input cannot be split as required, or available capacity is insufficient.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_page_length_the_character_dictionary_and_voice_candidates_and", value: "Review page length, the character dictionary and voice candidates, and the selected model's capacity.", comment: "Irodori and AI interface"),.source)
             case .dialogueOnlyNoCharacters:set(analysis.localizedDescription,analysis.localizedDescription,analysis.localizedDescription,.source)
-            case .limit,.batchStorageLimit,.batchUnfinishedReference,.overlappingSingleDraft:set(NSLocalizedString("IrodoriL10n_Operation_limit_exceeded", value: "Operation limit exceeded", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_The_input_size_or_item_count_exceeds_this_operation_s_limits", value: "The input size or item count exceeds this operation's limits.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_the_page_length_and_the_scope_of_the_character_dictionary_and", value: "Review the page length and the scope of the character dictionary and voice candidates.", comment: "Irodori and AI interface"),.source)
+            case .limit,.batchStorageLimit:set(NSLocalizedString("IrodoriL10n_Operation_limit_exceeded", value: "Operation limit exceeded", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_The_input_size_or_item_count_exceeds_this_operation_s_limits", value: "The input size or item count exceeds this operation's limits.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_the_page_length_and_the_scope_of_the_character_dictionary_and", value: "Review the page length and the scope of the character dictionary and voice candidates.", comment: "Irodori and AI interface"),.source)
             case .outputLimit:set(NSLocalizedString("IrodoriL10n_AI_output_limit_reached", value: "AI output limit reached", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_The_model_exhausted_its_output_budget_for_reasoning_and_the_answer", value: "The model exhausted its output budget for reasoning and the answer.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_input_size_and_model_output_settings_Increasing_the_wait_time", value: "Review input size and model output settings. Increasing the wait time alone will not fix this.", comment: "Irodori and AI interface"),.settings)
             case .incomplete:set(NSLocalizedString("IrodoriL10n_The_AI_response_did_not_complete", value: "The AI response did not complete", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_A_fully_completed_response_could_not_be_confirmed", value: "A fully completed response could not be confirmed.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_diagnostics_input_size_and_model_settings", value: "Review diagnostics, input size, and model settings.", comment: "Irodori and AI interface"),.diagnostics)
             case .stale,.protectedAssignment:set(NSLocalizedString("IrodoriL10n_Check_changes_to_the_target", value: "Check changes to the target", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_The_text_character_dictionary_assignments_or_connection_settings_no", value: "The text, character dictionary, assignments, or connection settings no longer match the reviewed state.", comment: "Irodori and AI interface"),NSLocalizedString("IrodoriL10n_Review_the_current_text_and_character_settings_then_choose_the_appro", value: "Review the current text and character settings, then choose the appropriate action.", comment: "Irodori and AI interface"),.source)

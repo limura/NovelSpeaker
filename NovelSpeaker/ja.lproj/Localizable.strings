@@ -4392,6 +4392,15 @@ Version 2.6.3
 "AIBatch_CloseAuto" = "自動反映を閉じる（割り当てを保持）";
 "AIBatch_AutoDone" = "自動反映が完了しました。";
 "AIBatch_MaximumRange" = "最大範囲にする（%dページ）";
+"AIBatch_MinimumRange" = "最小範囲にする（1ページ）";
+"AIBatch_LongRangeWarning" = "10ページを超える範囲です。1ページずつAIに推測させるため、途中の推測ミスが後のページに波及することがあります。AIの利用枠も相応に消費します。";
+"AIBatch_FirstInput" = "開始ページ";
+"AIBatch_LastInput" = "終了ページ";
+"AIBatch_InvalidRangeInput" = "1〜%dのページ番号を入力してください。終了ページは開始ページ以降にしてください。";
+"AIBatch_RangeInputDone" = "完了";
+"AIBatch_DirectNotice" = "完了した処理から順に自動で反映します。既存の人物とセリフの割り当ては変更しません。";
+"AIBatch_DirectDone" = "AIの推測結果を反映しました。";
+"AIBatch_DiscardDirectWork" = "残りの処理を破棄（反映済みの結果は保持）";
 "AIBatch_NextStage" = "次: %dページ — %@";
 "AIBatch_SavedChunks" = "保存済みの分割結果: %d件";
 "AIBatch_ResponseUnknown" = "前回のリクエストは送信された可能性がありますが、応答は保存されていません。明示的な再開時にそのリクエストを再送する場合があります。";
