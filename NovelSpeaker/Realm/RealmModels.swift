@@ -115,7 +115,7 @@ final class MemoryTraceLogger {
     // 26 -> 27: additive character aliases; empty JSON is serialized even when clearing cloud aliases.
     // 36 -> 37: additive chapter assignment snapshot table. Old rows are untouched.
     // 37 -> 38: drop the retired device-local automatic-application Undo journal.
-    static let currentSchemaVersion : UInt64 = 38
+    static let currentSchemaVersion : UInt64 = 43
     // Fixed chapter assignments add an independent record type; older
     // releases may ignore that unpublished feature without losing ordinary sync.
     static let cloudCompatibleSchemaVersion:UInt64 = 31
@@ -239,15 +239,39 @@ final class MemoryTraceLogger {
     static func MigrateFunc(migration:Migration, oldSchemaVersion:UInt64) {
         // Remove only the retired device-local Undo ledger, not the
         // ordinary people/assignments or the active direct-run cursor.
-        if oldSchemaVersion < 38 {
-            _ = migration.deleteData(forType: "RealmManualDialogueAutoRun")
-            let guards = RealmManualDialogueAutoGuard.className()
-            if migration.oldSchema.objectSchema.contains(where: {$0.className == guards}),
-               migration.newSchema.objectSchema.contains(where: {$0.className == guards}) {
-                migration.enumerateObjects(ofType: guards) { old, new in
-                    guard let key = old?["id"] as? String, key.hasPrefix("review-adoption:"),
-                          let new else { return }
+        if oldSchemaVersion < 40,
+           migration.oldSchema.objectSchema.contains(where:{$0.className == "RealmManualDialogueAIPhaseReceipt"}),
+           migration.newSchema.objectSchema.contains(where:{$0.className == RealmManualDialogueDirectCursor.className()}) {
+            migration.enumerateObjects(ofType:"RealmManualDialogueAIPhaseReceipt") { old,_ in
+                guard let old,old["disposition"] as? String == "direct-progress",
+                      let novelID=old["novelID"] as? String,!novelID.isEmpty,
+                      old["id"] as? String == "direct-progress:"+AIAnalysisSnapshot.digest(novelID),
+                      let runID=old["runID"] as? String,UUID(uuidString:runID) != nil,
+                      let chapter=old["chapter"] as? Int,let phase=old["phase"] as? String,
+                      let hash=old["contentHash"] as? String,let rule=old["ruleIdentity"] as? String else{return}
+                _ = migration.create(RealmManualDialogueDirectCursor.className(),value:[
+                    "novelID":novelID,"runID":runID,"chapter":chapter,"phase":phase,"contentHash":hash,"ruleIdentity":rule
+                ])
+            }
+        }
+        if oldSchemaVersion < 41 {
+            let person = RealmManualDialoguePerson.className()
+            if let prior = migration.oldSchema.objectSchema.first(where: {$0.className == person}),
+               prior.properties.contains(where: {$0.name == "aiReviewState"}),
+               migration.newSchema.objectSchema.contains(where: {$0.className == person}) {
+                migration.enumerateObjects(ofType:person) { old,new in
+                    guard let state=old?["aiReviewState"] as? String,
+                          ["pending","rejected"].contains(state),let new else{return}
                     migration.delete(new)
+                }
+            }
+            let chapter = RealmManualDialogueChapterAssignments.className()
+            if migration.oldSchema.objectSchema.contains(where: {$0.className == chapter}),
+               migration.newSchema.objectSchema.contains(where: {$0.className == chapter}) {
+                migration.enumerateObjects(ofType:chapter) { old,new in
+                    guard let data=old?["payload"] as? Data,
+                          let clean=FixedChapterDialogueAssignments.withoutRetiredReview(data) else{return}
+                    new?["payload"]=clean
                 }
             }
         }
@@ -256,24 +280,18 @@ final class MemoryTraceLogger {
            !old.properties.contains(where: { $0.name == "avatarStyleJSON" }) {
             migration.enumerateObjects(ofType: RealmManualDialoguePerson.className()) { _, new in new?["avatarStyleJSON"] = "" }
         }
-        if oldSchemaVersion < 29 {
-            var legacyNovels = Set<String>()
-            if migration.oldSchema.objectSchema.contains(where: { $0.className == RealmManualDialogueAssignment.className() }) {
-            migration.enumerateObjects(ofType: RealmManualDialogueAssignment.className()) { old, _ in
-                if old?["isDeleted"] as? Bool != true, let id = old?["novelID"] as? String { legacyNovels.insert(id) }
+        if oldSchemaVersion < 39 {
+            let person = RealmManualDialoguePerson.className()
+            if let old = migration.oldSchema.objectSchema.first(where: {$0.className == person}),
+               old.properties.contains(where: {$0.name == "aliasesJSON"}),
+               migration.newSchema.objectSchema.contains(where: {$0.className == person}) {
+                migration.enumerateObjects(ofType: person) { old, new in
+                    guard let raw = old?["aliasesJSON"] as? String,
+                          let name = old?["name"] as? String,
+                          let aliases = try? CharacterAliases.decode(raw, canonical: name) else { return }
+                    new?["aliases"] = aliases
+                }
             }
-            }
-            if migration.oldSchema.objectSchema.contains(where: { $0.className == RealmNovel.className() }) {
-            migration.enumerateObjects(ofType: RealmNovel.className()) { old, new in
-                let id = old?["novelID"] as? String ?? ""
-                new?["dialogueDetectionRuleRaw"] = legacyNovels.contains(id) ? "japanese" : ""
-            }
-            }
-        }
-        if oldSchemaVersion < 27,
-           let old = migration.oldSchema.objectSchema.first(where: { $0.className == RealmManualDialoguePerson.className() }),
-           !old.properties.contains(where: { $0.name == "aliasesJSON" }) {
-            migration.enumerateObjects(ofType: RealmManualDialoguePerson.className()) { _, new in new?["aliasesJSON"] = "[]" }
         }
         if oldSchemaVersion == 0 {
             Migrate_0_To_1(migration: migration, oldSchemaVersion: oldSchemaVersion)
@@ -323,9 +341,6 @@ final class MemoryTraceLogger {
         let fileManager = FileManager.default
         do {
             let directory = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-            if DeveloperAuthoredProfile.selectedBundle { return directory.appendingPathComponent(DeveloperAuthoredProfile.fileName) }
-        #endif
             return directory.appendingPathComponent("local.realm")
         }catch{
             return nil
@@ -338,9 +353,6 @@ final class MemoryTraceLogger {
         catch{return .localReviewData}
     }
     static func cloudEnableBlock()->CloudEnableBlock? {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.selectedBundle { return .localReviewData }
-        #endif
         guard let path=GetLocalRealmFilePath() else{return .unreadableLocalStore}
         guard FileManager.default.fileExists(atPath:path.path) else{return nil}
         guard let realm=try? GetLocalRealm() else{return .unreadableLocalStore}
@@ -374,9 +386,6 @@ final class MemoryTraceLogger {
         })
     }
     static func GetLocalRealm(queue:DispatchQueue? = nil) throws -> Realm {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        guard !DeveloperAuthoredProfile.selectedBundle || DeveloperAuthoredProfile.localOnly else { throw AIAnalysisError.stale }
-        #endif
         lock.lock()
         defer {
             lock.unlock()
@@ -432,6 +441,7 @@ final class MemoryTraceLogger {
                 }
                 for obj in realm.objects(RealmManualDialoguePerson.self) { obj.isDeleted = true }
                 for obj in realm.objects(RealmManualDialogueChapterAssignments.self) { obj.isDeleted = true }
+                for obj in realm.objects(RealmManualDialoguePeopleCompletion.self) { obj.isDeleted = true }
                 for obj in realm.objects(RealmIrodoriVoiceAsset.self) { obj.isDeleted = true }
                 for obj in realm.objects(RealmSpeechSectionConfig.self) {
                     obj.isDeleted = true
@@ -491,8 +501,9 @@ final class MemoryTraceLogger {
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechWaitConfig.self),
             SpeakerDisplayNameSyncObject(configuration: realmConfiguration),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechSectionConfig.self),
-            SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialoguePerson.self),
+            ManualDialoguePersonSyncObject(configuration:realmConfiguration),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialogueChapterAssignments.self),
+            SyncObject(realmConfiguration: realmConfiguration, type: RealmManualDialoguePeopleCompletion.self),
             IrodoriVoiceSyncObject(configuration: realmConfiguration),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmGlobalState.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmDisplaySetting.self),
@@ -503,9 +514,6 @@ final class MemoryTraceLogger {
     }
 
     static func EnableSyncEngine() throws {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        guard !DeveloperAuthoredProfile.selectedBundle else { throw AIAnalysisError.stale }
-        #endif
         lock.lock()
         defer { lock.unlock() }
         #if !os(watchOS)
@@ -533,9 +541,6 @@ final class MemoryTraceLogger {
     }
 
     private static func RunCloudMaintenance(removeData: Bool, completion: @escaping (Result<Void, Error>) -> Void) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.selectedBundle { completion(.failure(AIAnalysisError.stale)); return }
-        #endif
         lock.lock()
         guard !cloudDataRemovalInProgress, !IsUseCloudRealm() else {
             let error: CloudDataRemovalError = cloudDataRemovalInProgress ? .busy : .syncEnabled
@@ -579,9 +584,6 @@ final class MemoryTraceLogger {
         container.fetchAllLongLivedOperationIDs(completionHandler: completionHandler)
     }
     static func GetCloudAccountStatus(completionHandler: @escaping (CKAccountStatus, Error?) -> Void) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.selectedBundle { completionHandler(.couldNotDetermine, AIAnalysisError.stale); return }
-        #endif
         let container = GetContainer()
         container.accountStatus(completionHandler: completionHandler)
     }
@@ -840,9 +842,6 @@ final class MemoryTraceLogger {
         return defaults.bool(forKey: UseCloudRealmKey)
     }
     static func SetIsUseCloudRealm(isUse:Bool) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if isUse && DeveloperAuthoredProfile.selectedBundle { return }
-        #endif
         let defaults = UserDefaults.standard
         defaults.set(isUse, forKey: UseCloudRealmKey)
         NovelSpeakerNotificationTool.AnnounceRealmSettingChanged()
@@ -1668,9 +1667,6 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     // なお、同じStoryID(chapterNumber)に既に保存されているものがある場合、そちら(既存のもの)が優先され、指定したStoryは無視されます
     @discardableResult
     static func SetStoryArrayWith_new2(realm:Realm, novelID:String, storyArray:[Story]) -> Story? {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: novelID) { return nil }
-        #endif
         let storyArray = storyArray.filter({$0.novelID == novelID}).sorted { $0.chapterNumber < $1.chapterNumber }
         var bulkStoryArray:[Story] = []
         var currentBulkId = -1
@@ -1749,9 +1745,6 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     /// Story を一つづつ登録する場合に使いますが、こちらは Realm.write で囲った物から呼び出される事を期待しています。
     /// 逆に言うと、Realm の write transaction を内部で呼び出しませんので、外部で呼び出す必要があります。
     static func SetStoryWith(realm:Realm, story:Story) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: story.novelID) { return }
-        #endif
         let novelID = story.novelID
         if story.chapterNumber <= 0 {
             print("story.chapterNumber <= 0! \(story.chapterNumber)")
@@ -1835,9 +1828,6 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     }
     // 指定された storyID を含み、それ以降のStoryを全て削除します。
     static func RemoveStoryChapterAndAfterWith(realm: Realm, storyID:String) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: StoryIDToNovelID(storyID: storyID)) { return }
-        #endif
         let novelID = StoryIDToNovelID(storyID: storyID)
         if let cachedStory = storyCache, cachedStory.novelID == novelID {
             storyCache = nil
@@ -1956,9 +1946,6 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     
     // Write transaction の中で使います
     static func RemoveStoryWith(realm:Realm, story:Story) -> Bool {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.hasManagedBook(realm, novel: story.novelID) { return false }
-        #endif
         // Read the stored data, not a previously cached chapter or bulk.
         storyCache = nil
         bulkStoryArrayCacheID = nil
@@ -2008,6 +1995,8 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
             storyBulk = nextBulk
         }
 
+        // Chapter keys after this point may now identify different stories.
+        ManualDialoguePeopleCompletion.remove(realm,novelID:targetNovelID,from:story.chapterNumber)
         // RealmNovel で書き換わる部分をなんとかする
         // ここまで来たなら目標の Story は消えているので RealmNovel 側で保持している StoryID をその分をずらす必要がある
         if let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: targetNovelID) {
@@ -4270,7 +4259,20 @@ extension RealmNovelImportSetting: CanWriteIsDeleted {
     @objc dynamic var id = UUID().uuidString
     @objc dynamic var novelID = ""
     @objc dynamic var name = ""
-    @objc dynamic var aliasesJSON = "[]"
+    let aliases = List<String>()
+
+    func replaceAliases(_ values: [String]) {
+        aliases.removeAll(); aliases.append(objectsIn: values)
+    }
+
+    // JSON remains only a compatibility projection, not a Realm property.
+    var aliasesJSON: String {
+        get { (try? CharacterAliases.encode(Array(aliases), canonical: name)) ?? "[]" }
+        set {
+            guard let values = try? CharacterAliases.decode(newValue, canonical: name) else { return }
+            replaceAliases(values)
+        }
+    }
     @objc dynamic var avatarStyleJSON = ""
     @objc dynamic var speakerID = ""
     // Empty is the existing/manual state. Pending and rejected are local
@@ -4285,46 +4287,60 @@ extension RealmNovelImportSetting: CanWriteIsDeleted {
 extension RealmManualDialoguePerson: CKRecordConvertible {
     var record:CKRecord {
         let result=CKRecord(recordType:Self.recordType,recordID:recordID)
-        for key in ["id", "novelID", "name", "aliasesJSON", "avatarStyleJSON", "speakerID", "updatedDate", "isDeleted"] {result[key]=self[key] as? CKRecordValue}
+        for key in ["id", "novelID", "name", "avatarStyleJSON", "speakerID", "updatedDate", "isDeleted"] {result[key]=self[key] as? CKRecordValue}
+        result["aliasesJSON"] = aliasesJSON as CKRecordValue
+        result["aiReviewOrigin"] = ManualDialogueAIReview.checkedPersonOrigin(aiReviewOrigin,person:self) as CKRecordValue
         return result
     }
 }
 extension RealmManualDialoguePerson: CKRecordRecoverable {}
 extension RealmManualDialoguePerson: CanWriteIsDeleted {}
 
-@objc final class RealmManualDialogueAssignment: Object {
-    @objc dynamic var id = UUID().uuidString
-    @objc dynamic var novelID = ""
-    @objc dynamic var chapterNumber = 0
-    @objc dynamic var contentHash = ""
-    @objc dynamic var location = 0
-    @objc dynamic var length = 0
-    // Absence = unassigned; "normal" is an explicit manual choice.
-    @objc dynamic var kind = "normal"
-    @objc dynamic var personID = ""
-    @objc dynamic var speakerID = ""
-    // Empty is the existing/manual state. Pending and rejected are local
-    // AI states, never represented as physical deletion while under review.
-    @objc dynamic var aiReviewState = ""
-    @objc dynamic var aiReviewOrigin = ""
-    @objc dynamic var updatedDate = Date()
-    @objc dynamic var isDeleted = false
-    override class func primaryKey() -> String? { "id" }
-    override static func indexedProperties() -> [String] { ["novelID", "chapterNumber", "isDeleted"] }
-}
-extension RealmManualDialogueAssignment: CKRecordConvertible {
-    var record:CKRecord {
-        let result=CKRecord(recordType:Self.recordType,recordID:recordID)
-        for key in ["id", "novelID", "chapterNumber", "contentHash", "location", "length", "kind", "personID", "speakerID", "updatedDate", "isDeleted"] {result[key]=self[key] as? CKRecordValue}
-        return result
+// Map the existing wire string into the canonical list before durable IceCream apply.
+final class ManualDialoguePersonSyncObject: DurablePrivateSyncable {
+    private let base: SyncObject<RealmManualDialoguePerson,Object,Object,Object>
+    init(configuration: Realm.Configuration) {
+        base=SyncObject(realmConfiguration:configuration,type:RealmManualDialoguePerson.self)
+    }
+    var recordType: String {base.recordType}
+    var zoneID: CKRecordZone.ID {base.zoneID}
+    var zoneChangesToken: CKServerChangeToken? {get {base.zoneChangesToken} set {base.zoneChangesToken=newValue}}
+    var isCustomZoneCreated: Bool {get {base.isCustomZoneCreated} set {base.isCustomZoneCreated=newValue}}
+    var pipeToEngine: (([CKRecord],[CKRecord.ID]) -> Void)? {get {base.pipeToEngine} set {base.pipeToEngine=newValue}}
+    func registerLocalDatabase() {base.registerLocalDatabase()}
+    func cleanUp() {base.cleanUp()}
+    func delete(recordID: CKRecord.ID) {base.delete(recordID:recordID)}
+    func applyDeletion(recordID: CKRecord.ID) throws {try base.applyDeletion(recordID:recordID)}
+    func resolvePendingRelationships() {base.resolvePendingRelationships()}
+    func pushLocalObjectsToCloudKit() {base.pushLocalObjectsToCloudKit()}
+    func add(record: CKRecord) {
+        do {try apply(record:record)} catch {print("Dialogue person receive failed")}
+    }
+    func apply(record: CKRecord) throws {
+        guard let copy = record.copy() as? CKRecord, copy.recordType == recordType,
+              copy.recordID.zoneID == zoneID, let name = copy["name"] as? String else {
+            throw CharacterAliasError.stale
+        }
+        let aliases: [String]
+        if copy.allKeys().contains("aliasesJSON") {
+            guard let raw = copy["aliasesJSON"] as? String else {throw CharacterAliasError.stale}
+            aliases = try CharacterAliases.decode(raw,canonical:name)
+        } else {
+            let realm = try Realm(configuration:base.realmConfiguration)
+            realm.refresh()
+            let prior = realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:copy.recordID.recordName)
+            aliases = try CharacterAliases.normalized(prior.map {Array($0.aliases)} ?? [],canonical:name)
+        }
+        copy["aliases"] = aliases as CKRecordValue
+        // Missing origin from an older writer must never make its record deletable.
+        copy["aiReviewOrigin"] = (copy["aiReviewOrigin"] as? String ?? "") as CKRecordValue
+        try base.apply(record:copy)
     }
 }
-extension RealmManualDialogueAssignment: CKRecordRecoverable {}
-extension RealmManualDialogueAssignment: CanWriteIsDeleted {}
+
 
 /// Current chapter assignment value; hash and list travel together in one
-/// IceCream-compatible field. Only this assignment type is registered;
-/// old per-line rows are read-only compatibility input until the page is written.
+/// IceCream-compatible field. This is the only assignment storage model.
 @objc final class RealmManualDialogueChapterAssignments:Object {
     @objc dynamic var id=""
     @objc dynamic var novelID=""
@@ -4338,40 +4354,39 @@ extension RealmManualDialogueChapterAssignments:CKRecordConvertible {}
 extension RealmManualDialogueChapterAssignments:CKRecordRecoverable {}
 extension RealmManualDialogueChapterAssignments:CanWriteIsDeleted {}
 
-// Local-phase receipt is committed with the playable rows. No CloudKit
-// registration until pending-state conflict resolution is implemented.
-@objc final class RealmManualDialogueAIPhaseReceipt: Object {
-    @objc dynamic var id=""
-    @objc dynamic var runID=""
+/// Device-local overwrite-only proof for a resumable direct AI run. Never
+/// registered in IceCream or included in the external backup.
+@objc final class RealmManualDialogueDirectCursor:Object {
     @objc dynamic var novelID=""
+    @objc dynamic var runID=""
     @objc dynamic var chapter=0
+    @objc dynamic var phase=""
     @objc dynamic var contentHash=""
     @objc dynamic var ruleIdentity=""
-    @objc dynamic var phase=""
-    @objc dynamic var disposition="pending"
-    @objc dynamic var personIDsJSON="[]"
-    @objc dynamic var evidenceJSON="[]"
-    @objc dynamic var assignmentIDsJSON="[]"
-    // Verified by the isolated cloud projector, never from a legacy row.
-    @objc dynamic var projectedAssignmentOwnersJSON="{}"
+    override class func primaryKey()->String?{"novelID"}
+}
+
+/// Latest successful extraction for one chapter, including zero discoveries.
+/// Hash and rule travel together as one IceCream value; old attempts are not retained.
+@objc final class RealmManualDialoguePeopleCompletion:Object {
+    @objc dynamic var id=""
+    @objc dynamic var novelID=""
+    @objc dynamic var chapter=0
+    @objc dynamic var stamp=""
+    @objc dynamic var isDeleted=false
     override class func primaryKey()->String?{"id"}
     override static func indexedProperties()->[String]{["novelID","chapter"]}
 }
+extension RealmManualDialoguePeopleCompletion:CKRecordConvertible {}
+extension RealmManualDialoguePeopleCompletion:CKRecordRecoverable {}
+extension RealmManualDialoguePeopleCompletion:CanWriteIsDeleted {}
 
-// Same app transaction as the user choice. Never registered with IceCream.
-@objc final class RealmManualDialogueAIOutboundIntent:Object {
-    @objc dynamic var id=""
-    @objc dynamic var namespace=""
+/// Bounded device-local review suggestions; never registered with IceCream.
+@objc final class RealmManualDialogueAliasReview:Object {
+    @objc dynamic var novelID=""
     @objc dynamic var payload=Data()
-    @objc dynamic var transferred=false
-    override class func primaryKey()->String?{"id"}
+    override class func primaryKey()->String?{"novelID"}
 }
-
-@objc final class RealmManualDialogueAutoGuard: Object {
-    @objc dynamic var id=""
-    override class func primaryKey()->String?{"id"}
-}
-
 
 @objc final class RealmIrodoriVoiceAsset: Object {
     @objc dynamic var id = UUID().uuidString.lowercased()

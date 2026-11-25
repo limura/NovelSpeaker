@@ -17,7 +17,7 @@ final class ManualDialogueTests: XCTestCase {
     private let alice = SpeakerSetting(type: "VOICEVOX", voiceIdentifier: "2")
     private func realm() throws -> Realm {
         try Realm(configuration: Realm.Configuration(inMemoryIdentifier: UUID().uuidString,
-            objectTypes: [RealmNovel.self, RealmManualDialoguePerson.self, RealmManualDialogueAssignment.self, RealmSpeakerSetting.self]))
+            objectTypes: [RealmNovel.self, RealmManualDialoguePerson.self, RealmManualDialogueChapterAssignments.self, RealmSpeakerSetting.self]))
     }
     private func classify(_ text: String, _ snapshot: ManualDialogueSnapshot? = nil, mods: [NovelSpeaker.SpeechModSetting] = [], waits: [NovelSpeaker.SpeechWaitConfig] = []) -> [CombinedSpeechBlock] {
         StoryTextClassifier.CategorizeStoryText(content: text, withMoreSplitTargets: ["。", "、"], moreSplitMinimumLetterCount: 3,
@@ -78,18 +78,18 @@ final class ManualDialogueTests: XCTestCase {
         let voice = RealmSpeakerSetting(); voice.name = "voice"; voice.voiceIdentifier = "voice"
         let text = "前。「台詞」後。"
         let range = ManualDialogueDetector.candidates(text)[0].range
-        let record = RealmManualDialogueAssignment(); record.novelID = "test"; record.chapterNumber = 1
+        var record = ManualDialogueAssignment(); record.novelID = "test"; record.chapterNumber = 1
         record.contentHash = ManualDialogueDetector.hash(text); record.location = range.location; record.length = range.length
         record.kind = "person"; record.personID = person.id
-        try source.write { source.add(person); source.add(voice); source.add(record) }
+        try source.write { source.add(person); source.add(voice); try FixtureDialogue.insert(record,in:source) }
         let loaded = ManualDialogueSettings.load(realm: source, novelID: "test", cache: StoryTextClassifier.SpeakerSettingCache())
         XCTAssertEqual(loaded.databaseQueryCount, 4)
         NSLog("ManualDialogue.DB prepare_queries=%d repeated_queries=0", loaded.databaseQueryCount)
         XCTAssertEqual(loaded.prepare(content: text, page: 1, sections: [], fallback: narrator)?.intervals.first?.speaker.voiceIdentifier, "voice")
         XCTAssertNil(loaded.prepare(content: "追加" + text, page: 1, sections: [], fallback: narrator))
-        XCTAssertEqual(source.objects(RealmManualDialogueAssignment.self).count, 1, "Stale edits must remain saved")
+        XCTAssertEqual(FixtureDialogue.rows(source,"test").count, 1, "Stale edits must remain saved")
         try ManualDialogueStore.copy(from: source, to: destination)
-        XCTAssertEqual(destination.objects(RealmManualDialogueAssignment.self).first?.personID, person.id)
+        XCTAssertEqual(FixtureDialogue.rows(destination,"test").first?.personID, person.id)
         let backup = try ManualDialogueStore.export(realm: source)
         XCTAssertNoThrow(try JSONSerialization.data(withJSONObject: backup))
         let restored = try realm()
@@ -105,28 +105,28 @@ final class ManualDialogueTests: XCTestCase {
         }
         try restored.write { try ManualDialogueStore.restore(realm: restored, data: legacy) }
         XCTAssertEqual(restored.objects(RealmManualDialoguePerson.self).first?.avatarStyleJSON, person.avatarStyleJSON)
-        XCTAssertEqual(restored.objects(RealmManualDialogueAssignment.self).first?.contentHash, record.contentHash)
-        try source.write { record.kind = "normal"; record.personID = "" }
+        XCTAssertEqual(FixtureDialogue.rows(restored,"test").first?.contentHash, record.contentHash)
+        try source.write { record.kind = "normal"; record.personID = "";try FixtureDialogue.insert(record,in:source) }
         let explicit = ManualDialogueSettings.load(realm: source, novelID: "test", cache: StoryTextClassifier.SpeakerSettingCache())
         XCTAssertEqual(explicit.prepare(content: text, page: 1, sections: [SpeechSectionConfig(startText: "「", endText: "」", speakerSetting: normal)], fallback: narrator)?.intervals.first?.speaker.voiceIdentifier, "normal")
-        try source.write { record.isDeleted = true }
+        try source.write { try FixtureDialogue.remove(record.id,in:source,novel:"test",chapter:1) }
         XCTAssertTrue(ManualDialogueSettings.load(realm: source, novelID: "test", cache: StoryTextClassifier.SpeakerSettingCache()).byPage.isEmpty)
     }
     func testMissingOrIrodoriSpeakerIsNotMisrepresented() throws {
         let db = try realm(), text = "「声」"
         let p = RealmManualDialoguePerson(); p.novelID = "test"; p.speakerID = "IRODORI"
         let voice = RealmSpeakerSetting(); voice.name = "IRODORI"; voice.type = "IRODORI"
-        let a = RealmManualDialogueAssignment(); a.novelID = "test"; a.chapterNumber = 1; a.kind = "person"; a.personID = p.id
+        var a = ManualDialogueAssignment(); a.novelID = "test"; a.chapterNumber = 1; a.kind = "person"; a.personID = p.id
         a.contentHash = ManualDialogueDetector.hash(text); a.length = 3
-        try db.write { db.add(p); db.add(voice); db.add(a) }
+        try db.write { db.add(p); db.add(voice); try FixtureDialogue.insert(a,in:db) }
         let settings = ManualDialogueSettings.load(realm: db, novelID: "test", cache: StoryTextClassifier.SpeakerSettingCache())
         XCTAssertNil(settings.prepare(content: text, page: 1, sections: [], fallback: narrator))
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).count, 1)
+        XCTAssertEqual(FixtureDialogue.rows(db,"test").count, 1)
         try db.write { ManualDialogueStore.renameSpeakerReferences(realm: db, from: "IRODORI", to: "renamed") }
         XCTAssertEqual(p.speakerID, "renamed")
         try db.write { ManualDialogueStore.removeNovel(realm: db, novelID: "test") }
         XCTAssertEqual(db.objects(RealmManualDialoguePerson.self).filter("isDeleted = false").count, 0)
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false").count, 0)
+        XCTAssertEqual(FixtureDialogue.rows(db,"test").count, 0)
     }
     func testSchema22To23MigrationAndReopenUsesDedicatedTemporaryFile() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -141,19 +141,19 @@ final class ManualDialogueTests: XCTestCase {
             try realm.write { realm.add(voice) }
         }
         var new = Realm.Configuration(fileURL: url, schemaVersion: 23, migrationBlock: RealmUtil.MigrateFunc,
-            objectTypes: [RealmSpeakerSetting.self, RealmManualDialoguePerson.self, RealmManualDialogueAssignment.self])
+            objectTypes: [RealmSpeakerSetting.self, RealmManualDialoguePerson.self, RealmManualDialogueChapterAssignments.self])
         new.deleteRealmIfMigrationNeeded = false
         try autoreleasepool {
             let realm = try Realm(configuration: new)
             XCTAssertEqual(realm.objects(RealmSpeakerSetting.self).first?.name, "existing")
             let p = RealmManualDialoguePerson(); p.novelID = "test"; p.name = "再起動人物"
-            let a = RealmManualDialogueAssignment(); a.novelID = "test"; a.kind = "normal"; a.length = 3
-            try realm.write { realm.add(p); realm.add(a) }
+            var a = ManualDialogueAssignment(); a.novelID = "test"; a.kind = "normal"; a.length = 3
+            try realm.write { realm.add(p); try FixtureDialogue.insert(a,in:realm) }
         }
         try autoreleasepool {
             let realm = try Realm(configuration: new)
             XCTAssertEqual(realm.objects(RealmManualDialoguePerson.self).first?.name, "再起動人物")
-            XCTAssertEqual(realm.objects(RealmManualDialogueAssignment.self).first?.kind, "normal")
+            XCTAssertEqual(FixtureDialogue.rows(realm,"test").first?.kind, "normal")
         }
     }
     func testManualEngineSpecificReplacementAndWait() {
@@ -203,16 +203,16 @@ final class ManualDialogueTests: XCTestCase {
     func testOlderRestoreDoesNotOverwriteNewerManualEditsAndMapsStandardVoice() throws {
         let db = try realm()
         let p = RealmManualDialoguePerson(); p.novelID = "test"; p.name = "旧名"; p.speakerID = "old-standard"
-        let a = RealmManualDialogueAssignment(); a.novelID = "test"; a.chapterNumber = 1; a.length = 3; a.kind = "speaker"; a.speakerID = "old-standard"
-        try db.write { db.add(p); db.add(a) }
+        var a = ManualDialogueAssignment(); a.novelID = "test"; a.chapterNumber = 1; a.length = 3; a.kind = "speaker"; a.speakerID = "old-standard"
+        try db.write { db.add(p); try FixtureDialogue.insert(a,in:db) }
         let old = try ManualDialogueStore.export(realm: db)
-        try db.write { p.name = "手動の新しい名前"; p.updatedDate = Date().addingTimeInterval(10); a.kind = "normal"; a.updatedDate = Date().addingTimeInterval(10) }
+        try db.write { p.name = "手動の新しい名前"; p.updatedDate = Date().addingTimeInterval(10); a.kind = "normal"; a.speakerID=""; a.updatedDate = Date().addingTimeInterval(10);try FixtureDialogue.insert(a,in:db) }
         try db.write { try ManualDialogueStore.restore(realm: db, data: old) }
         XCTAssertEqual(p.name, "手動の新しい名前"); XCTAssertEqual(a.kind, "normal")
         let other = try realm()
         try other.write { try ManualDialogueStore.restore(realm: other, data: old, speakerIDMap: ["old-standard":"current-standard"]) }
         XCTAssertEqual(other.objects(RealmManualDialoguePerson.self).first?.speakerID, "current-standard")
-        XCTAssertEqual(other.objects(RealmManualDialogueAssignment.self).first?.speakerID, "current-standard")
+        XCTAssertEqual(FixtureDialogue.rows(other,"test").first?.speakerID, "current-standard")
     }
     func testAudioKeyReuseAcrossManualRevisionsAndEffectiveSpeakerAliases() throws {
         let text = "「同じセリフです」"
@@ -247,152 +247,7 @@ final class ManualDialogueTests: XCTestCase {
         XCTAssertEqual(cache.load(novelID: "test", chapterNumber: 1, key: returned[0]), data)
         XCTAssertNil(cache.load(novelID: "test", chapterNumber: 2, key: returned[0]), "Existing disk storage is chapter-scoped; cross-page persistent reuse remains a separate change")
     }
-    func testCloudEnablePreflightBlocksReviewHistoryWithoutCommittingTransition() throws {
-        let db=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
-        let receipt=RealmManualDialogueAIPhaseReceipt()
-        receipt.id="synthetic-zero";receipt.disposition="confirmed"
-        var writes=0,observerRestarts=0,successes=0,versionChecks=0
-        func attempt(_ preflight:()->RealmUtil.CloudEnableBlock?)->RealmUtil.CloudEnableResult {
-            let result=RealmUtil.commitCloudEnable(preflight:preflight){writes+=1;observerRestarts+=1}
-            if result == .committed {successes+=1;versionChecks+=1}
-            return result
-        }
-        XCTAssertNil(RealmUtil.localCloudEnableBlock(realm:db))
-        try db.write{db.add(receipt)}
-        XCTAssertEqual(attempt{RealmUtil.localCloudEnableBlock(realm:db)},.blocked(.localReviewData))
-        XCTAssertEqual(attempt{.unreadableLocalStore},.blocked(.unreadableLocalStore))
-        XCTAssertEqual([writes,observerRestarts,successes,versionChecks],[0,0,0,0])
-        XCTAssertEqual(db.objects(RealmManualDialogueAIPhaseReceipt.self).count,1)
-        try db.write{db.delete(receipt)}
-        XCTAssertEqual(attempt{RealmUtil.localCloudEnableBlock(realm:db)},.committed)
-        XCTAssertEqual([writes,observerRestarts,successes,versionChecks],[1,1,1,1])
-    }
 
-    @MainActor func testPendingPlaybackObserverSkipsConfirmAndRefreshesReject() async throws {
-        let db=try realm()
-        let a=RealmManualDialogueAssignment(),b=RealmManualDialogueAssignment(),manual=RealmManualDialogueAssignment()
-        func setup(_ row:RealmManualDialogueAssignment,_ position:Int,_ pending:Bool){
-            row.novelID="test";row.chapterNumber=1;row.contentHash="fixed"
-            row.location=position;row.length=2;row.kind="speaker";row.speakerID="voice-\(position)"
-            if pending{row.aiReviewState="pending"}
-        }
-        setup(a,0,true);setup(b,3,true);setup(manual,6,false)
-        try db.write{db.add([a,b,manual])}
-        var invalidations=0
-        let tokens=ManualDialoguePlaybackObservation.observe(realm:db,novelID:"test"){invalidations += 1}
-        defer{tokens.forEach{$0.invalidate()}}
-        let before=ManualDialoguePlaybackObservation.inputs(realm:db,novelID:"test")
-        let initialized=expectation(description:"Realm observation initialized")
-        var updated: XCTestExpectation?
-        let raw=db.objects(RealmManualDialogueAssignment.self).observe{event in
-            switch event {
-            case .initial: initialized.fulfill()
-            case .update: updated?.fulfill()
-            case .error(let error): XCTFail(error.localizedDescription)
-            }
-        }
-        defer{raw.invalidate()}
-        await fulfillment(of:[initialized],timeout:5)
-        updated=expectation(description:"Confirmation was delivered")
-        try db.write{a.aiReviewState=""}
-        await fulfillment(of:[updated!],timeout:5)
-        XCTAssertEqual(invalidations,0)
-        XCTAssertEqual(ManualDialoguePlaybackObservation.inputs(realm:db,novelID:"test"),before)
-        updated=expectation(description:"Rejection was delivered")
-        try db.write{b.aiReviewState="rejected"}
-        await fulfillment(of:[updated!],timeout:5)
-        XCTAssertEqual(invalidations,1)
-        XCTAssertNotEqual(ManualDialoguePlaybackObservation.inputs(realm:db,novelID:"test"),before)
-        XCTAssertEqual(manual.speakerID,"voice-6");XCTAssertEqual(manual.aiReviewState,"")
-    }
-
-    @MainActor func testWarmedVoicevoxSurvivesConfirmAndRejectKeepsManualNeighbor() async throws {
-        final class Stub: AITextCompleting {
-            let personID: String
-            init(_ personID: String) { self.personID = personID }
-            func complete(_ prompt: AIAnalysisPrompt) async throws -> String {
-                let request = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(prompt.user.utf8)) as? [String: Any])
-                let targets = try XCTUnwrap(request["targets"] as? [[String: Any]])
-                let assignments = try targets.map { row in
-                    ["quote_id": try XCTUnwrap(row["quote_id"] as? String), "person_id": personID]
-                }
-                return String(decoding: try JSONSerialization.data(withJSONObject: ["assignments": assignments]), as: UTF8.self)
-            }
-        }
-        for accept in [true, false] {
-            let db = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, schemaVersion: RealmUtil.currentSchemaVersion))
-            let novel = RealmNovel()
-            novel.novelID = "warm-review-" + UUID().uuidString
-            novel.title = "架空"
-            novel.type = .UserCreated
-            novel.dialogueDetectionRuleRaw = DialogueDetectionRule.japanese.rawValue
-            let story = Story(url: "", subtitle: "", content: "甲は言った。「温めるセリフ」乙は答えた。「手動のセリフ」",
-                              novelID: novel.novelID, chapterNumber: 1, downloadDate: Date())
-            let quotes = ManualDialogueDetector.candidates(story.content)
-            XCTAssertEqual(quotes.count, 2)
-            let neighbor = try XCTUnwrap(quotes.last)
-            let candidateVoice = RealmSpeakerSetting()
-            candidateVoice.name = "candidate"; candidateVoice.type = "VOICEVOX"; candidateVoice.voiceIdentifier = "2"
-            let manualVoice = RealmSpeakerSetting()
-            manualVoice.name = "manual"; manualVoice.type = "VOICEVOX"; manualVoice.voiceIdentifier = "3"
-            let person = RealmManualDialoguePerson()
-            person.novelID = story.novelID; person.name = "甲"; person.speakerID = candidateVoice.name
-            let manual = RealmManualDialogueAssignment()
-            manual.novelID = story.novelID; manual.chapterNumber = 1; manual.contentHash = ManualDialogueDetector.hash(story.content)
-            manual.location = neighbor.range.location; manual.length = neighbor.range.length
-            manual.kind = "speaker"; manual.speakerID = manualVoice.name
-            try db.write {
-                db.add(novel); db.add(candidateVoice); db.add(manualVoice); db.add(person); db.add(manual)
-                RealmStoryBulk.SetStoryWith(realm: db, story: story)
-            }
-
-            func targets() -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
-                let settings = StoryTextClassifier.StorySpeechSettings(defaultSpeaker: narrator, sectionConfigList: [],
-                    waitConfigList: [], speechModSettingList: [], isOverrideRubyEnabled: false,
-                    notRubyCharactorStringArray: "", isDisableNarouRuby: false,
-                    manualDialogue: ManualDialogueSettings.load(realm: db, novelID: story.novelID, cache: .init()))
-                return VoicevoxCacheBlockSource.synthesisTargets(prepared:StoryTextClassifier.PrepareStorySpeech(story:story,settings:settings),
-                    splitTargets:[],minimumSplitLength:Int.max)
-            }
-            let baseline = targets()
-            XCTAssertEqual(baseline.map(\.voiceIdentifier), ["3"])
-            let load: (Int) throws -> AIAnalysisSnapshot = { try AIAnalysisRealmStore.snapshot(realm: db, novelID: story.novelID, chapter: $0) }
-            let rule = try AIAnalysisRealmStore.batchRule(realm: db, novelID: story.novelID)
-            let initial = try AIBatchDraft.begin(first: 1, last: 1, source: load(1), rule: rule, connectionID: UUID().uuidString,
-                                                 identity: "synthetic warm review", phases: .dialogueOnly)
-            let completed = try await AIBatchRunner.run(initial, load: load, rule: { rule }, client: Stub(person.id),
-                                                         context: 32_000, checkpoint: { _ in }) { _, _ in }
-            try db.write { try AIAnalysisRealmStore.materializeLocalPending(realm: db, draft: completed) }
-            let pending = try XCTUnwrap(FixedChapterDialogueAssignments.rows(db,novelID:story.novelID,chapter:1)
-                .first(where:{$0.aiReviewState==AIAnalysisRealmStore.pendingState}))
-            let warmed = targets()
-            XCTAssertEqual(warmed.map(\.voiceIdentifier), ["2", "3"])
-            XCTAssertEqual(warmed.last?.key, baseline.first?.key)
-            let candidate = try XCTUnwrap(warmed.first)
-
-            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: directory) }
-            let disk = VoicevoxDiskCacheStore(rootDirectory: directory)
-            let fakeAudio: (UInt32) -> Data = { Data([0x52, 0x49, 0x46, 0x46, UInt8(clamping: $0)]) }
-            for target in warmed {
-                try disk.store(novelID: story.novelID, chapterNumber: 1, key: target.key,
-                               data: fakeAudio(target.styleId), durationSeconds: 1, area: .temporary)
-            }
-
-            try db.write { try AIAnalysisRealmStore.settleLocalPending(realm: db, novelID: story.novelID, chapters: [1], accept: accept) }
-            let resolved = targets()
-            let settled=try XCTUnwrap(FixedChapterDialogueAssignments.find(db,novelID:story.novelID,chapter:1,id:pending.id))
-            XCTAssertEqual(settled.aiReviewState, accept ? "" : AIAnalysisRealmStore.rejectedState)
-            XCTAssertFalse(settled.isDeleted)
-            XCTAssertEqual(manual.aiReviewState, "")
-            XCTAssertEqual(manual.speakerID, manualVoice.name)
-            XCTAssertEqual(resolved.map(\.key), accept ? warmed.map(\.key) : baseline.map(\.key))
-            XCTAssertEqual(resolved.contains { $0.key == candidate.key }, accept)
-            for target in resolved {
-                XCTAssertEqual(disk.load(novelID: story.novelID, chapterNumber: 1, key: target.key), fakeAudio(target.styleId))
-            }
-        }
-    }
     func testPreparedPageCPUComparison() throws {
         let text = String(repeating: "地の文。😀「声、声。『内側』終わり」。\n", count: 120)
         let rows = ManualDialogueDetector.candidates(text)
@@ -405,9 +260,9 @@ final class ManualDialogueTests: XCTestCase {
         try db.write {
             db.add(person); db.add(voice)
             for r in records {
-                let a = RealmManualDialogueAssignment(); a.id = r.id; a.novelID = "test"; a.chapterNumber = 1
+                var a = ManualDialogueAssignment(); a.id = r.id; a.novelID = "test"; a.chapterNumber = 1
                 a.contentHash = hash; a.location = r.range.location; a.length = r.range.length
-                a.kind = "person"; a.personID = person.id; db.add(a)
+                a.kind = "person"; a.personID = person.id; try FixtureDialogue.insert(a,in:db)
             }
         }
         let loadStartCPU = ProcessCPUClock.totalCPUSeconds() ?? 0
@@ -460,10 +315,10 @@ final class ManualDialogueTests: XCTestCase {
             for (i, style) in [UInt32(2), UInt32(3)].enumerated() {
                 let voice = RealmSpeakerSetting(); voice.name = "local-voice-\(style)"; voice.type = "VOICEVOX"; voice.voiceIdentifier = String(style)
                 let person = RealmManualDialoguePerson(); person.novelID = "real-local-test"; person.name = "架空人物\(i)"; person.speakerID = voice.name
-                let assignment = RealmManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber = 1
+                var assignment = ManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber = 1
                 assignment.contentHash = hash; assignment.location = rows[i].range.location; assignment.length = rows[i].range.length
                 assignment.kind = "person"; assignment.personID = person.id
-                db.add(voice); db.add(person); db.add(assignment)
+                db.add(voice); db.add(person); try FixtureDialogue.insert(assignment,in:db)
                 if i == 1 { secondID = assignment.id }
             }
         }
@@ -505,7 +360,7 @@ final class ManualDialogueTests: XCTestCase {
             try checkWAV(wav, name: "manual-assigned-style-\(style)", style: style); outputs.append(wav)
         }
         XCTAssertNotEqual(outputs[0], outputs[1], "Distinct requested voices must produce distinct audio")
-        try db.write { db.delete(try XCTUnwrap(db.object(ofType: RealmManualDialogueAssignment.self, forPrimaryKey: secondID))) }
+        try db.write { try FixtureDialogue.remove(secondID,in:db,novel:"real-local-test",chapter:1) }
         let after = voiceBlocks()
         XCTAssertEqual(after.map(\.voiceIdentifier), ["2", "2"], "Clearing the second manual edit restores ordinary dialogue style")
         XCTAssertEqual(after[1].speechText, before[0].speechText)
@@ -542,9 +397,9 @@ final class ManualDialogueTests: XCTestCase {
                 RealmStoryBulk.SetStoryWith(realm: db, story: Story(url: "", subtitle: "架空ページ", content: text, novelID: novelID, chapterNumber: 1, downloadDate: Date()))
                 let person = RealmManualDialoguePerson(); person.id = personID; person.novelID = novelID; person.name = "架空人物"; person.speakerID = speakerName; db.add(person)
                 for i in rows.indices {
-                    let a = RealmManualDialogueAssignment(); a.id = assignmentIDs[i]; a.novelID = novelID; a.chapterNumber = 1
+                    var a = ManualDialogueAssignment(); a.id = assignmentIDs[i]; a.novelID = novelID; a.chapterNumber = 1
                     a.contentHash = ManualDialogueDetector.hash(text); a.location = rows[i].range.location; a.length = rows[i].range.length
-                    a.kind = i == 0 ? "person" : "normal"; a.personID = i == 0 ? personID : ""; db.add(a)
+                    a.kind = i == 0 ? "person" : "normal"; a.personID = i == 0 ? personID : ""; try FixtureDialogue.insert(a,in:db)
                 }
             }
             defer {
@@ -563,7 +418,7 @@ final class ManualDialogueTests: XCTestCase {
                 if !onlyNovel, let voice = db.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: speakerName) { voice.delete(realm: db) }
             }
             XCTAssertNil(db.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: personID))
-            XCTAssertNil(db.object(ofType: RealmManualDialogueAssignment.self, forPrimaryKey: assignmentIDs[0]))
+            XCTAssertNil(FixedChapterDialogueAssignments.find(db,novelID:novelID,chapter:1,id:assignmentIDs[0]))
             XCTAssertTrue(NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url: zip, progressUpdate: { _ in }))
             db.refresh()
             XCTAssertEqual(db.object(ofType: RealmNovel.self, forPrimaryKey: novelID)?.dialogueDetectionRuleRaw, "combined")
@@ -572,7 +427,7 @@ final class ManualDialogueTests: XCTestCase {
             let person = try XCTUnwrap(db.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: personID))
             XCTAssertEqual(person.name, "架空人物"); XCTAssertEqual(person.speakerID, speakerName)
             for i in rows.indices {
-                let a = try XCTUnwrap(db.object(ofType: RealmManualDialogueAssignment.self, forPrimaryKey: assignmentIDs[i]))
+                let a = try XCTUnwrap(FixedChapterDialogueAssignments.find(db,novelID:novelID,chapter:1,id:assignmentIDs[i]))
                 XCTAssertEqual(a.kind, i == 0 ? "person" : "normal")
                 XCTAssertEqual(a.location, rows[i].range.location); XCTAssertEqual(a.length, rows[i].range.length)
                 XCTAssertEqual(a.contentHash, ManualDialogueDetector.hash(text))
@@ -777,8 +632,8 @@ extension ManualDialogueTests {
         let confirmed=ManualDialogueUserImageStore.references(realm:db)[ids[0]]!
         XCTAssertEqual(confirmed.map(\.label),["Story A / synthetic","Story B / synthetic"])
         let originallySaved=db.objects(RealmManualDialoguePerson.self).map{($0.id,$0.avatarStyleJSON,$0.name,$0.speakerID)}
-        let assignment=RealmManualDialogueAssignment();assignment.novelID="novel-a";assignment.chapterNumber=1;assignment.kind="person";assignment.personID=confirmed[0].id
-        try db.write{db.add(assignment)}
+        var assignment = ManualDialogueAssignment();assignment.novelID="novel-a";assignment.chapterNumber=1;assignment.kind="person";assignment.personID=confirmed[0].id
+        try db.write{try FixtureDialogue.insert(assignment,in:db)}
         let newUse=person(ids[0],"novel-a");try db.write{db.add(newUse)}
         func force(_ references:[ManualDialogueUserImageStore.Reference])throws {try db.write {try store.removeConfirmed(ids[0],confirmed:references,current:{ManualDialogueUserImageStore.references(realm:db)[ids[0]] ?? []},reserved:{reservations.contains(ids[0])})}}
         XCTAssertThrowsError(try force(confirmed)){error in XCTAssertEqual(error as? ManualDialogueUserImageStore.Failure,.referencesChanged)}
@@ -794,7 +649,7 @@ extension ManualDialogueTests {
         XCTAssertFalse(reopened.commit(finished,id:UUID(),savePerson:{false}));XCTAssertEqual(store.ids(),[ids[2],ids[0],next])
         try force(confirmed);XCTAssertNil(store.image(ids[0]));XCTAssertEqual(reopened.ids(),[ids[2],next])
         for (id,json,name,voice) in originallySaved {let p=try XCTUnwrap(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id));XCTAssertEqual(p.avatarStyleJSON,json);XCTAssertEqual(p.name,name);XCTAssertEqual(p.speakerID,voice)}
-        XCTAssertEqual(db.object(ofType:RealmManualDialogueAssignment.self,forPrimaryKey:assignment.id)?.personID,confirmed[0].id)
+        XCTAssertEqual(FixedChapterDialogueAssignments.find(db,novelID:assignment.novelID,chapter:assignment.chapterNumber,id:assignment.id)?.personID,confirmed[0].id)
     }
 
     func testUserAvatarFinishedCapacitySyntheticSamples() throws {
@@ -1545,7 +1400,7 @@ extension ManualDialogueTests {
             window.isHidden = true; window.rootViewController = nil; previousKeyWindow?.makeKey()
             editor.StopObservers()
             RealmUtil.RealmBlock { realm in RealmUtil.WriteWith(realm: realm) { realm in
-                realm.delete(realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID))
+                FixedChapterDialogueAssignments.removeNovel(realm,novelID:novelID)
                 realm.delete(realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID))
                 realm.delete(realm.objects(RealmStoryBulk.self).filter("novelID = %@", novelID))
                 if let novel = realm.object(ofType: RealmNovel.self, forPrimaryKey: novelID) { realm.delete(novel) }
@@ -1561,9 +1416,9 @@ extension ManualDialogueTests {
         editor.toggle(0); editor.toggle(1)
         XCTAssertEqual(editor.attributePatchCount - before, 2)
         XCTAssertNotNil(textView.textStorage.attribute(.underlineStyle, at: first.location, effectiveRange: nil))
-        let a = RealmManualDialogueAssignment(); a.novelID = novelID; a.chapterNumber = 1; a.contentHash = document.hash
+        var a = ManualDialogueAssignment(); a.novelID = novelID; a.chapterNumber = 1; a.contentHash = document.hash
         a.location = first.location; a.length = first.length; a.kind = "normal"
-        RealmUtil.RealmBlock { realm in RealmUtil.WriteWith(realm: realm) { realm in realm.add(a) } }
+        RealmUtil.RealmBlock { realm in RealmUtil.WriteWith(realm: realm) { realm in try! FixtureDialogue.insert(a,in:realm) } }
         for _ in 0..<50 {
             if textView.accessibilityElements?.compactMap({ $0 as? UIAccessibilityElement }).contains(where: { $0.accessibilityLabel?.contains("通常会話音声") == true }) == true { break }
             try await Task.sleep(nanoseconds: 20_000_000)
@@ -1571,7 +1426,7 @@ extension ManualDialogueTests {
         let clear = try XCTUnwrap(editor.view.subviews.compactMap { $0 as? UIButton }.first)
         clear.sendActions(for: .touchUpInside)
         XCTAssertNil(textView.textStorage.attribute(.underlineStyle, at: first.location, effectiveRange: nil))
-        XCTAssertTrue(RealmUtil.RealmBlock { realm in realm.object(ofType: RealmManualDialogueAssignment.self, forPrimaryKey: a.id)?.isDeleted == false })
+        XCTAssertTrue(RealmUtil.RealmBlock { realm in FixedChapterDialogueAssignments.find(realm,novelID:novelID,chapter:1,id:a.id) != nil })
         XCTAssertEqual(editor.preparationCount, 1); XCTAssertEqual(textView.text, raw)
         let elements = try XCTUnwrap(textView.accessibilityElements?.compactMap { $0 as? UIAccessibilityElement })
         let quote = try XCTUnwrap(elements.first { $0.accessibilityIdentifier == "ManualDialogueCandidate-0" })
@@ -1583,10 +1438,10 @@ extension ManualDialogueTests {
         let person = RealmManualDialoguePerson(); person.novelID = novelID; person.name = "検証人物"; person.speakerID = voiceName
         let voice = RealmSpeakerSetting(); voice.name = voiceName; voice.type = "AVSpeechSynthesizer"
         let second = document.candidates[1].range
-        let personAssignment = RealmManualDialogueAssignment(); personAssignment.novelID = novelID; personAssignment.chapterNumber = 1
+        var personAssignment = ManualDialogueAssignment(); personAssignment.novelID = novelID; personAssignment.chapterNumber = 1
         personAssignment.contentHash = document.hash; personAssignment.location = second.location; personAssignment.length = second.length
         personAssignment.kind = "person"; personAssignment.personID = person.id
-        RealmUtil.RealmBlock { realm in RealmUtil.WriteWith(realm: realm) { realm in realm.add(person); realm.add(voice); realm.add(personAssignment) } }
+        RealmUtil.RealmBlock { realm in RealmUtil.WriteWith(realm: realm) { realm in realm.add(person); realm.add(voice); try! FixtureDialogue.insert(personAssignment,in:realm) } }
         func secondLabel() -> String {
             textView.accessibilityElements?.compactMap { $0 as? UIAccessibilityElement }.first { $0.accessibilityIdentifier == "ManualDialogueCandidate-1" }?.accessibilityLabel ?? ""
         }
@@ -2284,12 +2139,6 @@ final class DialogueDetectionRuleTests: XCTestCase {
         XCTAssertEqual(first.dialogueDetectionRuleRaw, "doubleQuotes")
         XCTAssertEqual(second.dialogueDetectionRuleRaw, "japanese")
     }
-    func testLegacyAssignmentsPinJapaneseWithoutRecognition() throws {
-        let db = try realm(), novel = RealmNovel(), assignment = RealmManualDialogueAssignment()
-        novel.novelID = "legacy"; assignment.novelID = novel.novelID
-        try db.write { db.add(novel); db.add(assignment) }
-        XCTAssertEqual(try DialogueRuleStore.resolveInitial(realm: db, novelID: novel.novelID, sample: String(repeating: "English ", count: 100)) { _ in XCTFail("Legacy assignments must not be reinterpreted"); return [] }, .japanese)
-    }
     func testAllKindsDeactivateAndReviveWithIdenticalAIEditorAndPlaybackRanges() throws {
         let db = try realm(), novel = RealmNovel(), voice = RealmSpeakerSetting(), person = RealmManualDialoguePerson()
         novel.novelID = "rules"; novel.dialogueDetectionRuleRaw = "combined"
@@ -2301,12 +2150,12 @@ final class DialogueDetectionRuleTests: XCTestCase {
             novel.m_lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novel.novelID, chapterNumber: 1)
             RealmStoryBulk.SetStoryWith(realm: db, story: Story(url: "", subtitle: "", content: text, novelID: novel.novelID, chapterNumber: 1, downloadDate: Date()))
             for (i, kind) in ["normal", "person", "speaker"].enumerated() {
-                let a = RealmManualDialogueAssignment(); a.novelID = novel.novelID; a.chapterNumber = 1; a.contentHash = ManualDialogueDetector.hash(text)
-                a.location = all[i].range.location; a.length = all[i].range.length; a.kind = kind; a.personID = person.id; a.speakerID = voice.name; db.add(a)
+                var a = ManualDialogueAssignment(); a.novelID = novel.novelID; a.chapterNumber = 1; a.contentHash = ManualDialogueDetector.hash(text)
+                a.location = all[i].range.location; a.length = all[i].range.length; a.kind = kind; a.personID = person.id; a.speakerID = voice.name; try FixtureDialogue.insert(a,in:db)
             }
         }
         let original = try AIAnalysisRealmStore.snapshot(realm: db, novelID: novel.novelID, chapter: 1)
-        let ids = Set(db.objects(RealmManualDialogueAssignment.self).map(\.id))
+        let ids = Set(FixtureDialogue.rows(db,novel.novelID).map(\.id))
         let cache = ManualDialoguePreparedPageCache(), sourceRevision = UUID()
         var plans: [[String]] = []
         for (rule, count) in [(DialogueDetectionRule.japanese, 1), (.doubleQuotes, 2), (.combined, 3)] {
@@ -2326,7 +2175,7 @@ final class DialogueDetectionRuleTests: XCTestCase {
             plans.append(blocks.map { ($0.voiceIdentifier ?? "") + "|" + $0.speechText })
             XCTAssertEqual(playback.intervals.count, count)
             XCTAssertEqual(Set(playback.intervals.map { NSRange($0.range, in: text) }), expected)
-            XCTAssertEqual(Set(db.objects(RealmManualDialogueAssignment.self).map(\.id)), ids)
+            XCTAssertEqual(Set(FixtureDialogue.rows(db,novel.novelID).map(\.id)), ids)
             if rule != .combined { XCTAssertThrowsError(try AIAnalysisRealmStore.validate(realm: db, snapshot: original)) }
             else { XCTAssertNoThrow(try AIAnalysisRealmStore.validate(realm: db, snapshot: original)) }
             XCTAssertNil(settings.prepare(content: text + " changed", page: 1, sections: [], fallback: SpeakerSetting()))
@@ -2347,26 +2196,6 @@ final class DialogueDetectionRuleTests: XCTestCase {
         let japanese = ManualDialogueSettings(byPage: [:], speakers: [:], personSpeakers: [:], rule: .japanese)
         let english = ManualDialogueSettings(byPage: [:], speakers: [:], personSpeakers: [:], rule: .doubleQuotes)
         XCTAssertNotEqual(japanese.revision, english.revision)
-    }
-    func testSchemaMigrationPinsOnlyLegacyNovelsAndCopyRetainsRule() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".realm")
-        defer { try? Realm.deleteFiles(for: .init(fileURL: file)) }
-        try autoreleasepool {
-            let old = try Realm(configuration: .init(fileURL: file, schemaVersion: 28))
-            let legacy = RealmNovel(), empty = RealmNovel(), a = RealmManualDialogueAssignment()
-            legacy.novelID = "old"; empty.novelID = "new"; a.novelID = legacy.novelID
-            try old.write { old.add(legacy); old.add(empty); old.add(a) }
-        }
-        let db = try Realm(configuration: .init(fileURL: file, schemaVersion: RealmUtil.currentSchemaVersion, migrationBlock: RealmUtil.MigrateFunc))
-        let legacy = try XCTUnwrap(db.object(ofType: RealmNovel.self, forPrimaryKey: "old"))
-        XCTAssertEqual(legacy.dialogueDetectionRuleRaw, "japanese")
-        XCTAssertEqual(db.object(ofType: RealmNovel.self, forPrimaryKey: "new")?.dialogueDetectionRuleRaw, "")
-        try DialogueRuleStore.set(realm: db, novelID: "old", rule: .doubleQuotes)
-        XCTAssertEqual(legacy.RemoveRealmLink().dialogueDetectionRuleRaw, "doubleQuotes")
-        XCTAssertEqual(legacy.record["dialogueDetectionRuleRaw"] as? String, "doubleQuotes")
-        let destination = try realm()
-        try RealmToRealmCopyTool.CopyNovels(from: db, to: destination, progress: { _ in })
-        XCTAssertEqual(destination.object(ofType: RealmNovel.self, forPrimaryKey: "old")?.dialogueDetectionRuleRaw, "doubleQuotes")
     }
 }
 
@@ -2477,9 +2306,20 @@ extension ManualDialogueTests {
         XCTAssertEqual(try row(local).payload,retained)
         XCTAssertEqual(try Fixed.effective(local,novelID:novel,chapter:1,bodyHash:hashB).map(\.range),[ranges[1]])
         XCTAssertEqual(try Fixed.effective(local,novelID:novel,chapter:2,bodyHash:hashA).map(\.range),[ranges[0]])
-        try edit(local,1,hash:hashB,kind:nil)
-        XCTAssertEqual(try Fixed.read(local,novelID:novel,chapter:1),.init(bodyHash:hashB,entries:[]))
+        try local.write {try ManualDialogueStore.clearDialogueRanges(realm:local,novelID:novel,chapter:1,hash:hashB,ranges:[ranges[1]])}
+        XCTAssertEqual(try Fixed.read(local,novelID:novel,chapter:1)?.entries.map(\.kind),["clear"])
         XCTAssertEqual(try row(local).id,id)
+        try receive(try row(local).record,into:peer)
+        XCTAssertTrue(Fixed.rows(peer,novelID:novel,chapter:1).isEmpty)
+        XCTAssertTrue(try AIAnalysisRealmStore.snapshot(realm:peer,novelID:novel,chapter:1).protects(ranges[1]))
+        XCTAssertNil(try AIAnalysisRealmStore.snapshot(realm:peer,novelID:novel,chapter:1).existingSpeakers[ranges[1]])
+        let backup=try ManualDialogueStore.export(realm:local,novelIDs:[novel])
+        let restored=try makeRealm();try seed(restored,b)
+        try restored.write {try ManualDialogueStore.restore(realm:restored,data:backup)}
+        XCTAssertTrue(Fixed.rows(restored,novelID:novel,chapter:1).isEmpty)
+        XCTAssertTrue(try AIAnalysisRealmStore.snapshot(realm:restored,novelID:novel,chapter:1).protects(ranges[1]))
+        try peer.write {try ManualDialogueStore.setDialogueRanges(realm:peer,novelID:novel,chapter:1,hash:hashB,ranges:[ranges[1]],kind:"normal",personID:"",speakerID:"")}
+        XCTAssertEqual(try Fixed.read(peer,novelID:novel,chapter:1)?.entries.map(\.kind),["normal"])
 
         try untouched.write {try Fixed.saveLocallyEditedStory(untouched,story:story(b))}
         XCTAssertTrue(untouched.objects(RealmManualDialogueChapterAssignments.self).isEmpty)
@@ -2494,89 +2334,130 @@ extension ManualDialogueTests {
     }
 }
 
-#if DEBUG && targetEnvironment(simulator)
+#if targetEnvironment(simulator)
 extension ManualDialogueTests {
-    @MainActor func testOrdinaryFixedAssignmentsReadWriteReviewAndBackupShareOneValue() throws {
-        typealias Fixed=FixedChapterDialogueAssignments
-        let realm=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
-        let restored=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
-        let n="synthetic-fixed-ordinary-"+UUID().uuidString, text="前。「一」次。「二」", rule=DialogueDetectionRule.japanese
-        let h=ManualDialogueDetector.hash(text), ranges=ManualDialogueDetector.candidates(text,rule:rule).map(\.range)
-        XCTAssertEqual(ranges.count,2)
-        func body(_ text:String,_ page:Int=1)->NovelSpeaker.Story {
-            .init(url:"",subtitle:"",content:text,novelID:n,chapterNumber:page,downloadDate:Date(timeIntervalSince1970:0))
-        }
-        func seed(_ r:Realm)throws {
-            try r.write {
-                let b=RealmNovel();b.novelID=n;b.type = .UserCreated;b.dialogueDetectionRuleRaw=rule.rawValue;r.add(b)
-                let chunk=RealmStoryBulk();chunk.id=RealmStoryBulk.CreateUniqueBulkID(novelID:n,chapterNumber:1);chunk.novelID=n
-                let bytes=try XCTUnwrap(NiftyUtility.compress(data:JSONEncoder().encode([body(text),body(text,2)])))
-                chunk.storyListAsset=try XCTUnwrap(CreamAsset.create(objectID:UUID().uuidString,propName:"fixed-ordinary",data:bytes));r.add(chunk)
-            }
-        }
-        try seed(realm);try seed(restored)
-        let person=RealmManualDialoguePerson();person.novelID=n;person.name="小桃"
-        let phase=RealmManualDialogueAIPhaseReceipt()
-        phase.id=AIAnalysisRealmStore.pendingPhaseID(novelID:n,chapter:1,contentHash:h,rule:rule.rawValue,mode:.dialogue)
-        phase.novelID=n;phase.chapter=1;phase.contentHash=h;phase.ruleIdentity=rule.rawValue;phase.phase=AIAnalysisMode.dialogue.rawValue
-        let proposed=RealmManualDialogueAssignment();proposed.novelID=n;proposed.chapterNumber=1;proposed.contentHash=h
-        proposed.location=ranges[1].location;proposed.length=ranges[1].length;proposed.kind="person";proposed.personID=person.id
-        proposed.aiReviewState=AIAnalysisRealmStore.pendingState;proposed.aiReviewOrigin=phase.id
-        phase.assignmentIDsJSON=String(decoding:try JSONEncoder().encode([proposed.id]),as:UTF8.self)
-        try realm.write {
-            realm.add(person);realm.add(phase)
-            try ManualDialogueStore.setDialogueRanges(realm:realm,novelID:n,chapter:1,hash:h,ranges:[ranges[0]],kind:"normal",personID:"",speakerID:"")
-            try Fixed.append(realm,[proposed])
-        }
-        let pk=Fixed.key(novelID:n,chapter:1)
-        XCTAssertEqual(realm.objects(RealmManualDialogueAssignment.self).count,0)
-        XCTAssertEqual(realm.objects(RealmManualDialogueChapterAssignments.self).map(\.id),[pk])
-        XCTAssertTrue(try AIAnalysisRealmStore.snapshot(realm:realm,novelID:n,chapter:1).protects(ranges[1]))
-        XCTAssertEqual(ManualDialogueSettings.load(realm:realm,novelID:n,cache:.init()).byPage[1]?.count,2)
-        let pendingBackup=try ManualDialogueStore.export(realm:realm,novelIDs:[n])
-        let chapters=try XCTUnwrap(pendingBackup["chapterAssignments"] as? [[String:Any]])
-        let payload=try XCTUnwrap(chapters.first?["payload"] as? String)
-        XCTAssertEqual(try JSONDecoder().decode(Fixed.Value.self,from:XCTUnwrap(Data(base64Encoded:payload))).entries.count,1)
-        XCTAssertThrowsError(try ManualDialogueStore.requireNoLocalAIReviewBeforeCopy(realm))
-        try realm.write {try AIAnalysisRealmStore.settleIsolatedPending(realm:realm,novelID:n,chapters:[1],accept:true)}
-        XCTAssertEqual(try Fixed.read(realm,novelID:n,chapter:1)?.entries.last?.reviewState,nil)
-        let full=try ManualDialogueStore.export(realm:realm,novelIDs:[n])
-        try restored.write {try ManualDialogueStore.restore(realm:restored,data:full)}
-        XCTAssertEqual(try Fixed.read(restored,novelID:n,chapter:1)?.entries.map(\.range),ranges)
-        try restored.write {try ManualDialogueStore.clearDialogueRanges(realm:restored,novelID:n,chapter:1,hash:h,ranges:ranges)}
-        try restored.write {try ManualDialogueStore.restore(realm:restored,data:full)}
-        XCTAssertTrue(try XCTUnwrap(Fixed.read(restored,novelID:n,chapter:1)).entries.isEmpty)
-        // Inbound-style body updates do not mutate checkpoints or cleanup.
-        try realm.write {RealmStoryBulk.SetStoryWith(realm:realm,story:body(text+"別"))}
-        XCTAssertNotNil(realm.object(ofType:RealmManualDialogueAIPhaseReceipt.self,forPrimaryKey:phase.id))
-        try realm.write {RealmStoryBulk.SetStoryWith(realm:realm,story:body(text))}
-        let phaseID=phase.id
-        try realm.write {try Fixed.saveLocallyEditedStory(realm,story:body(text+"更新"))}
-        XCTAssertNil(realm.object(ofType:RealmManualDialogueAIPhaseReceipt.self,forPrimaryKey:phaseID))
-        XCTAssertEqual(try Fixed.read(realm,novelID:n,chapter:1)?.entries,[])
-    }
 
-    @MainActor func testOrdinaryPersonMergeDoesNotPromoteStaleLegacyReference() throws {
-        let r=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
-        let n="synthetic-fixed-merge-"+UUID().uuidString,content="地。「一」",range=try XCTUnwrap(ManualDialogueDetector.candidates("地。「一」").first?.range)
-        let source=RealmManualDialoguePerson(),target=RealmManualDialoguePerson(),old=RealmManualDialogueAssignment()
-        let sourceID=source.id,targetID=target.id,hash=ManualDialogueDetector.hash(content)
-        try r.write {
-            let b=RealmNovel();b.novelID=n;b.type = .UserCreated;b.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue;r.add(b)
-            for chapter in [1,2] {
-                RealmStoryBulk.SetStoryWith(realm:r,story:.init(url:"",subtitle:"",content:content,novelID:n,chapterNumber:chapter,downloadDate:Date(timeIntervalSince1970:0)))
-            }
-            source.novelID=n;target.novelID=n;source.name="元";target.name="先";r.add([source,target])
-            old.novelID=n;old.chapterNumber=2;old.contentHash=ManualDialogueDetector.hash("違う本文")
-            old.location=range.location;old.length=range.length;old.kind="person";old.personID=sourceID;r.add(old)
-            try ManualDialogueStore.setDialogueRanges(realm:r,novelID:n,chapter:1,hash:hash,ranges:[range],kind:"person",personID:sourceID,speakerID:"")
-        }
-        let proposal=try ManualPersonMaintenance.preview(realm:r,novelID:n,sourceID:sourceID,targetID:targetID)
-        XCTAssertEqual(proposal.assignments.map(\.chapter),[1])
-        try r.write {try ManualPersonMaintenance.apply(realm:r,expected:proposal,speakerID:"")}
-        XCTAssertEqual(old.personID,sourceID)
-        XCTAssertEqual(try FixedChapterDialogueAssignments.read(r,novelID:n,chapter:1)?.entries.first?.personID,targetID)
-        XCTAssertNil(try FixedChapterDialogueAssignments.read(r,novelID:n,chapter:2))
-    }
 }
 #endif
+
+extension ManualDialogueTests {
+    @MainActor func testExplicitManualClearAtIndependentChapterLimits() throws {
+        typealias Fixed = FixedChapterDialogueAssignments
+        let rule = DialogueDetectionRule.japanese
+        let content = String(repeating: "「一」", count: 3_001)
+        let hash = ManualDialogueDetector.hash(content)
+        let ranges = ManualDialogueDetector.candidates(content, rule: rule).map(\.range)
+        XCTAssertEqual(ranges.count, 3_001)
+        for testBytes in [false, true] {
+            let realm = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString,
+                                                       schemaVersion: RealmUtil.currentSchemaVersion))
+            let novel = "capacity-" + UUID().uuidString
+            let count = testBytes ? 2_980 : 3_000
+            let selected = ranges[0]
+            var entries: [Fixed.Entry] = ranges.prefix(count).enumerated().map { index, range in
+                let filler = index > 0 && testBytes
+                return Fixed.Entry(location: range.location, length: range.length,
+                                   kind: filler ? "person" : "normal",
+                                   personID: filler ? String(repeating: "x", count: 96) : "",
+                                   speakerID: "",
+                                   writeID: index == 0 ? UUID().uuidString + "-capacity-fixture" : nil,
+                                   updated: index == 0 ? Date() : nil)
+            }
+            if testBytes {
+                // Fill precisely to the independent encoded-byte ceiling without adding rows.
+                var room = 524_288 - (try JSONEncoder().encode(Fixed.Value(bodyHash: hash, entries: entries)).count)
+                XCTAssertGreaterThan(room, 0)
+                var i = 1
+                while room > 0 {
+                    let extra = min(room, 928), e = entries[i]
+                    entries[i] = Fixed.Entry(location: e.location, length: e.length, kind: e.kind,
+                                             personID: e.personID + String(repeating: "x", count: extra), speakerID: "")
+                    room -= extra
+                    i += 1
+                }
+            }
+            try realm.write {
+                let model = RealmNovel()
+                model.novelID = novel
+                model.type = .UserCreated
+                model.dialogueDetectionRuleRaw = rule.rawValue
+                realm.add(model)
+                let story = NovelSpeaker.Story(url: "", subtitle: "", content: content, novelID: novel,
+                                               chapterNumber: 1, downloadDate: .distantPast)
+                RealmStoryBulk.SetStoryWith(realm: realm, story: story)
+                try Fixed.put(realm, novelID: novel, chapter: 1, .init(bodyHash: hash, entries: entries))
+            }
+            let row = try XCTUnwrap(realm.object(ofType: RealmManualDialogueChapterAssignments.self,
+                                                 forPrimaryKey: Fixed.key(novelID: novel, chapter: 1)))
+            let original = row.payload
+            if testBytes { XCTAssertEqual(original.count, 524_288) }
+            XCTAssertThrowsError(try realm.write {
+                try ManualDialogueStore.setDialogueRanges(realm: realm, novelID: novel, chapter: 1, hash: hash,
+                                                          ranges: [ranges[count]], kind: "normal", personID: "", speakerID: "")
+            }) { error in
+                guard let failure = error as? Fixed.Failure, case .capacityExceeded = failure else {
+                    return XCTFail("Unexpected chapter write error: \(error)")
+                }
+                XCTAssertEqual(AIChatGPTConnection.errorMessage(failure), failure.localizedDescription)
+            }
+            XCTAssertEqual(row.payload, original)
+            try realm.write {
+                try ManualDialogueStore.clearDialogueRanges(realm: realm, novelID: novel, chapter: 1,
+                                                            hash: hash, ranges: [selected])
+            }
+            let cleared = try XCTUnwrap(Fixed.read(realm, novelID: novel, chapter: 1))
+            XCTAssertEqual(cleared.entries.count, count)
+            XCTAssertEqual(cleared.entries.first?.kind, "clear")
+            XCTAssertEqual(Array(cleared.entries.dropFirst()), Array(entries.dropFirst()))
+            XCTAssertLessThan(row.payload.count, original.count)
+            XCTAssertTrue(try Fixed.effective(realm, novelID: novel, chapter: 1, bodyHash: hash)
+                .contains(where: { $0.range == selected && $0.kind == "clear" }))
+            try realm.write {
+                try ManualDialogueStore.setDialogueRanges(realm: realm, novelID: novel, chapter: 1, hash: hash,
+                                                          ranges: [selected], kind: "normal", personID: "", speakerID: "")
+            }
+            XCTAssertEqual(try Fixed.read(realm, novelID: novel, chapter: 1)?.entries.first?.kind, "normal")
+        }
+    }
+}
+
+
+enum FixtureDialogue {
+    static func rows(_ db:Realm,_ novel:String)->[ManualDialogueAssignment] {
+        FixedChapterDialogueAssignments.rows(db,novelID:novel)
+    }
+    static func insert(_ row:ManualDialogueAssignment,in db:Realm)throws {
+        typealias Fixed=FixedChapterDialogueAssignments
+        let hash=row.contentHash.isEmpty ? ManualDialogueDetector.hash("synthetic assignment") : row.contentHash
+        let entries=try Fixed.effective(db,novelID:row.novelID,chapter:max(1,row.chapterNumber),bodyHash:hash)
+        let entry=Fixed.entry(row)
+        try Fixed.put(db,novelID:row.novelID,chapter:max(1,row.chapterNumber),
+            .init(bodyHash:hash,entries:entries.filter{$0.range != entry.range}+[entry]))
+    }
+    static func remove(_ id:String,in db:Realm,novel:String,chapter:Int)throws {
+        if let row=FixedChapterDialogueAssignments.find(db,novelID:novel,chapter:chapter,id:id) {
+            try FixedChapterDialogueAssignments.replace(db,row:row,with:nil)
+        }
+    }
+}
+
+extension ManualDialogueTests {
+    @MainActor func testRetiredReviewEntriesAndPeopleDoNotBecomeOrdinary() throws {
+        typealias Fixed = FixedChapterDialogueAssignments
+        let db=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString))
+        let novel="old-review-fixture", hash=ManualDialogueDetector.hash("synthetic")
+        try db.write {
+            let person=RealmManualDialoguePerson();person.id="old-pending";person.novelID=novel;person.aiReviewState="pending"
+            db.add(person)
+            try Fixed.put(db,novelID:novel,chapter:1,.init(bodyHash:hash,entries:[
+                .init(location:0,length:1,kind:"normal",personID:"",speakerID:""),
+                .init(location:1,length:1,kind:"person",personID:person.id,speakerID:"",reviewState:"pending"),
+                .init(location:2,length:1,kind:"person",personID:person.id,speakerID:"",reviewState:"rejected"),
+                .init(location:3,length:1,kind:"normal",personID:"",speakerID:"",reviewOrigin:"current-state:experimental")
+            ]))
+        }
+        XCTAssertEqual(Fixed.rows(db,novelID:novel).map(\.location),[0])
+        XCTAssertEqual(try Fixed.writableEntries(db,novelID:novel,chapter:1,hash:hash).map(\.location),[0])
+        XCTAssertNil(ManualDialogueStore.effectivePersonID(realm:db,novel:novel,id:"old-pending"))
+    }
+}

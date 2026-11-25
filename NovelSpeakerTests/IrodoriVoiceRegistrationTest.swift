@@ -762,7 +762,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
             try IrodoriVoiceRegistrationUITestFixture.gguf(voice: false).write(to: model)
             previous = UserDefaults.standard.object(forKey: "IrodoriConfiguration")
             IrodoriConfiguration(model: model.lastPathComponent, reference: "", instructions: "再生時の既存設定").save()
-            realm = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, objectTypes: [RealmSpeakerSetting.self, RealmIrodoriVoiceAsset.self, CreamAsset.self, RealmManualDialoguePerson.self, RealmManualDialogueAssignment.self, RealmGlobalState.self, RealmNovel.self]))
+            realm = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, objectTypes: [RealmSpeakerSetting.self, RealmIrodoriVoiceAsset.self, CreamAsset.self, RealmManualDialoguePerson.self, RealmManualDialogueChapterAssignments.self, RealmGlobalState.self, RealmNovel.self]))
             let speaker = RealmSpeakerSetting(); speaker.name = "fixture"; speaker.type = "IRODORI"; speaker.voiceIdentifier = "irodori"
             let localRealm = realm
             try localRealm.write { localRealm.add(speaker) }
@@ -804,7 +804,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         try db.write {
             standard.displayName="過去の標準名"
             let person=RealmManualDialoguePerson();person.id="standard-person";person.speakerID=id;db.add(person)
-            let assignment=RealmManualDialogueAssignment();assignment.id="standard-assignment";assignment.kind="speaker";assignment.speakerID=id;db.add(assignment)
+            var assignment=ManualDialogueAssignment();assignment.id="standard-assignment";assignment.novelID="standard-fixture";assignment.chapterNumber=1;assignment.length=1;assignment.kind="speaker";assignment.speakerID=id;try FixtureDialogue.insert(assignment,in:db)
         }
         XCTAssertThrowsError(try RealmSpeakerSetting.rename(realm:db,id:id,displayName:"変更禁止"))
         XCTAssertEqual(standard.displayName,"過去の標準名");XCTAssertEqual(standard.name,id)
@@ -817,7 +817,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(ordinary.displayTitle,"一般設定の改名")
         try RealmSpeakerSetting.rename(realm:db,id:id,displayName:"標準を外れたので変更可")
         XCTAssertEqual(db.objects(RealmManualDialoguePerson.self).first?.speakerID,id)
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).first?.speakerID,id)
+        XCTAssertEqual(FixtureDialogue.rows(db,"standard-fixture").first?.speakerID,id)
         XCTAssertEqual(RealmGlobalState.GetInstanceWith(realm:db)?.defaultSpeakerID,otherID)
     }
 
@@ -878,7 +878,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(db.objects(RealmNovel.self).first?.defaultSpeakerID,"旧設定")
         XCTAssertEqual(db.objects(RealmSpeechSectionConfig.self).first?.speakerID,"旧設定")
         XCTAssertEqual(db.objects(RealmManualDialoguePerson.self).first?.speakerID,"旧設定")
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).first?.speakerID,"旧設定")
+        XCTAssertTrue(db.objects(RealmManualDialogueChapterAssignments.self).isEmpty)
         XCTAssertEqual(speaker.voiceIdentifier,"legacy-voice")
     }
     func testDisplayNameUUIDCreationValidationCopyAndStableCache() throws {
@@ -1118,10 +1118,10 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         let registered = try XCTUnwrap(model.rows.first { $0.id == model.lastRegisteredID }); model.choose(registered)
         let id = try XCTUnwrap(fixture.realm.objects(RealmSpeakerSetting.self).first?.voiceIdentifier)
         let text = "「はい。」"; let person = RealmManualDialoguePerson(); person.novelID = "synthetic"; person.speakerID = "fixture"
-        let assignment = RealmManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber = 1
+        var assignment=ManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber = 1
         assignment.kind = "person"; assignment.personID = person.id; assignment.contentHash = ManualDialogueDetector.hash(text)
         assignment.location = 0; assignment.length = (text as NSString).length
-        try fixture.realm.write { fixture.realm.add(person); fixture.realm.add(assignment) }
+        try fixture.realm.write { fixture.realm.add(person); try FixtureDialogue.insert(assignment,in:fixture.realm) }
         let settings = ManualDialogueSettings.load(realm: fixture.realm, novelID: person.novelID, cache: StoryTextClassifier.SpeakerSettingCache())
         let snapshot = settings.prepare(content: text, page: 1, sections: [], fallback: SpeakerSetting(voiceIdentifier: "narrator"))
         let blocks = StoryTextClassifier.CategorizeStoryText(content: text, withMoreSplitTargets: [], moreSplitMinimumLetterCount: 3, defaultSpeaker: SpeakerSetting(voiceIdentifier: "narrator"), sectionConfigList: [], waitConfigList: [], indexedSpeechModArray: [:], manualSnapshot: snapshot)
@@ -1322,7 +1322,7 @@ final class IrodoriVoiceRegistrationNativeTest: XCTestCase {
         let link = IrodoriConfiguration.directory.appendingPathComponent("native-registration-" + UUID().uuidString + ".gguf")
         try FileManager.default.createSymbolicLink(at: link, withDestinationURL: modelSource)
         let previous = UserDefaults.standard.object(forKey: "IrodoriConfiguration")
-        let realm = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, objectTypes: [RealmSpeakerSetting.self, RealmIrodoriVoiceAsset.self, CreamAsset.self, RealmManualDialoguePerson.self, RealmManualDialogueAssignment.self, RealmGlobalState.self, RealmNovel.self]))
+        let realm = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, objectTypes: [RealmSpeakerSetting.self, RealmIrodoriVoiceAsset.self, CreamAsset.self, RealmManualDialoguePerson.self, RealmManualDialogueChapterAssignments.self, RealmGlobalState.self, RealmNovel.self]))
         let speaker = RealmSpeakerSetting(); speaker.name = "native-registration-fixture"; speaker.type = "IRODORI"; speaker.voiceIdentifier = "irodori"
         try realm.write { realm.add(speaker) }
         let store = IrodoriVoiceAssetStore.shared; store.refresh(realm: realm)
@@ -1369,9 +1369,9 @@ final class IrodoriVoiceRegistrationNativeTest: XCTestCase {
             model.name = "native-fixed-voice"; model.adopt(); try await wait { !model.busy }; try await wait { model.rows.contains { $0.id == model.lastRegisteredID } }; model.choose(try XCTUnwrap(model.rows.first { $0.id == model.lastRegisteredID }))
             realm.refresh(); let id = speaker.voiceIdentifier; XCTAssertNotEqual(id, "irodori"); XCTAssertNotNil(UUID(uuidString: id))
             let person = RealmManualDialoguePerson(); person.novelID = "native-synthetic"; person.speakerID = speaker.name
-            let text = "「はい。」"; let assignment = RealmManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber = 1
+            let text = "「はい。」"; var assignment=ManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber = 1
             assignment.kind = "person"; assignment.personID = person.id; assignment.contentHash = ManualDialogueDetector.hash(text); assignment.location = 0; assignment.length = (text as NSString).length
-            try realm.write { realm.add(person); realm.add(assignment) }
+            try realm.write { realm.add(person); try FixtureDialogue.insert(assignment,in:realm) }
             let settings = ManualDialogueSettings.load(realm: realm, novelID: person.novelID, cache: StoryTextClassifier.SpeakerSettingCache())
             let snapshot = settings.prepare(content: text, page: 1, sections: [], fallback: SpeakerSetting(voiceIdentifier: "narrator"))
             let blocks = StoryTextClassifier.CategorizeStoryText(content: text, withMoreSplitTargets: [], moreSplitMinimumLetterCount: 3, defaultSpeaker: SpeakerSetting(voiceIdentifier: "narrator"), sectionConfigList: [], waitConfigList: [], indexedSpeechModArray: [:], manualSnapshot: snapshot)
@@ -2014,8 +2014,8 @@ extension IrodoriVoiceRegistrationTest {
         let global = RealmGlobalState(); global.defaultSpeakerID = standard.name
         let novel = RealmNovel(); novel.novelID = "unchanged-novel"; novel.defaultSpeakerID = old.name
         let person = RealmManualDialoguePerson(); person.id = "unchanged-person"; person.novelID = novel.novelID; person.speakerID = old.name
-        let assignment = RealmManualDialogueAssignment(); assignment.id = "unchanged-assignment"; assignment.novelID = novel.novelID; assignment.kind = "speaker"; assignment.speakerID = old.name
-        try f.realm.write { old.rate = existingRate; old.pitch = 1.7; f.realm.add(standard); f.realm.add(global); f.realm.add(novel); f.realm.add(person); f.realm.add(assignment) }
+        var assignment=ManualDialogueAssignment(); assignment.id = "unchanged-assignment"; assignment.chapterNumber=1; assignment.length=1; assignment.novelID = novel.novelID; assignment.kind = "speaker"; assignment.speakerID = old.name
+        try f.realm.write { old.rate = existingRate; old.pitch = 1.7; f.realm.add(standard); f.realm.add(global); f.realm.add(novel); f.realm.add(person); try FixtureDialogue.insert(assignment,in:f.realm) }
         let previousVoice = old.voiceIdentifier
         let config = f.realm.configuration
         let manager = IrodoriVoiceRegistrationModel(speakerID: nil, backend: Backend(), store: f.store, realmProvider: { try Realm(configuration: config) })

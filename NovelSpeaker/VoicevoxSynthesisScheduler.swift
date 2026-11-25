@@ -125,6 +125,11 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
 
     // MARK: - 行列の中身
 
+    private struct Waiter {
+        let continuation:CheckedContinuation<Data,Error>
+        var committedDestination:FillDestination?=nil
+    }
+
     private final class Entry {
         #if DEBUG
         let flowID = UUID().uuidString
@@ -141,7 +146,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         /// 作り足し同士の順序(積まれた順)。
         var fillOrder = Int.max
         /// 完成(または失敗)を待っている人たち。全員に同じ結果を渡す。
-        var waiters: [CheckedContinuation<Data, Error>] = []
+        var waiters: [Waiter] = []
         var isInFlight = false
         /// cancelAll() を跨いだ古い合成の完成品をメモリ層に置かないための世代番号。
         let generation: Int
@@ -233,7 +238,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             generation += 1
         }
         let session = VoicevoxSynthesisSession(generation: sessionGeneration)
-        let waiters = entries.values.flatMap { entry -> [CheckedContinuation<Data, Error>] in
+        let waiters = entries.values.flatMap { entry -> [Waiter] in
             let result = entry.waiters
             entry.waiters = []
             return result
@@ -242,7 +247,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         let task = workerTask
         lock.unlock()
         task?.cancel()
-        for waiter in waiters { waiter.resume(throwing: CancellationError()) }
+        for waiter in waiters { waiter.continuation.resume(throwing: CancellationError()) }
         return session
     }
 
@@ -360,7 +365,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
                 return created
             }()
             entry.isNeededForPlaybackNow = true
-            entry.waiters.append(continuation)
+            entry.waiters.append(.init(continuation:continuation))
             #if DEBUG
             if request.styleId == IrodoriConfiguration.styleID { print("[IrodoriFlow] scheduler.attach id=\(entry.flowID) key=\(request.key.prefix(12)) kind=demand in_flight=\(entry.isInFlight) generation=\(entry.generation)") }
             #endif
@@ -376,7 +381,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
     ///  行列の優先度がその役割を果たすので要らなくなった)
     /// - Returns: 出来上がった音声(既に出来ていた場合も含む)。
     @discardableResult
-    func resultForBackgroundFill(request: Request, destination: FillDestination) async throws -> Data {
+    func resultForBackgroundFill(request: Request, destination: FillDestination, requiresCommit:Bool=false) async throws -> Data {
         return try await withCheckedThrowingContinuation { continuation in
             lock.lock()
             guard let request = admittedRequestLocked(request) else {
@@ -394,7 +399,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
                 entry.fillOrder = nextFillOrder
                 nextFillOrder += 1
             }
-            entry.waiters.append(continuation)
+            entry.waiters.append(.init(continuation:continuation,committedDestination:requiresCommit ? destination : nil))
             #if DEBUG
             if request.styleId == IrodoriConfiguration.styleID { print("[IrodoriFlow] scheduler.attach id=\(entry.flowID) key=\(request.key.prefix(12)) kind=fill in_flight=\(entry.isInFlight) generation=\(entry.generation)") }
             #endif
@@ -548,11 +553,10 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         // 既に出来ている物は作らない(これが「同じ鍵を二度合成しない」の実体)。
         if let wav = storage.peekMemory(request) {
             // 先に行列から外して結果を渡す(外した後に来た要求は新しい1件として扱われる)。
-            let flags = resolve(entry, with: .success(wav))
-            // 作り足しとして頼まれていた(=ディスクに置いてほしい)なら、
-            // メモリの完成品を写すだけで済む。合成し直す必要は無い。
-            if let destination = flags.fillDestination, storage.isOnDisk(request, destination) == false {
-                storage.storeToDisk(request, wav, destination)
+            resolve(entry, with: .success(wav)) { _,destination in
+                if let destination, !self.storage.isOnDisk(request,destination) {
+                    self.storage.storeToDisk(request,wav,destination)
+                }
             }
             return
         }
@@ -581,15 +585,10 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
                 throw CancellationError()
             }
             // 待っている人(再生・作り足し)を先に起こす。置く作業で再生を待たせない。
-            let flags = resolve(entry, with: .success(wav))
-            if flags.storesToMemory {
-                storage.storeToMemory(request, wav)
+            resolve(entry,with:.success(wav)) {storesToMemory,destination in
+                if storesToMemory {self.storage.storeToMemory(request,wav)}
+                self.storage.storeToDisk(request,wav,destination)
             }
-            // ディスクへは**ここで置き終えてから**次の合成へ進む。
-            // 以前は別タスクへ逃がしていたため「作り終えたのに、まだどこにも
-            // 見えない」時間が生まれ、その隙に同じ物がもう一度作られていた。
-            // 置く作業は合成の 0.62%(実測)しかかからないので、直列で構わない。
-            storage.storeToDisk(request, wav, flags.fillDestination)
         } catch {
             #if DEBUG
             print("[IrodoriFlow] scheduler.failure id=\(flowID) type=\(type(of: error)) cancelled=\(error is CancellationError) deferred=\(error is BufferedSpeculationDeferred)")
@@ -630,7 +629,7 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
     /// 行列から取り除き、待っている全員に結果を渡す。
     @discardableResult
     private func resolve(_ entry: Entry,
-                         with result: Result<Data, Error>) -> (storesToMemory: Bool, fillDestination: FillDestination?, hadWaiters: Bool) {
+                         with result: Result<Data, Error>,persist:((Bool,FillDestination?)->Void)?=nil) -> (storesToMemory: Bool, fillDestination: FillDestination?, hadWaiters: Bool) {
         lock.lock()
         if entries[entry.request.key] === entry { entries.removeValue(forKey: entry.request.key) }
         let waiters = entry.waiters
@@ -640,8 +639,23 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         let storesToMemory = entry.isPrefetch && entry.generation == generation
         let fillDestination = entry.fillDestination
         lock.unlock()
+        for waiter in waiters where waiter.committedDestination == nil {
+            waiter.continuation.resume(with:result)
+        }
+        persist?(storesToMemory,fillDestination)
         for waiter in waiters {
-            waiter.resume(with: result)
+            guard let destination=waiter.committedDestination else{continue}
+            do {
+                let data=try result.get()
+                if let session=entry.request.session {try checkSession(session)}
+                if !storage.isOnDisk(entry.request,destination),destination != fillDestination || persist == nil {
+                    storage.storeToDisk(entry.request,data,destination)
+                }
+                guard storage.isOnDisk(entry.request,destination) else {
+                    throw CocoaError(.fileWriteUnknown)
+                }
+                waiter.continuation.resume(returning:data)
+            } catch {waiter.continuation.resume(throwing:error)}
         }
         return (storesToMemory, fillDestination, waiters.isEmpty == false)
     }

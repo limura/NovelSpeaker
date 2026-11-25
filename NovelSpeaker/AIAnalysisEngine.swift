@@ -149,9 +149,17 @@ struct AIPersonProposal:Identifiable,Equatable,Codable {
         return value.isEmpty ? NSLocalizedString("IrodoriL10n_Unknown",value:"Unknown",comment:""):value
     }
 }
+struct AIAliasSuggestion: Equatable, Codable {
+    let personID: String
+    let name: String
+    let evidence: String
+    let targetName: String
+    let targetAliases: [String]
+}
 struct AIQuoteProposal:Identifiable,Equatable,Codable {let id:String;let personID:String?}
 struct AIAnalysisResult:Equatable,Codable {
     var people:[AIPersonProposal]=[]
+    var aliasSuggestions:[AIAliasSuggestion]?=nil
     var quotes:[AIQuoteProposal]=[]
     var withheldQuotes:[String:String]? = nil
     var competingSpeakers: [String: [String]]? = nil
@@ -209,7 +217,12 @@ enum AIAnalysisPlanner {
                 example["voice_reason"]=""
             }
             directives.append(NSLocalizedString("AIPeople_AppearanceAvatar",bundle:localization,value:"For new people, select an integer avatar_id from avatar_candidates only when the text gives an appearance cue that matches it. For existing people, no appearance evidence, or no suitable option, return null. Do not guess appearance or specify colors.",comment:"AI person extraction"))
-            let schema=try JSONSerialization.data(withJSONObject:["people":[example]],options:[.sortedKeys])
+            var shape:[String:Any]=["people":[example]]
+            if !dictionary.isEmpty {
+                shape["alias_suggestions"] = [["person_id":"dictionary ID","name":"observed name","evidence":"verbatim quote containing observed name"]]
+                directives.append(NSLocalizedString("AIPeople_PossibleAliases",bundle:localization,value:"In alias_suggestions, propose possible alternate names for existing dictionary IDs only when the quoted text supports the link. Copy short contiguous verbatim evidence containing the observed name. Do not propose resemblance alone, generic roles, or contradictory evidence. A distinctive epithet is acceptable only if the text explicitly links it. List distinct plausible IDs separately when ambiguous. If none qualify, return an empty alias_suggestions array.",comment:"AI alias suggestions"))
+            }
+            let schema=try JSONSerialization.data(withJSONObject:shape,options:[.sortedKeys])
             directives.append(String(format:NSLocalizedString("AIPeople_ResultFormat",bundle:localization,value:"Use this JSON shape: %@. If no candidates qualify, return an empty people array.",comment:"AI person extraction: JSON shape"),String(decoding:schema,as:UTF8.self)))
             task=directives.joined(separator:"\n")
         } else {
@@ -313,7 +326,7 @@ enum AIAnalysisParser {
         guard text.utf8.count<=200_000 else{throw AIResponseValidationError(reason:"response-size")}
         guard let data=text.data(using:.utf8),let root=try? JSONSerialization.jsonObject(with:data) as? [String:Any] else{throw AIResponseValidationError(reason:"json-syntax")}
         if mode == .people {
-            guard Set(root.keys)==["people"],let rows=root["people"] as? [[String:Any]],rows.count<=200,let textRange=Range(chunk.range,in:snapshot.content) else{throw AIResponseValidationError(reason:"schema")}
+            guard Set(root.keys).isSubset(of:["people","alias_suggestions"]),let rows=root["people"] as? [[String:Any]],rows.count<=200,let textRange=Range(chunk.range,in:snapshot.content) else{throw AIResponseValidationError(reason:"schema")}
             let rawIDs=Set(rows.compactMap{$0["candidate_id"] as? String})
             var seen=Set<String>(),result:[(proposal:AIPersonProposal,rawID:String)]=[]
             for (index,row) in rows.enumerated() {
@@ -360,7 +373,23 @@ enum AIAnalysisParser {
                 }
                 return proposal
             }
-            return .init(people: accepted)
+            let body = String(snapshot.content[textRange])
+            var suggestions:[AIAliasSuggestion]=[]
+            if let proposed=root["alias_suggestions"] as? [Any],proposed.count<=40 {
+                let known=Dictionary(grouping:snapshot.people,by:{ $0.id })
+                for value in proposed {
+                    guard let row=value as? [String:Any],Set(row.keys)==["person_id","name","evidence"],
+                          let id=row["person_id"] as? String,let options=known[id],options.count==1,let target=options.first,
+                          let name=row["name"] as? String,(try? CharacterAliases.name(name))==name,
+                          let evidence=row["evidence"] as? String,(1...500).contains(evidence.count),
+                          evidence.range(of:name,options:.literal) != nil,body.range(of:evidence,options:.literal) != nil,
+                          !AIPersonMatching.exact(name,in:snapshot.people).contains(where:{$0.id==id})
+                    else{continue}
+                    let item=AIAliasSuggestion(personID:id,name:name,evidence:evidence,targetName:target.name,targetAliases:target.aliases)
+                    if !suggestions.contains(item) {suggestions.append(item)}
+                }
+            }
+            return .init(people:accepted,aliasSuggestions:suggestions.isEmpty ? nil:suggestions)
         }
         guard Set(root.keys)==["assignments"],let rows=root["assignments"] as? [[String:Any]] else{throw AIResponseValidationError(reason:"schema")}
         let expected = Set(chunk.targets.map(\.id))
@@ -463,6 +492,11 @@ enum AIAnalysisParser {
                     logStore.recordSuccess(model:client.diagnosticModel,response:text,sourceHash:snapshot.hash,range:chunk.range,connectionID:client.diagnosticConnectionID,request:client.recordsRequestBody ? prompt:nil,details:recommendationMetadata,consentedRequest:recordSuccessfulRequest ? prompt:nil)
                 }
                 result.people+=parsed.result.people;result.quotes+=parsed.result.quotes;completed+=1
+                if let suggestions=parsed.result.aliasSuggestions {
+                    var collected=result.aliasSuggestions ?? []
+                    for item in suggestions where collected.count<40 && !collected.contains(item) {collected.append(item)}
+                    result.aliasSuggestions=collected
+                }
                 try save(queue,unknown:false)
                 progress(completed,completed+queue.count)
             } catch AIAnalysisError.contextLimit {
@@ -729,6 +763,8 @@ struct AIBatchPage:Codable,Equatable {
     var extractionVoices:[SpeakerAICandidate]?=nil
     var stage:AIAnalysisStageCheckpoint?=nil
     var existingDetections:[AIBatchExistingDetection]?=nil
+    var aliasSuggestions:[AIAliasSuggestion]?=nil
+    var skippedPeopleExtraction:Bool?=nil
     var chapter:Int { source.chapter }
 }
 enum AIBatchPhases:String,CaseIterable,Codable {
@@ -774,20 +810,20 @@ struct AIBatchDraft:Codable {
     var personNames:[String:String]?=nil
     var personAliases:[String:[String]]?=nil
     var personAvatars:[String:String]?=nil
-    // nil is the backwards-compatible confirmation-only mode.
-    var autoRunID:String?=nil
-    var autoCancelled:Bool?=nil
     var savedPhases:AIBatchPhases?=nil
+    var skipEarlierPeopleExtraction:Bool?=nil
+    var skipsEarlierPeople:Bool {skipEarlierPeopleExtraction ?? true}
     var onePageEntry:Bool?=nil
-    var localPendingRunID:String?=nil
-    // Durable identity for ordinary direct application; unlike autoRunID,
-    // this does not register legacy auto-history or undo records.
     var directRunID:String?=nil
     var acceptedExistingVoices:Set<String>?=nil
     var speakerWasFirst:Bool?=nil
-    // An adoption intent is saved before its Realm transaction. A device-local
-    // receipt in that transaction safely distinguishes commit from interruption.
-    var reviewAdoptionID:String?=nil
+    // Device-only resumable run settings; older drafts have no opt-in or audio frontier.
+    var prepareAudioAfterAI:Bool?=nil
+    var lastProcessedDialogueChapter:Int?=nil
+    var postAnalysisAudioEndChapter:Int? {
+        guard complete,phases.infersSpeakers,prepareAudioAfterAI==true else{return nil}
+        return lastProcessedDialogueChapter
+    }
     var phases:AIBatchPhases { savedPhases ?? .both }
     func isComplete(_ page:AIBatchPage)->Bool {(!phases.extractsPeople || page.newPeople != nil) && (!phases.infersSpeakers || page.dialogue != nil)}
     var complete:Bool {pages.count==last-first+1 && completedPages==pages.count}
@@ -840,27 +876,49 @@ struct AIBatchDraft:Codable {
         var remaining:[PhaseWork]=[]
         var saved:[PhaseWork]=[]
         var notNeeded:[PhaseWork]=[]
+        var earlierPeoplePages:Set<Int>=[]
     }
     func extending(to lastPage:Int)throws->Self {
-        guard autoRunID==nil, reviewAdoptionID==nil,(onePageEntry != true || lastPage==last),lastPage>=last,Self.validRange(first:first,last:last) else{throw AIAnalysisError.stale}
+        guard (onePageEntry != true || lastPage==last),lastPage>=last,Self.validRange(first:first,last:last) else{throw AIAnalysisError.stale}
         var value=self;value.last=lastPage;try value.validateStructure();return value
     }
     var existingDetections:[AIBatchExistingDetection] {pages.flatMap{$0.existingDetections ?? []}}
+    struct PhaseAvailability {
+        var peopleSaved=false
+        var earlierPeopleSaved=false
+        var dialogueSaved=false
+        var dialogueNeeded=true
+    }
     func phasePlan(rule:String,load:(Int)throws->AIAnalysisSnapshot,phaseAlreadySaved:(AIAnalysisSnapshot,AIAnalysisMode)throws->Bool={_,_ in false})throws->PhasePlan {
-        try validateCurrent(rule:rule,load:load)
+        try phasePlan(rule:rule) {chapter,page in
+            let source=try load(chapter)
+            if let page {try validatePage(page,rule:rule,current:source)}
+            return try .init(
+                peopleSaved:phases.extractsPeople && page?.newPeople==nil && phaseAlreadySaved(source,.people),
+                dialogueSaved:phases.infersSpeakers && page?.dialogue==nil && phaseAlreadySaved(source,.dialogue),
+                dialogueNeeded:!source.quotes.allSatisfy{source.protects($0.range)})
+        }
+    }
+    func phasePlan(rule:String,availability:(Int,AIBatchPage?)throws->PhaseAvailability)throws->PhasePlan {
+        try validateStructure()
+        guard rule==ruleIdentity else{throw AIAnalysisError.stale}
         var plan=PhasePlan()
         for chapter in first...last {
+            try Task.checkCancellation()
             let offset=chapter-first
             let page=pages.indices.contains(offset) ? pages[offset]:nil
-            let source=try load(chapter)
+            let state=try availability(chapter,page)
             if phases.extractsPeople {
                 let phase=PhaseWork(chapter:chapter,mode:.people)
-                if try page?.newPeople != nil || phaseAlreadySaved(source,.people) {plan.saved.append(phase)}else{plan.remaining.append(phase)}
+                if page?.newPeople != nil || state.peopleSaved || state.earlierPeopleSaved {
+                    plan.saved.append(phase)
+                    if page?.newPeople==nil && state.earlierPeopleSaved {plan.earlierPeoplePages.insert(chapter)}
+                }else{plan.remaining.append(phase)}
             }
             if phases.infersSpeakers {
                 let phase=PhaseWork(chapter:chapter,mode:.dialogue)
-                if try page?.dialogue != nil || phaseAlreadySaved(source,.dialogue) {plan.saved.append(phase)}
-                else if source.quotes.allSatisfy({source.protects($0.range)}) {plan.notNeeded.append(phase)}
+                if page?.dialogue != nil || state.dialogueSaved {plan.saved.append(phase)}
+                else if !state.dialogueNeeded {plan.notNeeded.append(phase)}
                 else{plan.remaining.append(phase)}
             }
         }
@@ -887,13 +945,16 @@ struct AIBatchDraft:Codable {
     func validateStructure()throws {
         guard version==1,Self.validRange(first:first,last:last),!pages.isEmpty,
               pages.count<=last-first+1,UUID(uuidString:connectionID) != nil,identityHash.count==64 else{throw AIAnalysisError.invalidResult}
-        guard directRunID.map({UUID(uuidString:$0) != nil && autoRunID==nil && reviewAdoptionID==nil && localPendingRunID==nil && onePageEntry != true}) ?? true,
-              localPendingRunID.map({UUID(uuidString:$0) != nil && autoRunID==nil && reviewAdoptionID==nil}) ?? true,
-              onePageEntry != true || (first==last && autoRunID==nil),
+        guard directRunID.map({UUID(uuidString:$0) != nil && onePageEntry != true}) ?? true,
+              onePageEntry != true || first==last,
               speakerWasFirst != true || (onePageEntry==true && phases == .both),
               (acceptedExistingVoices ?? []).isSubset(of:Set(existingDetections.filter{$0.recommendation != nil}.map(\.personID))) else{throw AIAnalysisError.invalidResult}
-        guard reviewAdoptionID.map({autoRunID==nil && UUID(uuidString:$0) != nil && completedPages>0}) ?? true,
-              autoRunID.map({UUID(uuidString:$0) != nil && phases == .both}) ?? (autoCancelled != true) else{throw AIAnalysisError.invalidResult}
+        if let lastProcessedDialogueChapter {
+            guard phases.infersSpeakers,lastProcessedDialogueChapter>=first else{throw AIAnalysisError.invalidResult}
+            let offset=lastProcessedDialogueChapter-first
+            guard
+                  pages.indices.contains(offset),pages[offset].dialogue != nil else{throw AIAnalysisError.invalidResult}
+        }
         var people=basePeople,allPeople=Set<String>(),allQuotes=Set<String>()
         guard Set(basePeople.map(\.id)).count==basePeople.count else{throw AIAnalysisError.invalidResult}
         for (index,page) in pages.enumerated() {
@@ -902,25 +963,39 @@ struct AIBatchDraft:Codable {
                   phases.infersSpeakers || page.dialogue==nil,
                   phases.extractsPeople || (page.newPeople?.isEmpty ?? true) && (page.extractionVoices?.isEmpty ?? true) else{throw AIAnalysisError.invalidResult}
             if let stage=page.stage {guard index==pages.count-1,!isComplete(page),stage.mode==(phases.extractsPeople && page.newPeople==nil ? .people:.dialogue),stage.inputHash.count==64,stage.requests>=0,stage.requests<=96,stage.completed>=0,stage.completed<=stage.requests,stage.pending.count+stage.completed<=64 else{throw AIAnalysisError.invalidResult}}
+            if page.skippedPeopleExtraction==true {
+                guard phases.extractsPeople,page.newPeople?.isEmpty==true,
+                      page.aliasSuggestions?.isEmpty != false,page.extractionVoices?.isEmpty != false,
+                      page.existingDetections?.isEmpty != false else{throw AIAnalysisError.invalidResult}
+            }
+            if let suggestions=page.aliasSuggestions {
+                guard phases.extractsPeople,page.newPeople != nil,suggestions.count<=40,
+                      suggestions.allSatisfy({ item in
+                          (try? CharacterAliases.name(item.name))==item.name &&
+                          (1...500).contains(item.evidence.count) &&
+                          item.evidence.range(of:item.name,options:.literal) != nil &&
+                          page.source.content.range(of:item.evidence,options:.literal) != nil
+                      })
+                else{throw AIAnalysisError.invalidResult}
+            }
             if let candidates=page.newPeople {
                 let pool=page.extractionVoices ?? []
                 guard pool.count<=1000,Set(pool.map(\.id)).count==pool.count,pool.allSatisfy({$0.profile.isValid}) else{throw AIAnalysisError.invalidResult}
                 for candidate in candidates {
-                    let alreadyCommitted=localPendingRunID != nil && basePeople.contains{$0.id==candidate.id}
                     guard UUID(uuidString:candidate.id) != nil,allPeople.insert(candidate.id).inserted,
-                          (alreadyCommitted || !people.contains(where:{$0.id==candidate.id})),try CharacterAliases.name(candidate.name)==candidate.name,
+                          !people.contains(where:{$0.id==candidate.id}),try CharacterAliases.name(candidate.name)==candidate.name,
                           candidate.evidence.count<=500,candidate.evidence.contains(candidate.name),
                           page.source.content.contains(candidate.evidence),
-                          alreadyCommitted || rejectedPeople.contains(candidate.id) || AIPersonMatching.exact(provisionalName(candidate),in:people).isEmpty else{throw AIAnalysisError.invalidResult}
+                          rejectedPeople.contains(candidate.id) || AIPersonMatching.exact(provisionalName(candidate),in:people).isEmpty else{throw AIAnalysisError.invalidResult}
                     guard candidate.voiceReason.map({$0.count<=300}) ?? true,candidate.recommendedVoice.map({pool.contains($0)}) ?? true else{throw AIAnalysisError.invalidResult}
                     guard candidate.avatarStyle.map({$0.userImageID==nil && ManualDialogueAvatar.isSelectable($0.artwork)}) ?? true else{throw AIAnalysisError.invalidResult}
-                    if !alreadyCommitted,!rejectedPeople.contains(candidate.id){people.append(.init(id:candidate.id,name:provisionalName(candidate),speakerID:"",aliases:provisionalAliases(candidate)))}
+                    if !rejectedPeople.contains(candidate.id){people.append(.init(id:candidate.id,name:provisionalName(candidate),speakerID:"",aliases:provisionalAliases(candidate)))}
                 }
                 guard people.count<=500 else{throw AIAnalysisError.limit}
             } else if page.dialogue != nil && speakerWasFirst != true {throw AIAnalysisError.invalidResult}
             if let detections=page.existingDetections {
                 let pool=page.extractionVoices ?? []
-                guard (onePageEntry==true || localPendingRunID != nil),phases.extractsPeople,page.newPeople != nil,detections.count<=200,Set(detections.map(\.personID)).count==detections.count,
+                guard (onePageEntry==true),phases.extractsPeople,page.newPeople != nil,detections.count<=200,Set(detections.map(\.personID)).count==detections.count,
                       detections.allSatisfy({row in row.evidence.contains(row.name) && page.source.content.contains(row.evidence) && (row.recommendation.map{pool.contains($0)} ?? true)})
                 else{throw AIAnalysisError.invalidResult}
             }
@@ -953,61 +1028,6 @@ struct AIBatchDraft:Codable {
             guard allQuotes.contains(id),allowed.contains(person),pages.contains(where:{page in page.dialogue != nil && page.source.quotes.contains(where:{$0.id==id && !page.source.protects($0.range)})}) else{throw AIAnalysisError.invalidResult}
         }
     }
-    #if DEBUG
-    // The database remains authoritative. A draft may take a new snapshot
-    // of confirmed people and existing assignments, but not a different body
-    // or detection rule. Finished proposals never trigger another request.
-    func rebasedReview(rule:String,load:(Int)throws->AIAnalysisSnapshot)throws->Self? {
-        guard autoRunID==nil,directRunID==nil,reviewAdoptionID==nil else{return nil}
-        guard rule==ruleIdentity else{throw AIAnalysisError.stale}
-        let sources=try pages.map{try load($0.chapter)}
-        guard let fresh=sources.first else{throw AIAnalysisError.stale}
-        var revised=self,changed=fresh.people != basePeople
-        revised.basePeople=fresh.people
-        let allowed=Set(fresh.people.map(\.id)).union(newPeople.map(\.id))
-        for person in newPeople where !fresh.people.contains(where:{$0.id==person.id}) && ([revised.provisionalName(person)]+revised.provisionalAliases(person)).contains(where:{!AIPersonMatching.exact($0,in:fresh.people).isEmpty}) {
-            if revised.rejectedPeople.insert(person.id).inserted{changed=true}
-        }
-        if let merges=mergedPeople {
-            // Preserve the original draft if a deliberate merge target was
-            // removed. It cannot be safely reassigned to a same-name person.
-            guard merges.values.allSatisfy({allowed.contains($0)}) else{throw AIAnalysisError.stale}
-        }
-        for index in pages.indices {
-            let page=pages[index],current=sources[index]
-            guard current.hash==page.source.hash,current.quotes==page.source.quotes,current.authoredGeneration==page.source.authoredGeneration,current.people==fresh.people else{throw AIAnalysisError.stale}
-            let newSource=try Self.source(current)
-            if newSource != page.source{changed=true}
-            revised.pages[index].source=newSource
-            if var result=page.dialogue {
-                let byID=Dictionary(uniqueKeysWithValues:current.quotes.map{($0.id,$0)})
-                for i in result.quotes.indices {
-                    let quote=result.quotes[i]
-                    let protected=byID[quote.id].map{current.protects($0.range)} ?? true
-                    let override=revised.quoteCorrections?[quote.id]
-                    if protected || [quote.personID,override].compactMap({$0}).contains(where:{!allowed.contains($0)}) {
-                        if quote.personID != nil || override != nil {changed=true}
-                        result.quotes[i] = .init(id:quote.id,personID:nil)
-                        revised.quoteCorrections?.removeValue(forKey:quote.id)
-                        if !protected {revised.rejectedQuotes.insert(quote.id)}
-                    }
-                }
-                revised.pages[index].dialogue=result
-            }
-        }
-        // Reuse pending chunks only if the effective phase input still matches.
-        if let index=revised.pages.indices.last,let stage=revised.pages[index].stage {
-            let current=sources[index]
-            let occupied=(current.localAvatarStyles ?? [])+revised.visibleNewPeople.compactMap{revised.provisionalAvatar($0)}.filter{$0.userImageID==nil}
-            let input=try Self.source(current,people:revised.inferenceDictionary,voiceCandidates:stage.mode == .people ? current.voiceCandidates:[],localAvatarStyles:stage.mode == .people ? occupied:nil,voiceOnlyPersonIDs:stage.mode == .people && revised.onePageEntry==true ? current.voiceOnlyPersonIDs:nil)
-            if try AIAnalysisStageCheckpoint.hash(input,mode:stage.mode,onlyUnassigned:stage.mode == .dialogue) != stage.inputHash {revised.pages[index].stage=nil;changed=true}
-        }
-        guard changed else{return nil}
-        try revised.validateStructure()
-        return revised
-    }
-
-    #endif
     func validateCurrent(rule:String,load:(Int)throws->AIAnalysisSnapshot)throws {
         try validateStructure()
         guard rule==ruleIdentity else{throw AIAnalysisError.stale}
@@ -1052,7 +1072,7 @@ struct AIBatchDraft:Codable {
             let reviewAdoptionID:String?
         }
     }
-    func loadActive(_ novel:String,allowPending:Bool)throws->AIBatchDraft? {
+    func loadActive(_ novel:String)throws->AIBatchDraft? {
         let file=url(novel)
         guard FileManager.default.fileExists(atPath:file.path) else{return nil}
         guard (try file.resourceValues(forKeys:[.fileSizeKey]).fileSize ?? Int.max)<=20_000_000 else{throw AIAnalysisError.limit}
@@ -1061,9 +1081,7 @@ struct AIBatchDraft:Codable {
         // uncommitted files remain inert and can be replaced by the next run.
         guard let probe=try? JSONDecoder().decode(ActiveHeader.self,from:data) else{return nil}
         guard probe.format==2,probe.header.autoRunID==nil,probe.header.reviewAdoptionID==nil else{return nil}
-        let isDirect=probe.header.directRunID != nil && probe.header.localPendingRunID==nil
-        let isPending=allowPending && probe.header.localPendingRunID != nil && probe.header.directRunID==nil
-        guard isDirect || isPending else{return nil}
+        guard probe.header.directRunID != nil, probe.header.localPendingRunID==nil else{return nil}
         return try decode(novel,data:data)
     }
     // The manifest owns the base dictionary; each page owns its body exactly
@@ -1071,12 +1089,12 @@ struct AIBatchDraft:Codable {
     private struct StoredPage:Codable {
         let chapter:Int,content:String,hash:String,ranges:[NSRange],protectedRanges:Set<NSRange>,existingSpeakers:[NSRange:AIReviewSpeaker]
         let authoredGeneration: UUID?
-        let newPeople:[AIBatchPerson]?,dialogue:AIAnalysisResult?,extractionVoices:[SpeakerAICandidate]?,stage:AIAnalysisStageCheckpoint?,existingDetections:[AIBatchExistingDetection]?
-        init(_ page:AIBatchPage){chapter=page.chapter;content=page.source.content;hash=page.source.hash;ranges=page.source.quotes.map(\.range);protectedRanges=page.source.protectedRanges;existingSpeakers=page.source.existingSpeakers;authoredGeneration=page.source.authoredGeneration;newPeople=page.newPeople;dialogue=page.dialogue;extractionVoices=page.extractionVoices;stage=page.stage;existingDetections=page.existingDetections}
+        let newPeople:[AIBatchPerson]?,dialogue:AIAnalysisResult?,extractionVoices:[SpeakerAICandidate]?,stage:AIAnalysisStageCheckpoint?,existingDetections:[AIBatchExistingDetection]?,aliasSuggestions:[AIAliasSuggestion]?,skippedPeopleExtraction:Bool?
+        init(_ page:AIBatchPage){chapter=page.chapter;content=page.source.content;hash=page.source.hash;ranges=page.source.quotes.map(\.range);protectedRanges=page.source.protectedRanges;existingSpeakers=page.source.existingSpeakers;authoredGeneration=page.source.authoredGeneration;newPeople=page.newPeople;dialogue=page.dialogue;extractionVoices=page.extractionVoices;stage=page.stage;existingDetections=page.existingDetections;aliasSuggestions=page.aliasSuggestions;skippedPeopleExtraction=page.skippedPeopleExtraction}
         func restore(novel:String,people:[AIAnalysisPerson])throws->AIBatchPage {
             let source=try AIAnalysisSnapshot(novelID:novel,chapter:chapter,content:content,people:people,ranges:ranges,protectedRanges:protectedRanges,existingSpeakers:existingSpeakers,authoredGeneration:authoredGeneration)
             guard source.hash==hash else{throw AIAnalysisError.invalidResult}
-            return .init(source:source,newPeople:newPeople,dialogue:dialogue,extractionVoices:extractionVoices,stage:stage,existingDetections:existingDetections)
+            return .init(source:source,newPeople:newPeople,dialogue:dialogue,extractionVoices:extractionVoices,stage:stage,existingDetections:existingDetections,aliasSuggestions:aliasSuggestions,skippedPeopleExtraction:skippedPeopleExtraction)
         }
     }
     private struct Cached {let pages:[AIBatchPage],refs:[String],sizes:[Int]}
@@ -1155,13 +1173,11 @@ struct AIBatchDraft:Codable {
 
 @MainActor enum AIBatchRunner {
     static func run(_ initial:AIBatchDraft,load:(Int)throws->AIAnalysisSnapshot,rule:()throws->String,
-                    client:AITextCompleting,context:Int,failureLog:AIResponseLogStore?=nil,phaseAlreadySaved:(AIAnalysisSnapshot,AIAnalysisMode)throws->Bool={_,_ in false},checkpoint:@escaping(AIBatchDraft)throws->Void,
+                    client:AITextCompleting,context:Int,failureLog:AIResponseLogStore?=nil,phaseAlreadySaved:(AIAnalysisSnapshot,AIAnalysisMode)throws->Bool={_,_ in false},didProcessPhase:(Int,AIAnalysisMode)->Void={_,_ in},checkpoint:@escaping(AIBatchDraft)throws->Void,
                     progress:(Int,AIAnalysisMode)->Void)async throws->AIBatchDraft {
         var draft=initial
-        guard draft.reviewAdoptionID == nil else{throw AIAnalysisError.stale}
         try draft.validateCurrent(rule:rule(),load:load)
         try draft.validateSpeakerOnlyCast()
-        guard draft.autoRunID == nil else{throw AIAnalysisError.stale}
         while !draft.complete {
             try Task.checkCancellation()
             if let last=draft.pages.last,draft.isComplete(last) {
@@ -1176,6 +1192,7 @@ struct AIBatchDraft:Codable {
             try draft.validatePage(page,rule:rule(),current:load(page.chapter))
             if try page.newPeople==nil && (!draft.phases.extractsPeople || phaseAlreadySaved(page.source,.people)) {
                 draft.pages[index].newPeople=[];draft.pages[index].stage=nil
+                if draft.phases.extractsPeople {draft.pages[index].skippedPeopleExtraction=true}
                 try checkpoint(draft)
             } else if page.newPeople==nil {
                 progress(page.chapter,.people)
@@ -1192,7 +1209,7 @@ struct AIBatchDraft:Codable {
                     // No automatic alias merging or existing voice mutation.
                     let matches=AIPersonMatching.exact(name,in:dictionary)
                     if !matches.isEmpty {
-                        if (draft.onePageEntry==true || draft.localPendingRunID != nil),let exact=matches.first,!existing.contains(where:{$0.personID==exact.id}) {
+                        if (draft.onePageEntry==true),let exact=matches.first,!existing.contains(where:{$0.personID==exact.id}) {
                             let recommendation=draft.onePageEntry==true && matches.count==1 && fresh.voiceOnlyPersonIDs?.contains(exact.id)==true ? candidate.selectedVoice:nil
                             existing.append(.init(personID:exact.id,name:name,evidence:candidate.evidence,recommendation:recommendation,reason:candidate.voiceReason))
                         }
@@ -1201,21 +1218,26 @@ struct AIBatchDraft:Codable {
                     let person=AIBatchPerson(id:UUID().uuidString,name:name,evidence:candidate.evidence,recommendedVoice:candidate.selectedVoice,voiceReason:candidate.voiceReason,avatarStyle:candidate.avatarStyle)
                     people.append(person);dictionary.append(person.dictionaryEntry)
                 }
-                draft.pages[index].newPeople=people;draft.pages[index].existingDetections=draft.onePageEntry==true || draft.localPendingRunID != nil ? existing:nil;draft.pages[index].extractionVoices=pool;draft.pages[index].stage=nil;try checkpoint(draft)
+                draft.pages[index].newPeople=people;draft.pages[index].aliasSuggestions=result.aliasSuggestions;draft.pages[index].existingDetections=draft.onePageEntry==true ? existing:nil;draft.pages[index].extractionVoices=pool;draft.pages[index].stage=nil;try checkpoint(draft)
+                if page.stage?.pending.isEmpty != true {didProcessPhase(page.chapter,.people)}
             }
             guard draft.phases.infersSpeakers,draft.pages[index].dialogue==nil else {continue}
             try Task.checkCancellation();try draft.validatePage(page,rule:rule(),current:load(page.chapter))
             progress(page.chapter,.dialogue)
             let snapshot=try AIBatchDraft.source(page.source,people:draft.inferenceDictionary)
-            if try phaseAlreadySaved(snapshot,.dialogue) || snapshot.quotes.allSatisfy({snapshot.protects($0.range)}) {
+            let dialogueStage=draft.pages[index].stage
+            let needsDialogue=try !phaseAlreadySaved(snapshot,.dialogue) && !snapshot.quotes.allSatisfy{snapshot.protects($0.range)}
+            if !needsDialogue {
                 draft.pages[index].dialogue = .init(quotes:snapshot.quotes.map{.init(id:$0.id,personID:nil)})
             } else {
                 let result=try await AIAnalysisRunner.run(snapshot:snapshot,mode:.dialogue,context:context,client:client,onlyUnassigned:true,failureLog:failureLog,resume:draft.pages[index].stage,checkpoint:{state in draft.pages[index].stage=state;try checkpoint(draft)}){_,_ in}
                 try Task.checkCancellation();try draft.validatePage(page,rule:rule(),current:load(page.chapter))
                 draft.pages[index].dialogue=result
+                draft.lastProcessedDialogueChapter=page.chapter
             }
             draft.pages[index].stage=nil
             try checkpoint(draft)
+            if needsDialogue,dialogueStage?.pending.isEmpty != true {didProcessPhase(page.chapter,.dialogue)}
         }
         try draft.validateCurrent(rule:rule(),load:load)
         return draft

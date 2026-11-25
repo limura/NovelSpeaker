@@ -376,7 +376,6 @@
 		C0DE26100000000000000012 /* CloudDataRemovalTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C0DE26100000000000000002 /* CloudDataRemovalTest.swift */; };
 		C0DE27000000000000000001 /* IrodoriBotchan.txt in Resources */ = {isa = PBXBuildFile; fileRef = C0DE27000000000000000002 /* IrodoriBotchan.txt */; };
 		C16A18546EC34F83BD2D2577 /* AIAnalysisRealmStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B490210B989448293E09B39 /* AIAnalysisRealmStore.swift */; };
-		59F59DE1630348A6B4106B61 /* AIReviewCloudBoundary.swift in Sources */ = {isa = PBXBuildFile; fileRef = 59F59DE1630348A6B4106B62 /* AIReviewCloudBoundary.swift */; };
 		C2A2E6FEDE90E092AEFFFD65 /* VoicevoxPrefetchTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 062FAB1C5C7A8DFB5D0EC781 /* VoicevoxPrefetchTest.swift */; };
 		C721438F06D72D9619D56F87 /* SpeakerAIProfiles.swift in Sources */ = {isa = PBXBuildFile; fileRef = 10DE8BC5979FAFD84A27A9C2 /* SpeakerAIProfiles.swift */; };
 		C875C16EF28FF3982772157B /* ReadingPositionBreadcrumb.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9EBC32A63BC1FD853CFE592 /* ReadingPositionBreadcrumb.swift */; };
@@ -862,7 +861,6 @@
 		708192A3B4C5D6E7F8091223 /* VoicevoxUserDictionaryTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxUserDictionaryTest.swift; sourceTree = "<group>"; };
 		775BA8A5AE2172334B5E5985 /* SpeakerAIProfileTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SpeakerAIProfileTests.swift; sourceTree = "<group>"; };
 		7B490210B989448293E09B39 /* AIAnalysisRealmStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAnalysisRealmStore.swift; sourceTree = "<group>"; };
-		59F59DE1630348A6B4106B62 /* AIReviewCloudBoundary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIReviewCloudBoundary.swift; sourceTree = "<group>"; };
 		7BB43007BECF1CD28FDC0B33 /* ReadingPositionBreadcrumbTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = ReadingPositionBreadcrumbTest.swift; sourceTree = "<group>"; };
 		7C2C22F762924A86BFF2B2F2 /* VoicevoxReadingReconcileTool.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxReadingReconcileTool.swift; sourceTree = "<group>"; };
 		7C3B897863C317CAD1EB1D50 /* StoryTextClassifierBenchmarkTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = StoryTextClassifierBenchmarkTest.swift; sourceTree = "<group>"; };
@@ -1459,7 +1457,6 @@
 				D1C026000000000000000001 /* IrodoriRemoteVoiceCatalog.swift */,
 				4CB2A74638324BCFB56730D8 /* AIAnalysisView.swift */,
 				7B490210B989448293E09B39 /* AIAnalysisRealmStore.swift */,
-				59F59DE1630348A6B4106B62 /* AIReviewCloudBoundary.swift */,
 				A2A410AAC3594280B0656FC0 /* AICompatibleConnection.swift */,
 				62711CF1087641E3AEE1724C /* AIAnalysisEngine.swift */,
 				FA1EE513A4994137A1B9CF57 /* AIConnectionSettingsView.swift */,
@@ -2440,7 +2437,6 @@
 				D1C026000000000000000002 /* IrodoriRemoteVoiceCatalog.swift in Sources */,
 				5BB74C1257CC4507BF4C8573 /* AIAnalysisView.swift in Sources */,
 				C16A18546EC34F83BD2D2577 /* AIAnalysisRealmStore.swift in Sources */,
-				59F59DE1630348A6B4106B61 /* AIReviewCloudBoundary.swift in Sources */,
 				881474B6B20C480CA78EB463 /* AICompatibleConnection.swift in Sources */,
 				4CF2FA0F5C4845DA8756BD1D /* AIAnalysisEngine.swift in Sources */,
 				31F3E2183F94401DBC80B3B7 /* AIConnectionSettingsView.swift in Sources */,

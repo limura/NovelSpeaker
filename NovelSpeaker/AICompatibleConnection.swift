@@ -159,29 +159,38 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
         guard try store.record(id).analysisIdentity==row.analysisIdentity else{throw AIAnalysisError.stale}
         row.runtimeCapacity=capacity;try store.update(row);return row.effectiveCapacity()
     }
-    func complete(_ id:UUID,prompt:AIAnalysisPrompt,timeout:TimeInterval?=nil)async throws->String {
+    func complete(_ id:UUID,prompt:AIAnalysisPrompt,timeout:TimeInterval?=nil,
+                  onDiagnostic:((String)->Void)?=nil, diagnostics:AIResponseLogStore?=nil)async throws->String {
         let ticket=try start(id);defer{if generation==ticket{busyID=nil}}
         let row=try store.record(id)
         guard !row.modelID.isEmpty,row.models.contains(where:{$0.id==row.modelID}) else{throw AIAnalysisError.noModel}
         let body:[String:Any]=["model":row.modelID,"messages":[["role":"system","content":prompt.system],["role":"user","content":prompt.user]],"max_tokens":prompt.outputBudget,"stream":false]
         var inference=try request(id,path:"chat/completions",body:body)
         inference.timeoutInterval=timeout ?? row.inferenceTimeoutSeconds
-        let previousLogAttempts=AIResponseLogStore.shared.recordAttempts(connectionID:row.id.uuidString)
+        let logStore=diagnostics ?? AIResponseLogStore.shared
+        var attemptedDiagnostic=false
+        // Track only this request, not the most recent log of a connection.
+        func record(_ reason:String,_ response:String,sourceHash:String="",details:[String:String]?=nil) {
+            attemptedDiagnostic=true
+            if let id=logStore.record(model:row.modelID,reason:reason,response:response,sourceHash:sourceHash,connectionID:row.id.uuidString,details:details) {
+                onDiagnostic?(id)
+            }
+        }
         var receivedResponse="",receivedBytes=0
         do {
         let (data,status)=try await http.send(inference);receivedBytes=data.count;receivedResponse=AIResponseLogStore.visibleReply(data);try check(ticket);try Self.checkHTTP(data,status:status)
         guard let d=try JSONSerialization.jsonObject(with:data) as? [String:Any],d["model"] as? String==row.modelID else{throw AIAnalysisError.modelMismatch}
         if let choices=d["choices"] as? [[String:Any]],choices.count==1 {
             let message=choices[0]["message"] as? [String:Any] ?? [:]
-            if let refusal=message["refusal"] as? String,!refusal.isEmpty{AIResponseLogStore.shared.record(model:row.modelID,reason:"refusal",response:refusal,connectionID:row.id.uuidString);throw AIAnalysisError.refusal}
-            if choices[0]["finish_reason"] as? String=="length"{AIResponseLogStore.shared.record(model:row.modelID,reason:"output-limit",response:message["content"] as? String ?? "",connectionID:row.id.uuidString);throw AIAnalysisError.outputLimit}
+            if let refusal=message["refusal"] as? String,!refusal.isEmpty{record("refusal",refusal);throw AIAnalysisError.refusal}
+            if choices[0]["finish_reason"] as? String=="length"{record("output-limit",message["content"] as? String ?? "");throw AIAnalysisError.outputLimit}
         }
         guard let choices=d["choices"] as? [[String:Any]],choices.count==1,choices[0]["finish_reason"] as? String=="stop",
               let message=choices[0]["message"] as? [String:Any],let text=message["content"] as? String,!text.isEmpty,text.utf8.count<=200_000 else{throw AIAnalysisError.incomplete}
         guard try store.record(id).analysisIdentity==row.analysisIdentity else{throw AIAnalysisError.stale};return text
         } catch {
-            if !(error is CancellationError), AIResponseLogStore.shared.recordAttempts(connectionID:row.id.uuidString)==previousLogAttempts {
-                AIResponseLogStore.shared.record(model:row.modelID,reason:AIResponseLogStore.failureReason(error),response:receivedResponse,connectionID:row.id.uuidString,details:["receivedBytes":String(receivedBytes)])
+            if !(error is CancellationError), !attemptedDiagnostic {
+                record(AIResponseLogStore.failureReason(error),receivedResponse,details:["receivedBytes":String(receivedBytes)])
             }
             throw error
         }
@@ -210,10 +219,20 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
     func complete(_ prompt:AIAnalysisPrompt)async throws->String {
         let row=try store.record(id);guard row.analysisIdentity==identity else{throw AIAnalysisError.stale}
         let value:String
-        switch row.provider {
-        case .privateCloudCompute:value=try await AIPCCConnection.complete(prompt,timeout:timeout,connectionID:id.uuidString)
-        case .chatGPT:value=try await chatGPT.complete(id,prompt:prompt,timeout:timeout)
-        case .openAICompatible:value=try await compatible.complete(id,prompt:prompt,timeout:timeout)
+        var diagnosticID:String?
+        do {
+            switch row.provider {
+            case .privateCloudCompute:value=try await AIPCCConnection.complete(prompt,timeout:timeout,connectionID:id.uuidString)
+            case .chatGPT:value=try await chatGPT.complete(id,prompt:prompt,timeout:timeout,onDiagnostic:{diagnosticID=$0})
+            case .openAICompatible:value=try await compatible.complete(id,prompt:prompt,timeout:timeout,onDiagnostic:{diagnosticID=$0})
+            }
+        } catch {
+            // Context-limit responses must still reach the runner's chunk splitter.
+            guard let diagnosticID,!(error is CancellationError),
+                  (error as? AIAnalysisError) != .contextLimit else {throw error}
+            let context=error as? AIAnalysisFailureContext
+            throw AIAnalysisFailureContext(underlying:context?.underlying ?? error,
+                                           resetDate:context?.resetDate,diagnosticLogID:diagnosticID)
         }
         guard try store.record(id).analysisIdentity==identity else{throw AIAnalysisError.stale};return value
     }

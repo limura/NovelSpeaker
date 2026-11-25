@@ -357,7 +357,7 @@ extension ManualDialogueUITests {
         app.buttons["ManualDialogueClearSelection"].tap(); quote(app,1).tap()
         app.buttons["ManualDialogueAssign"].tap(); app.buttons["解除（未割り当てに戻す）"].tap()
         let mixed = try feedbackGeometry(app), mixedCards = try XCTUnwrap(mixed["gutterLines"] as? [[String]])
-        XCTAssertTrue(mixedCards.flatMap{$0}.contains{$0.contains("エリザベート")}); XCTAssertTrue(mixedCards.flatMap{$0}.contains{$0.contains("#2 未割当")})
+        XCTAssertTrue(mixedCards.flatMap{$0}.contains{$0.contains("エリザベート")}); XCTAssertTrue(mixedCards.flatMap{$0}.contains{$0.contains("#2 未割り当て")})
         XCTAssertEqual(mixed["prepareCount"] as? Int, 1)
         XCTAssertEqual(app.textViews["ManualDialogueDocument"].value as? String, raw)
         XCTAssertEqual(mixed["storedReaderBackground"] as? String, "0.0000/0.0000/0.0000")
@@ -5012,6 +5012,18 @@ extension IntegratedDialogueUITests {
         XCTAssertTrue(increment.isHittable); increment.tap(); if increment.isEnabled {increment.tap()}
     }
 
+    private func dismissAICompletion(_ app:XCUIApplication,people:Int?=nil,dialogue:Int?=nil) {
+        let alert=app.alerts["AIによる推測が終わりました"]
+        XCTAssertTrue(alert.waitForExistence(timeout:25),app.debugDescription)
+        var expected=["AI推測に使われたページ","経過時間："]
+        if let people {expected.append("人物抽出：\(people)ページ分")}
+        if let dialogue {expected.append("セリフ割り当て：\(dialogue)ページ分")}
+        for part in expected {
+            XCTAssertTrue(alert.staticTexts.containing(NSPredicate(format:"label CONTAINS %@",part)).firstMatch.exists,part)
+        }
+        alert.buttons["OK"].tap()
+        XCTAssertTrue(alert.waitForNonExistence(timeout:8))
+    }
     private func chooseUnifiedPhase(_ app:XCUIApplication,_ title:String) {
         let phases=app.buttons["AIBatchPhases"]
         XCTAssertTrue(phases.waitForExistence(timeout:8));phases.tap()
@@ -5020,6 +5032,104 @@ extension IntegratedDialogueUITests {
 
 
 
+
+    func testBatchPageSlidersKeepRangeAndNumericControlsInSync() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion",
+            "-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueBatchLargeRangeFixture",
+            "-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25));ai.tap()
+        let firstSlider=app.sliders["AIBatchFirstSlider"]
+        let lastSlider=app.sliders["AIBatchLastSlider"]
+        let first=app.textFields["AIBatchFirstInput"], last=app.textFields["AIBatchLastInput"]
+        for _ in 0..<6 where !firstSlider.isHittable {app.swipeUp()}
+        XCTAssertTrue(firstSlider.isHittable)
+        firstSlider.adjust(toNormalizedSliderPosition:0.5)
+        let middle=Int(first.value as? String ?? "") ?? 0
+        XCTAssertGreaterThan(middle,1)
+        XCTAssertLessThan(middle,102)
+        XCTAssertEqual(last.value as? String,String(middle))
+        for _ in 0..<6 where !lastSlider.isHittable {app.swipeUp()}
+        XCTAssertTrue(lastSlider.isHittable)
+        lastSlider.adjust(toNormalizedSliderPosition:1)
+        XCTAssertEqual(last.value as? String,"102")
+        let minus=app.steppers["AIBatchLastPage"].buttons.element(boundBy:0)
+        XCTAssertTrue(minus.isHittable);minus.tap()
+        XCTAssertEqual(last.value as? String,"101")
+        XCTAssertEqual(first.value as? String,String(middle))
+        XCTAssertFalse(app.staticTexts["AIBatchInvalidRange"].exists)
+    }
+
+    func testLargeTextBatchConsentKeepsCancelReachable() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion",
+            "-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueBatchLargeRangeFixture",
+            "-AppleLanguages","(ja)","-AppleLocale","ja_JP",
+            "-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25));ai.tap()
+        let full=app.buttons["AIBatchMaximumRange"]
+        for _ in 0..<10 where !full.isHittable {app.swipeUp()}
+        XCTAssertTrue(full.isHittable,app.debugDescription);full.tap()
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<10 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable,app.debugDescription);start.tap()
+        let scroll=app.scrollViews["AIBatchLongConsentScroll"]
+        let cancel=app.buttons["AIBatchLongConsentCancel"]
+        let send=app.buttons["AIBatchLongConsentSend"]
+        XCTAssertTrue(cancel.waitForExistence(timeout:20),app.debugDescription)
+        XCTAssertTrue(scroll.exists)
+        XCTAssertTrue(cancel.isHittable,app.debugDescription)
+        XCTAssertTrue(send.isHittable,app.debugDescription)
+        let originalCancelFrame=cancel.frame
+        print("CONSENT_AX_MAX fixedCancelFrame=\(originalCancelFrame) sendFrame=\(send.frame)")
+        let screenshot=XCTAttachment(screenshot:app.screenshot())
+        screenshot.name="Batch warning on iPhone SE at maximum accessibility text size"
+        screenshot.lifetime = .keepAlways
+        add(screenshot)
+        for _ in 0..<3 {scroll.swipeUp()}
+        let afterScroll=XCTAttachment(screenshot:app.screenshot())
+        afterScroll.name="Batch warning after scrolling while actions stay fixed"
+        afterScroll.lifetime = .keepAlways
+        add(afterScroll)
+        XCTAssertTrue(cancel.isHittable,app.debugDescription)
+        XCTAssertEqual(cancel.frame.minY,originalCancelFrame.minY,accuracy:1)
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout:5))
+        XCTAssertTrue(start.isEnabled)
+        XCTAssertFalse(app.staticTexts["AIBatchProgress"].exists)
+        XCTAssertFalse(app.buttons["AIAnalysisCancel"].exists)
+    }
+
+    func testLargeBatchWarningSendsWhenExplicitlyApproved() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion",
+            "-ManualDialogueBatchFixture","-ManualDialogueBatchLargeRangeFixture","-AIAnalysisTestingSlow",
+            "-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25));ai.tap()
+        let full=app.buttons["AIBatchMaximumRange"]
+        for _ in 0..<7 where !full.isHittable {app.swipeUp()}
+        XCTAssertTrue(full.isHittable);full.tap()
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable);start.tap()
+        let send=app.buttons["AIBatchLongConsentSend"],stop=app.buttons["AIAnalysisCancel"]
+        XCTAssertTrue(send.waitForExistence(timeout:15),app.debugDescription)
+        XCTAssertFalse(stop.exists)
+        send.tap()
+        XCTAssertTrue(stop.waitForExistence(timeout:15),app.debugDescription)
+        XCTAssertFalse(send.exists)
+        stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout:10))
+    }
 
     func testBatchFullRangeToggleAndLargeConsentCancel() throws {
         continueAfterFailure=false
@@ -5036,11 +5146,17 @@ extension IntegratedDialogueUITests {
         let start=app.buttons["AIBatchStart"]
         for _ in 0..<6 where !start.isHittable {app.swipeUp()}
         start.tap()
-        let cancel=app.alerts.buttons["キャンセル"]
-        XCTAssertTrue(cancel.waitForExistence(timeout:12))
-        let warning=app.alerts.staticTexts.containing(NSPredicate(format:"label CONTAINS %@ AND label CONTAINS %@ AND label CONTAINS %@","10ページを超える","後のページに波及","利用枠も相応に消費")).firstMatch
-        XCTAssertTrue(warning.exists)
-        XCTAssertTrue(app.alerts.buttons["送信して推測する"].exists)
+        let cancel=app.buttons["AIBatchLongConsentCancel"]
+        XCTAssertTrue(cancel.waitForExistence(timeout:20))
+        let warning=app.staticTexts["AIBatchLongWarning"]
+        XCTAssertTrue(warning.exists,app.debugDescription)
+        XCTAssertTrue(warning.label.contains("10ページを超える"))
+        XCTAssertTrue(warning.label.contains("後のページに波及"))
+        XCTAssertTrue(warning.label.contains("利用枠も相応に消費"))
+        let sentPages=app.staticTexts["AIBatchLongConsentDetails"]
+        XCTAssertTrue(sentPages.label.contains("AI推測に使われるページ"))
+        XCTAssertTrue(sentPages.label.contains("人物抽出：102ページ分"))
+        XCTAssertTrue(app.buttons["AIBatchLongConsentSend"].exists)
         cancel.tap()
         XCTAssertTrue(start.isEnabled)
         XCTAssertFalse(app.staticTexts["AIBatchProgress"].exists)
@@ -5072,11 +5188,250 @@ extension IntegratedDialogueUITests {
         XCTAssertTrue(send.waitForExistence(timeout:10))
         XCTAssertFalse(warning.exists)
         send.tap()
-        XCTAssertTrue(app.staticTexts["AIの推測結果を反映しました。"].waitForExistence(timeout:30))
+        dismissAICompletion(app)
+        XCTAssertTrue(app.buttons["ManualDialogueAI"].waitForExistence(timeout:30))
+        XCTAssertTrue(app.buttons["ManualDialogueCandidate-0"].exists)
+        XCTAssertFalse(start.exists)
         XCTAssertFalse(app.buttons["AIBatchApply"].exists)
         XCTAssertFalse(app.buttons["AIBatchUndoAuto"].exists)
     }
 
+
+    func testBatchExactDiagnosticAndSuccessfulResumeReturnToEditor() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueBatchFailOnce","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let editor=app.buttons["ManualDialogueAI"],start=app.buttons["AIBatchStart"]
+        XCTAssertTrue(editor.waitForExistence(timeout:30));editor.tap()
+        func submit() {
+            for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+            XCTAssertTrue(start.isHittable,app.debugDescription);start.tap()
+            let send=app.alerts.buttons["送信して推測する"]
+            XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
+        }
+        submit()
+        let diagnostic=app.buttons["AIBatchFailureDiagnostics"]
+        for _ in 0..<7 where !diagnostic.isHittable {app.swipeUp()}
+        XCTAssertTrue(diagnostic.waitForExistence(timeout:12),app.debugDescription)
+        XCTAssertFalse(editor.isHittable)
+        diagnostic.tap()
+        let diagnosticText=app.staticTexts.matching(NSPredicate(format:"label CONTAINS %@","json-syntax")).firstMatch
+        XCTAssertTrue(diagnosticText.waitForExistence(timeout:10),app.debugDescription)
+        XCTAssertTrue(app.buttons["AIResponseLogCopy"].exists)
+        // Saving full AI response bodies is deliberately disabled for this connection.
+        XCTAssertFalse(app.staticTexts["AIAnalysisFailureLogUnavailable"].exists)
+        app.navigationBars.buttons["BackButton"].tap()
+        submit()
+        XCTAssertTrue(editor.waitForExistence(timeout:30),app.debugDescription)
+        dismissAICompletion(app,people:1,dialogue:1)
+        XCTAssertTrue(app.buttons["ManualDialogueCandidate-0"].label.contains("Synthetic A"))
+        XCTAssertFalse(start.exists)
+    }
+
+    func testOrdinaryPeopleAIShowsGroundedAliasAndOpensNameEditorWithoutAutoMerge() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueAliasSuggestionFixture","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let entry=app.buttons["ManualDialoguePeople"],ai=app.buttons["ManualPeopleAI"]
+        XCTAssertTrue(entry.waitForExistence(timeout:30));entry.tap()
+        XCTAssertTrue(ai.waitForExistence(timeout:8));ai.tap()
+        chooseUnifiedPhase(app,"人物抽出だけ")
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable);start.tap()
+        let send=app.alerts.buttons["送信して推測する"]
+        XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
+        XCTAssertTrue(ai.waitForExistence(timeout:30))
+        dismissAICompletion(app,people:1,dialogue:0)
+        let row=app.cells["ManualPeopleAliasSuggestion-0"]
+        for _ in 0..<5 where !row.isHittable {app.swipeUp()}
+        XCTAssertTrue(row.waitForExistence(timeout:12),app.debugDescription);row.tap()
+        let review=app.alerts.firstMatch
+        XCTAssertTrue(review.staticTexts.containing(NSPredicate(format:"label CONTAINS %@","Synthetic Aはエーさんと呼ばれていた。")).firstMatch.exists)
+        review.buttons["名前・別名の編集で確認"].tap()
+        let alias=app.textViews["ManualCharacterAliases"]
+        XCTAssertTrue(alias.waitForExistence(timeout:8))
+        XCTAssertEqual(alias.value as? String,"エーさん")
+    }
+
+    func testPostAnalysisAudioReportsActualVoicevoxOutcomeInOrdinaryFlow() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion",
+            "-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialoguePostAIAudioFixture",
+            "-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        // The app deliberately does not bundle VVMs. Default coverage uses a
+        // nonexistent style. A dedicated offline simulator may seed test 0.vvm
+        // and set this runner environment key to additionally verify real WAVs.
+        let localModel=ProcessInfo.processInfo.environment["KOTO_POST_AI_USE_LOCAL_TEST_VVM"]=="1"
+        if !localModel {app.launchArguments.append("-ManualDialoguePostAIMissingModelFixture")}
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25));ai.tap()
+        chooseUnifiedPhase(app,"セリフ割り当てだけ")
+        let option=app.switches["AIBatchPrepareAudio"]
+        for _ in 0..<7 where !option.isHittable {app.swipeUp()}
+        XCTAssertTrue(option.isHittable);option.coordinate(withNormalizedOffset:CGVector(dx:0.91,dy:0.5)).tap()
+        XCTAssertEqual(option.value as? String,"1")
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable);start.tap()
+        let send=app.alerts.buttons["送信して推測する"]
+        XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
+        let analysisSummary=app.alerts["AIによる推測が終わりました"]
+        let progress=app.alerts["事前生成音声を作成中……"]
+        let complete=app.alerts[localModel ? "事前生成音声の作成が完了しました" : "事前生成音声を作成できませんでした"]
+        let firstNotice=app.alerts.matching(NSPredicate(format:"label IN %@", ["AIによる推測が終わりました",
+            "事前生成音声を作成中……",localModel ? "事前生成音声の作成が完了しました" : "事前生成音声を作成できませんでした"])).firstMatch
+        XCTAssertTrue(firstNotice.waitForExistence(timeout:25),app.debugDescription)
+        XCTAssertFalse(analysisSummary.exists,"An opted-in run with a target goes straight to the audio notice.")
+        if progress.exists {
+            XCTAssertEqual(progress.buttons.count,1)
+            XCTAssertTrue(progress.staticTexts.matching(NSPredicate(format:"label MATCHES %@", #"1/1ページ目 (100|[0-9]{1,2})%"#)).firstMatch.exists)
+            progress.buttons["OK"].tap()
+        }
+        XCTAssertTrue(complete.waitForExistence(timeout:localModel ? 60 : 12),app.debugDescription)
+        let expected=localModel ? "1ページ目まで、対象の音声を作成しました。" : "VOICEVOX音声モデルが入っていない"
+        XCTAssertTrue(complete.staticTexts.containing(NSPredicate(format:"label CONTAINS %@",expected)).firstMatch.exists)
+        complete.buttons["OK"].tap()
+    }
+
+    func testPostAnalysisAudioOptionDefaultsOffAndHidesForPeopleOnly() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion",
+            "-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25));ai.tap()
+        let option=app.switches["AIBatchPrepareAudio"]
+        for _ in 0..<7 where !option.exists {app.swipeUp()}
+        XCTAssertTrue(option.exists,app.debugDescription)
+        XCTAssertEqual(option.value as? String,"0")
+        for _ in 0..<5 where !option.isHittable {app.swipeUp()}
+        XCTAssertTrue(option.isHittable);option.coordinate(withNormalizedOffset:CGVector(dx:0.91,dy:0.5)).tap()
+        XCTAssertEqual(option.value as? String,"1")
+        app.navigationBars.buttons.element(boundBy:0).tap()
+        XCTAssertTrue(ai.waitForExistence(timeout:10));ai.tap()
+        for _ in 0..<7 where !option.exists {app.swipeUp()}
+        XCTAssertEqual(option.value as? String,"1")
+        let phases=app.buttons["AIBatchPhases"]
+        for _ in 0..<7 where !phases.isHittable {app.swipeDown()}
+        chooseUnifiedPhase(app,"人物抽出だけ")
+        XCTAssertFalse(option.exists)
+    }
+
+    func testSuccessfulCharacterBatchReturnsToCharactersScreen() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let peopleEntry=app.buttons["ManualDialoguePeople"], peopleAI=app.buttons["ManualPeopleAI"]
+        XCTAssertTrue(peopleEntry.waitForExistence(timeout:30));peopleEntry.tap()
+        XCTAssertTrue(peopleAI.waitForExistence(timeout:8));peopleAI.tap()
+        chooseUnifiedPhase(app,"人物抽出だけ")
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable);start.tap()
+        let send=app.alerts.buttons["送信して推測する"]
+        XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
+        XCTAssertTrue(peopleAI.waitForExistence(timeout:30),app.debugDescription)
+        dismissAICompletion(app,people:1,dialogue:0)
+        let people=app.tables["ManualDialoguePeople"]
+        let newPerson=people.cells.containing(.staticText,identifier:"次郎").firstMatch
+        let existingPerson=people.cells.containing(.staticText,identifier:"Synthetic A").firstMatch
+        let badge=NSPredicate(format:"label BEGINSWITH %@","AIによる推測")
+        XCTAssertTrue(newPerson.staticTexts.matching(badge).firstMatch.exists)
+        XCTAssertTrue(existingPerson.exists)
+        XCTAssertFalse(existingPerson.staticTexts.matching(badge).firstMatch.exists)
+        XCTAssertFalse(start.exists)
+    }
+
+    func testCompletedAIReviewAcceptsPageAndRejectsRangeWithoutChangingManualAssignment() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueAIReviewFixture","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"], review=app.buttons["ManualDialogueAIReview"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25))
+        XCTAssertTrue(review.waitForExistence(timeout:10))
+        XCTAssertFalse(review.isEnabled)
+        ai.tap()
+        let full=app.buttons["AIBatchMaximumRange"]
+        for _ in 0..<7 where !full.isHittable {app.swipeUp()}
+        XCTAssertTrue(full.isHittable);full.tap()
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable);start.tap()
+        let send=app.alerts.buttons["送信して推測する"]
+        XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
+        XCTAssertTrue(review.waitForExistence(timeout:30))
+        dismissAICompletion(app)
+        let enabled=NSPredicate(format:"enabled == true")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:enabled,object:review)],timeout:8),.completed)
+        let first=app.buttons["ManualDialogueCandidate-0"], manual=app.buttons["ManualDialogueCandidate-2"]
+        XCTAssertTrue(first.waitForExistence(timeout:10));XCTAssertTrue(first.label.contains("AIによる推測"),first.label)
+        XCTAssertTrue(manual.label.contains("通常会話音声"),manual.label)
+        review.tap()
+        let pending=app.staticTexts["ManualDialogueAIReviewPendingPages"]
+        XCTAssertTrue(pending.waitForExistence(timeout:8))
+        XCTAssertEqual(pending.label,"1–2")
+        let startPage=app.textFields["ManualDialogueAIReviewFirst"]
+        XCTAssertEqual(startPage.value as? String,"1")
+        XCTAssertTrue(app.sliders["ManualDialogueAIReviewFirstSlider"].exists)
+        let last=app.textFields["ManualDialogueAIReviewLast"]
+        let plus=app.buttons["ManualDialogueAIReviewLastPlus"]
+        for _ in 0..<3 where !plus.isHittable { app.swipeUp() }
+        XCTAssertTrue(plus.isHittable);plus.tap()
+        XCTAssertEqual(last.value as? String,"2")
+        app.buttons["ManualDialogueAIReviewLastMinus"].tap()
+        XCTAssertEqual(last.value as? String,"1")
+        let all=app.switches["ManualDialogueAIReviewAll"]
+        for _ in 0..<3 where !all.isHittable { app.swipeDown() }
+        XCTAssertTrue(all.isHittable)
+        // On compact-width SwiftUI forms the accessibility switch spans the
+        // row, but the tappable UIKit switch is on its trailing edge.
+        func toggleAll() {
+            all.coordinate(withNormalizedOffset:CGVector(dx:0.91,dy:0.5)).tap()
+        }
+        toggleAll()
+        XCTAssertTrue(startPage.waitForNonExistence(timeout:5),app.debugDescription)
+        XCTAssertTrue(app.staticTexts["ManualDialogueAIReviewPageCount"].label.contains("2 / 2"))
+        toggleAll()
+        XCTAssertTrue(startPage.waitForExistence(timeout:5))
+        let nextReview=app.buttons["ManualDialogueAIReviewContinue"]
+        for _ in 0..<3 where !nextReview.isHittable { app.swipeUp() }
+        XCTAssertTrue(nextReview.isHittable);nextReview.tap()
+        let accept=app.alerts.buttons["確定"]
+        XCTAssertTrue(accept.waitForExistence(timeout:8))
+        let alert=app.alerts.firstMatch
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format:"label CONTAINS %@","マークが消えます")).firstMatch.exists)
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format:"label CONTAINS %@","人物割り当てが未設定に戻ります")).firstMatch.exists)
+        XCTAssertTrue(alert.staticTexts.matching(NSPredicate(format:"label CONTAINS %@","人物は削除されます")).firstMatch.exists)
+        accept.tap()
+        XCTAssertFalse(first.label.contains("AIによる推測"),first.label)
+        XCTAssertTrue(first.label.contains("Synthetic A"),first.label)
+        XCTAssertTrue(review.isEnabled) // Still pending on page 2.
+        let next=app.buttons["次ページ"]
+        XCTAssertTrue(next.isHittable);next.tap()
+        let pageTwo=NSPredicate(format:"label CONTAINS %@","ページを切り替えました")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:pageTwo,object:first)],timeout:8),.completed)
+        XCTAssertTrue(first.label.contains("AIによる推測"),first.label)
+        review.tap() // Only page 2 has pending results now; no range entry needed.
+        let reject=app.alerts.buttons["却下"]
+        XCTAssertTrue(reject.waitForExistence(timeout:8),app.debugDescription);reject.tap()
+        XCTAssertFalse(first.label.contains("AIによる推測"),first.label)
+        XCTAssertFalse(first.label.contains("Synthetic A"),first.label)
+        let disabled=NSPredicate(format:"enabled == false")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:disabled,object:review)],timeout:8),.completed)
+        app.buttons["前ページ"].tap()
+        let pageOne=NSPredicate(format:"label CONTAINS %@","最初のセリフです")
+        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:pageOne,object:first)],timeout:8),.completed)
+        XCTAssertTrue(first.label.contains("Synthetic A"),first.label)
+        XCTAssertTrue(manual.label.contains("通常会話音声"),manual.label)
+    }
 
     func testBatchProgressModalBlocksTabAndStopsWhenBackgrounded() throws {
         continueAfterFailure=false
@@ -5120,59 +5475,7 @@ extension IntegratedDialogueUITests {
         XCTAssertFalse(app.buttons["ManualDialogueBatchAdopt"].exists)
     }
 
-    func testLocalPendingAIUsesOrdinaryRowsAndCanRejectScope() {
-        continueAfterFailure=false
-        let app=XCUIApplication()
-        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueLocalPendingFixture","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
-        app.launch()
-        let ai=app.buttons["ManualDialogueAI"]
-        XCTAssertTrue(ai.waitForExistence(timeout:20));ai.tap()
-        let start=app.buttons["AIBatchStart"]
-        func reachStart(){for _ in 0..<8 where !start.isHittable {app.swipeUp()};XCTAssertTrue(start.isHittable)}
-        reachStart();start.tap()
-        let send=app.alerts.buttons["送信して推測する"]
-        XCTAssertTrue(send.waitForExistence(timeout:5));send.tap()
-        let page=app.buttons["AIBatchLocalReview-1"]
-        for _ in 0..<8 where !page.isHittable {app.swipeDown()}
-        XCTAssertTrue(page.waitForExistence(timeout:30))
-        XCTAssertTrue(app.staticTexts["次郎が登場"].exists)
-        let back=app.navigationBars.firstMatch.buttons.matching(identifier:"BackButton").firstMatch
-        XCTAssertTrue(back.isHittable);back.tap()
-        let quote=app.buttons["ManualDialogueCandidate-0"]
-        XCTAssertTrue(quote.waitForExistence(timeout:8));XCTAssertTrue(quote.label.contains("Synthetic A"),quote.label);XCTAssertTrue(quote.label.contains("AI未確定"),quote.label)
-        let next=app.buttons["次ページ"]
-        XCTAssertTrue(next.isHittable);next.tap()
-        ai.tap();reachStart();start.tap()
-        XCTAssertTrue(send.waitForExistence(timeout:5));send.tap()
-        let second=app.buttons["AIBatchLocalReview-2"]
-        for _ in 0..<8 where !second.isHittable {app.swipeDown()}
-        XCTAssertTrue(second.waitForExistence(timeout:30))
-        XCTAssertTrue(page.exists)
-        XCTAssertTrue(back.isHittable);back.tap()
-        let previous=app.buttons["前ページ"]
-        XCTAssertTrue(previous.isHittable);previous.tap()
-        ai.tap();reachStart();start.tap()
-        XCTAssertFalse(send.exists)
-        for _ in 0..<8 where !page.isHittable {app.swipeDown()}
-        XCTAssertTrue(page.isHittable);page.tap()
-        let reject=app.buttons["このページを不採用"]
-        XCTAssertTrue(reject.waitForExistence(timeout:5));reject.tap()
-        XCTAssertTrue(page.waitForNonExistence(timeout:8))
-        XCTAssertTrue(back.isHittable);back.tap()
-        XCTAssertTrue(quote.waitForExistence(timeout:8));XCTAssertFalse(quote.label.contains("Synthetic A"),quote.label)
 
-        // Relaunch without reseeding so both decisions come from this
-        // ordinary test Realm, not cached overlay or in-process state.
-        app.terminate()
-        app.launchArguments.removeAll{$0=="-ManualDialogueUITestingReset"}
-        app.launch()
-        XCTAssertTrue(quote.waitForExistence(timeout:12))
-        XCTAssertFalse(quote.label.contains("Synthetic A"),quote.label)
-        XCTAssertTrue(next.isHittable);next.tap()
-        let pending=NSPredicate(format:"label CONTAINS %@","AI未確定")
-        XCTAssertEqual(XCTWaiter.wait(for:[XCTNSPredicateExpectation(predicate:pending,object:quote)],timeout:8),.completed)
-        XCTAssertTrue(quote.label.contains("Synthetic A"),quote.label)
-    }
 
 
     func testUnifiedAIExplainsEmptyCastAndDisablesSpeakerOnly() {
@@ -5187,9 +5490,90 @@ extension IntegratedDialogueUITests {
         XCTAssertTrue(app.staticTexts["AIBatchNoCast"].exists)
         phases.tap()
         XCTAssertTrue(app.buttons["人物抽出だけ"].waitForExistence(timeout:5))
-        XCTAssertFalse(app.buttons["話者割り当てだけ"].exists)
+        XCTAssertTrue(app.buttons["人物抽出とセリフ割り当て"].exists)
+        XCTAssertFalse(app.buttons["セリフ割り当てだけ"].exists)
         XCTAssertFalse(app.alerts.buttons["送信して推測する"].exists)
     }
 
 
+}
+
+extension IntegratedDialogueUITests {
+    func testPeopleExtractionSkipsCompletedPageByDefaultAndCanRunAgain() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let entry=app.buttons["ManualDialoguePeople"],ai=app.buttons["ManualPeopleAI"]
+        XCTAssertTrue(entry.waitForExistence(timeout:30));entry.tap()
+        let start=app.buttons["AIBatchStart"],skip=app.switches["AIBatchSkipEarlierPeople"]
+        func open() {
+            XCTAssertTrue(ai.waitForExistence(timeout:10));ai.tap()
+            chooseUnifiedPhase(app,"人物抽出だけ")
+            for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+            XCTAssertTrue(start.isHittable)
+        }
+        func send() {
+            let button=app.alerts.buttons["送信して推測する"]
+            XCTAssertTrue(button.waitForExistence(timeout:10),app.debugDescription);button.tap()
+            XCTAssertTrue(ai.waitForExistence(timeout:30))
+            dismissAICompletion(app,people:1,dialogue:0)
+        }
+        open();XCTAssertEqual(skip.value as? String,"1");start.tap();send()
+        XCTAssertTrue(app.tables["ManualDialoguePeople"].staticTexts["次郎"].exists)
+        open()
+        let completed=app.staticTexts["AIBatchCompletedPeopleRange"]
+        XCTAssertTrue(completed.waitForExistence(timeout:10))
+        XCTAssertTrue(completed.label.contains("人物抽出済み：1"),completed.label)
+        XCTAssertEqual(skip.value as? String,"1");start.tap()
+        let noSend=app.alerts["選んだページには送信する処理がありません。"]
+        XCTAssertTrue(noSend.waitForExistence(timeout:10))
+        XCTAssertEqual(noSend.buttons.count,1)
+        XCTAssertTrue(noSend.staticTexts.containing(NSPredicate(format:"label CONTAINS %@","省略される処理(AIによる人物推測を行った事があるページ)")).firstMatch.exists)
+        noSend.buttons["OK"].tap()
+        for _ in 0..<5 where !skip.isHittable {app.swipeDown()}
+        XCTAssertTrue(skip.isHittable);skip.coordinate(withNormalizedOffset:CGVector(dx:0.91,dy:0.5)).tap()
+        XCTAssertEqual(skip.value as? String,"0")
+        for _ in 0..<6 where !start.isHittable {app.swipeUp()}
+        start.tap();send()
+        XCTAssertEqual(app.tables["ManualDialoguePeople"].staticTexts.matching(identifier:"次郎").count,1)
+        open()
+        XCTAssertEqual(skip.value as? String,"0","Reopening during the same app launch remembers the opt-out.")
+    }
+}
+
+extension IntegratedDialogueUITests {
+    func testOrdinaryBatchShowsLiveElapsedAndNewestCompletedPhasesBeforeStop() {
+        continueAfterFailure=false
+        let app=XCUIApplication()
+        app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion",
+            "-ManualDialogueBatchFixture","-AIAnalysisTestingSlow","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        app.launch()
+        let ai=app.buttons["ManualDialogueAI"]
+        XCTAssertTrue(ai.waitForExistence(timeout:25));ai.tap()
+        let maximum=app.buttons["AIBatchMaximumRange"]
+        for _ in 0..<7 where !maximum.isHittable {app.swipeUp()}
+        XCTAssertTrue(maximum.isHittable);maximum.tap()
+        let start=app.buttons["AIBatchStart"]
+        for _ in 0..<7 where !start.isHittable {app.swipeUp()}
+        XCTAssertTrue(start.isHittable);start.tap()
+        let send=app.alerts.buttons["送信して推測する"]
+        XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
+        let elapsed=app.staticTexts["AIAnalysisElapsed"],old=app.staticTexts["AIAnalysisRecent-1-people"]
+        XCTAssertTrue(elapsed.waitForExistence(timeout:8))
+        let initial=elapsed.label
+        XCTAssertTrue(initial.hasPrefix("経過時間："))
+        XCTAssertFalse(old.exists)
+        let ticking=XCTNSPredicateExpectation(predicate:NSPredicate(format:"label != %@",initial),object:elapsed)
+        XCTAssertEqual(XCTWaiter.wait(for:[ticking],timeout:5),.completed)
+        XCTAssertFalse(old.exists,"The elapsed timer must update before the first response.")
+        XCTAssertTrue(old.waitForExistence(timeout:15))
+        let latest=app.staticTexts["AIAnalysisRecent-1-dialogue"]
+        XCTAssertTrue(latest.waitForExistence(timeout:15))
+        XCTAssertTrue(latest.label.contains("セリフ割り当て"));XCTAssertTrue(old.label.contains("人物抽出"))
+        XCTAssertLessThan(latest.frame.minY,old.frame.minY)
+        let stop=app.buttons["AIAnalysisCancel"]
+        XCTAssertTrue(stop.isHittable);stop.tap()
+        XCTAssertTrue(stop.waitForNonExistence(timeout:8))
+    }
 }

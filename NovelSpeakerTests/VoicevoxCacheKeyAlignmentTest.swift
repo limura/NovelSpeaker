@@ -21,6 +21,7 @@
 //
 
 import XCTest
+import RealmSwift
 @testable import NovelSpeaker
 
 class VoicevoxCacheKeyAlignmentTest: XCTestCase {
@@ -154,5 +155,94 @@ class VoicevoxCacheKeyAlignmentTest: XCTestCase {
         for (offset, key) in playbackKeys.dropFirst().enumerated() {
             XCTAssertTrue(generatedKeys.contains(key), "\(offset + 1)番目の鍵が作ってある物と一致しない")
         }
+    }
+}
+
+extension VoicevoxCacheKeyAlignmentTest {
+    func testAfterAIPageProgressUsesPageLocalRemainingBlocks() {
+        typealias Page=VoicevoxCacheGenerator.AfterAIPageProgress
+        XCTAssertEqual(Page(chapter:7,lastChapter:12,processed:0,eligible:0).percent,0)
+        XCTAssertEqual(Page(chapter:7,lastChapter:12,processed:1,eligible:3).percent,33)
+        XCTAssertEqual(Page(chapter:7,lastChapter:12,processed:2,eligible:3).percent,66)
+        XCTAssertEqual(Page(chapter:7,lastChapter:12,processed:299,eligible:300).percent,99)
+        XCTAssertEqual(Page(chapter:7,lastChapter:12,processed:3,eligible:3).percent,100)
+        XCTAssertEqual(Page(chapter:8,lastChapter:12,processed:0,eligible:5).percent,0)
+    }
+
+    func testAfterAIKeepsPlaybackKeysAndSkipsBlocksTouchingUnresolvedDialogue() throws {
+        let content="😀地の文。「声なし」その後。「声あり」おしまい。"
+        let story=Story(url:"",subtitle:"",content:content,novelID:"synthetic-audio",chapterNumber:1,downloadDate:Date())
+        let candidates=ManualDialogueDetector.candidates(content)
+        let resolved=try XCTUnwrap(candidates.last)
+        let configured=makeSpeakerSetting(voiceIdentifier:"3")
+        let manual=ManualDialogueSettings(byPage:[1:[.init(id:"assigned",page:1,
+            hash:ManualDialogueDetector.hash(content),range:resolved.range,kind:"speaker",personID:"",speakerID:"explicit",updated:Date())]],
+            speakers:["explicit":configured],personSpeakers:[:])
+        let settings=StoryTextClassifier.StorySpeechSettings(defaultSpeaker:makeSpeakerSetting(voiceIdentifier:"2"),
+            sectionConfigList:[],waitConfigList:[],speechModSettingList:[],isOverrideRubyEnabled:false,
+            notRubyCharactorStringArray:"",isDisableNarouRuby:false,manualDialogue:manual)
+        let prepared=StoryTextClassifier.PrepareStorySpeech(story:story,settings:settings)
+        let normal=VoicevoxCacheBlockSource.synthesisTargets(prepared:prepared)
+        let bounded=VoicevoxCacheBlockSource.synthesisTargets(prepared:prepared,requiresReadyDialogue:true)
+        XCTAssertTrue(normal.contains{$0.text.contains("声なし")})
+        XCTAssertFalse(bounded.contains{$0.text.contains("声なし")})
+        let eligible=try XCTUnwrap(bounded.first{$0.text.contains("声あり")})
+        XCTAssertEqual(eligible.voiceIdentifier,"3")
+        XCTAssertEqual(eligible.key,normal.first{$0.blockIndex==eligible.blockIndex}?.key)
+        let blocks=VoicevoxCacheBlockSource.blocks(prepared:prepared)
+        let offsetBefore=blocks.prefix(eligible.blockIndex).reduce(0){$0+$1.displayText.unicodeScalars.count}
+        let bookmark=try XCTUnwrap(VoicevoxCacheGenerator.locateBookmark(in:blocks,displayLocation:offsetBefore+1))
+        XCTAssertEqual(bookmark.blockIndex,eligible.blockIndex)
+        let remainder=try XCTUnwrap(VoicevoxCacheBlockSource.synthesisTargets(prepared:prepared,requiresReadyDialogue:true,bookmark:bookmark)
+            .first{$0.blockIndex==eligible.blockIndex})
+        XCTAssertEqual(remainder.text,blocks[eligible.blockIndex].GenerateSpeechTextFrom(displayLocation:1))
+        XCTAssertEqual(remainder.key,VoicevoxDiskCacheStore.key(text:remainder.text,styleId:3,voiceIdentifier:"3"))
+        XCTAssertNil(VoicevoxCacheGenerator.locateBookmark(in:blocks,displayLocation:content.unicodeScalars.count))
+    }
+
+    func testAfterAIRejectsUnprovableBlockOffsetsAndAnyMixedUnassignedBlock() {
+        let text="語り😀「未設定」"
+        let item=CombinedSpeechBlock(block:.init(speechText:text,displayText:text,
+            voiceIdentifier:"2",locale:"ja-JP",pitch:1,rate:1,volume:1,delay:0,isMod:false,type:"VOICEVOX"))
+        let range=(text as NSString).range(of:"「未設定」")
+        XCTAssertTrue(VoicevoxCacheBlockSource.readyBlockIndices(content:text,blocks:[item],unresolved:[range]).isEmpty)
+        XCTAssertTrue(VoicevoxCacheBlockSource.readyBlockIndices(content:text+"変更",blocks:[item],unresolved:[]).isEmpty)
+    }
+}
+
+extension VoicevoxCacheKeyAlignmentTest {
+    @MainActor func testLateFinalAIObserverNotificationDoesNotCancelFreshAudioRevision() async throws {
+        let novelID="test-audio-observer"
+        let realm=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString))
+        let hash=ManualDialogueDetector.hash("「テスト」")
+        try realm.write {
+            let novel=RealmNovel();novel.novelID=novelID;novel.dialogueDetectionRuleRaw="japanese"
+            realm.add(novel)
+        }
+        var baseline:VoicevoxCacheGenerator.ManualDialogueRevision?
+        var observed:[Bool]=[]
+        let oldAIWriteDelivered=expectation(description:"The older playback observer delivers the final AI write after audio handoff")
+        let laterEditDelivered=expectation(description:"A later effective speaker change reaches exactly the same guard")
+        let observer=ManualDialoguePlaybackObservation.observe(realm:realm,novelID:novelID) {
+            guard let baseline else{return}
+            let invalidates=baseline.hasChanged(realm:realm,novelID:novelID)
+            observed.append(invalidates)
+            if observed.count==1 {oldAIWriteDelivered.fulfill()}
+            if observed.count==2 {laterEditDelivered.fulfill()}
+        }
+        defer {observer.forEach{$0.invalidate()}}
+        func effectiveAssignment(_ speaker:String)throws {
+            try realm.write {
+                try FixedChapterDialogueAssignments.put(realm,novelID:novelID,chapter:1,
+                    .init(bodyHash:hash,entries:[.init(location:0,length:6,kind:"speaker",personID:"",speakerID:speaker)]))
+            }
+        }
+        try effectiveAssignment("2") // Last AI publication; notification is queued.
+        baseline=VoicevoxCacheGenerator.ManualDialogueRevision(realm:realm,novelID:novelID)
+        await fulfillment(of:[oldAIWriteDelivered],timeout:5)
+        XCTAssertEqual(observed,[false])
+        try effectiveAssignment("3")
+        await fulfillment(of:[laterEditDelivered],timeout:5)
+        XCTAssertEqual(observed,[false,true])
     }
 }

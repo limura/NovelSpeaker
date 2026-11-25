@@ -2759,8 +2759,16 @@ class NovelSpeakerUtility: NSObject {
         return true
     }
 
-    static func ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
+    static func ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary:NSDictionary, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil, portraitStore:ManualDialogueUserImageStore = .shared) -> Bool {
         guard verifyLegacyBackupRestore(toplevelDictionary, legacy: false,progress: progressUpdate) else { return false }
+        let restoredCrops:[ManualDialoguePortraitBackup.Entry]
+        do {
+            let value=toplevelDictionary[ManualDialoguePortraitBackup.key]
+            if let dialogue=toplevelDictionary["manual_dialogue"] as? [String:Any] {
+                try ManualDialoguePeopleCompletion.validateBackup(dialogue["peopleCompletion"])
+            }
+            restoredCrops=try ManualDialoguePortraitBackup.preflight(value,directory:extractedDirectory)
+        } catch {progressUpdate(error.localizedDescription);return false}
         let restoredSpeakerIDs=backupSpeakerIDMap(toplevelDictionary)
         do {
             let result = try RealmUtil.RealmBlock { realm in
@@ -2813,12 +2821,14 @@ class NovelSpeakerUtility: NSObject {
             }
             if let restoreFailure { progressUpdate(restoreFailure.localizedDescription); return false }
         }
+        do {try ManualDialoguePortraitBackup.install(restoredCrops,store:portraitStore)}
+        catch {progressUpdate(error.localizedDescription);return false}
         return true
     }
 
     // MARK: バックアップファイルからの書き戻し
     @discardableResult
-    static func ProcessNovelSpeakerBackupFile_JSONType(url:URL, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
+    static func ProcessNovelSpeakerBackupFile_JSONType(url:URL, progressUpdate:@escaping(String)->Void, extractedDirectory:URL?, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil, portraitStore:ManualDialogueUserImageStore = .shared) -> Bool {
         progressUpdate(NSLocalizedString("NovelSpeakerUtility_RestoreingJSONType", comment: "バックアップファイルから設定を読み込んでいます。"))
         guard let data = try? Data(contentsOf: url), let jsonObj = try? JSONSerialization.jsonObject(with: data, options: .allowFragments) as? NSDictionary, let dataVersion = jsonObj["data_version"] as? String else { return false }
         if dataVersion == "1.0.0" {
@@ -2828,13 +2838,14 @@ class NovelSpeakerUtility: NSObject {
         }else if dataVersion == "2.0.0" {
             return ProcessNovelSpeakerBackupJSONData_V_2_0_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory, voiceWarnings: voiceWarnings)
         }else if dataVersion == "2.1.0" {
-            return ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory, voiceWarnings: voiceWarnings)
+            return ProcessNovelSpeakerBackupJSONData_V_2_1_0(toplevelDictionary: jsonObj, progressUpdate: progressUpdate, extractedDirectory: extractedDirectory, voiceWarnings: voiceWarnings, portraitStore:portraitStore)
         }else{
             return false
         }
     }
     @discardableResult
-    static func ProcessNovelSpeakerBackupFile_ZIPType(url:URL, progressUpdate:@escaping (String)->Void, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil) -> Bool {
+    static func ProcessNovelSpeakerBackupFile_ZIPType(url:URL, progressUpdate:@escaping (String)->Void, voiceWarnings: ((IrodoriVoiceAssetStore.BackupResult) -> Void)? = nil, portraitStore:ManualDialogueUserImageStore = .shared) -> Bool {
+        guard KotoCheckPortraitCropMembers(url.path) else{return false}
         let temporaryDirectoryName = backupDirectoryName
         if let temporaryDirectory = NiftyUtility.CreateTemporaryDirectory(directoryName: temporaryDirectoryName) {
             do {
@@ -2867,7 +2878,7 @@ class NovelSpeakerUtility: NSObject {
             }
         }
         if unzipResult == false { return false }
-        return ProcessNovelSpeakerBackupFile_JSONType(url: temporaryDirectory.appendingPathComponent("backup_data.json"), progressUpdate: progressUpdate, extractedDirectory: temporaryDirectory, voiceWarnings: voiceWarnings)
+        return ProcessNovelSpeakerBackupFile_JSONType(url: temporaryDirectory.appendingPathComponent("backup_data.json"), progressUpdate: progressUpdate, extractedDirectory: temporaryDirectory, voiceWarnings: voiceWarnings, portraitStore:portraitStore)
     }
 
     static func ProcessNovelSpeakerBackupFile(url:URL) -> Bool {
@@ -3245,20 +3256,17 @@ class NovelSpeakerUtility: NSObject {
         }
     }
 
-    static func CreateBackupData(withAllStoryContent:Bool, progress:((_ description:String)->Void)?) -> URL? {
+    static func CreateBackupData(withAllStoryContent:Bool, portraitStore:ManualDialogueUserImageStore = .shared, progress:((_ description:String)->Void)?) -> URL? {
         if withAllStoryContent {
-            let result = RealmUtil.RealmBlock { (realm) -> URL? in
+            return RealmUtil.RealmBlock { (realm) -> URL? in
                 if let novelArray = RealmNovel.GetAllObjectsWith(realm: realm) {
                     let novelIDArray = Array(novelArray.map({$0.novelID}))
-                    return CreateBackupData(forNovelIDArray: novelIDArray, forStorySaveNovelIDArray: novelIDArray, includeIrodoriOriginals: true, progress: progress)
+                    return CreateBackupData(forNovelIDArray: novelIDArray, forStorySaveNovelIDArray: novelIDArray, includeIrodoriOriginals: true, includePeopleCompletion:true, includePortraitCrops:true, portraitStore:portraitStore, progress: progress)
                 }
                 return nil
             }
-            if let result = result {
-                return result
-            }
         }
-        return CreateBackupData(forNovelIDArray: [], forStorySaveNovelIDArray: [], progress: progress)
+        return CreateBackupData(forNovelIDArray: [], forStorySaveNovelIDArray: [], includePeopleCompletion:true, progress: progress)
     }
     
     static let backupDirectoryName = "NovelSpeakerBackup"
@@ -3278,7 +3286,7 @@ class NovelSpeakerUtility: NSObject {
         NiftyUtility.RemoveDirectory(directoryPath: temporaryDirectoryPath)
     }
 
-    static func CreateBackupData(forNovelIDArray:[String], forStorySaveNovelIDArray: [String], isOnlyNovelData:Bool = false, fileNamePrefix:String = "", includeIrodoriOriginals: Bool = false, progress:((_ description:String)->Void)?) -> URL? {
+    static func CreateBackupData(forNovelIDArray:[String], forStorySaveNovelIDArray: [String], isOnlyNovelData:Bool = false, fileNamePrefix:String = "", includeIrodoriOriginals: Bool = false, includePeopleCompletion:Bool=false, includePortraitCrops:Bool=false, portraitStore:ManualDialogueUserImageStore = .shared, progress:((_ description:String)->Void)?) -> URL? {
         let scope: Set<String>? = isOnlyNovelData ? Set(forNovelIDArray) : nil
         do {
             try RealmUtil.RealmBlock { try ManualDialogueStore.requireLegacyTransferSafe($0, novelIDs: scope) }
@@ -3299,7 +3307,7 @@ class NovelSpeakerUtility: NSObject {
         progress?(NSLocalizedString("NovelSpeakerUtility_ExportOtherSettings", comment: "設定情報の抽出中"))
         let dialogue: [String: Any]
         do {
-            dialogue = try RealmUtil.RealmBlock { try ManualDialogueStore.export(realm: $0, novelIDs: scope) }
+            dialogue = try RealmUtil.RealmBlock { try ManualDialogueStore.export(realm: $0, novelIDs: scope,includePeopleCompletion:includePeopleCompletion) }
         } catch { progress?(error.localizedDescription); return nil }
         var jsonDictionary:[String:Any]
         if isOnlyNovelData {
@@ -3326,12 +3334,15 @@ class NovelSpeakerUtility: NSObject {
         }
         
         do {
+            if !isOnlyNovelData && includePortraitCrops {
+                jsonDictionary[ManualDialoguePortraitBackup.key]=try ManualDialoguePortraitBackup.export(store:portraitStore,to:outputPath)
+            }
             if !isOnlyNovelData {
                 jsonDictionary[IrodoriVoiceAssetStore.backupKey] = try RealmUtil.RealmBlock { realm in
                     try IrodoriVoiceAssetStore.shared.exportBackup(realm: realm, directory: outputPath, includeOriginals: includeIrodoriOriginals)
                 }
             }
-        } catch { return nil }
+        } catch { progress?(error.localizedDescription);return nil }
 
         let dateFormatter = DateFormatter()
         dateFormatter.locale = Locale.current
@@ -5448,3 +5459,65 @@ enum IrodoriImportResultPresenter {
     }
 }
 #endif
+
+/// Portable crop bytes only: no originals, local ordering ledger, account IDs,
+/// CloudKit metadata or deletion history. All member names derive from UUIDs.
+enum ManualDialoguePortraitBackup {
+    static let key="dialogue_portrait_crops_v1"
+    static let totalLimit=64*1024*1024
+    static let maxFiles=1024
+    struct Entry {
+        let id:UUID
+        let crop:ManualDialogueUserImageStore.Crop
+    }
+    static func export(store:ManualDialogueUserImageStore,to directory:URL)throws->[[String:Any]] {
+        let ids=store.ids()
+        guard ids.count<=maxFiles else{throw ManualDialogueUserImageStore.Failure.tooLarge}
+        guard !ids.isEmpty else{return []}
+        let folder=directory.appendingPathComponent(key,isDirectory:true)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:false)
+        var total=0,result:[[String:Any]]=[]
+        for id in ids {
+            guard let crop=try store.localCrop(id) else{continue}
+            guard crop.data.count<=totalLimit-total else{throw ManualDialogueUserImageStore.Failure.tooLarge}
+            total+=crop.data.count
+            try crop.data.write(to:folder.appendingPathComponent(id.uuidString).appendingPathExtension(crop.ext),options:.atomic)
+            result.append(["id":id.uuidString,"ext":crop.ext,"pixels":crop.pixels,"bytes":crop.data.count,"digest":crop.digest])
+        }
+        return result
+    }
+    static func preflight(_ raw:Any?,directory:URL?)throws->[Entry] {
+        guard let raw else{return []}
+        guard let rows=raw as? [[String:Any]],rows.count<=maxFiles else{throw ManualDialogueUserImageStore.Failure.invalidImage}
+        guard !rows.isEmpty else{return []}
+        guard let folder=directory?.appendingPathComponent(key,isDirectory:true) else{throw ManualDialogueUserImageStore.Failure.invalidImage}
+        let root=try folder.resourceValues(forKeys:[.isDirectoryKey,.isSymbolicLinkKey])
+        guard root.isDirectory==true,root.isSymbolicLink != true else{throw ManualDialogueUserImageStore.Failure.invalidImage}
+        var ids=Set<UUID>(),total=0
+        return try rows.map {row in
+            guard Set(row.keys)==["id","ext","pixels","bytes","digest"],
+                  let raw=row["id"] as? String,let id=UUID(uuidString:raw),id.uuidString==raw,ids.insert(id).inserted,
+                  let ext=row["ext"] as? String,["jpg","png"].contains(ext),
+                  let pixels=row["pixels"] as? Int,(1...512).contains(pixels),
+                  let bytes=row["bytes"] as? Int,(1...ManualDialogueUserImageStore.maximumTransferBytes).contains(bytes),bytes<=totalLimit-total,
+                  let digest=row["digest"] as? String,digest.utf8.count==64
+            else{throw ManualDialogueUserImageStore.Failure.invalidImage}
+            let url=folder.appendingPathComponent(id.uuidString).appendingPathExtension(ext)
+            let file=try url.resourceValues(forKeys:[.fileSizeKey,.isRegularFileKey,.isSymbolicLinkKey])
+            guard file.isRegularFile==true,file.isSymbolicLink != true,file.fileSize==bytes else{throw ManualDialogueUserImageStore.Failure.invalidImage}
+            let data=try Data(contentsOf:url)
+            guard data.count==bytes else{throw ManualDialogueUserImageStore.Failure.invalidImage}
+            _=try ManualDialogueUserImageStore.validatedTransfer(data,ext:ext,pixels:pixels,digest:digest)
+            total+=bytes
+            return Entry(id:id,crop:.init(data:data,ext:ext,pixels:pixels,digest:digest))
+        }
+    }
+    static func install(_ entries:[Entry],store:ManualDialogueUserImageStore)throws {
+        func write()throws {for entry in entries {try store.installBackup(entry.crop,id:entry.id)}}
+        // The image editor and sync coordinator write on main. Serialize the
+        // final bounded file/ledger installation with those existing writers.
+        guard !entries.isEmpty else{return}
+        if Thread.isMainThread {try write()}
+        else {try DispatchQueue.main.sync(execute:write)}
+    }
+}

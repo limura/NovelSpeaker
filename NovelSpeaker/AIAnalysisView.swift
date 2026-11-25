@@ -1,6 +1,4 @@
-#if DEBUG && targetEnvironment(simulator)
 import RealmSwift
-#endif
 import SwiftUI
 
 // Main-thread ownership shared by playback, manual generation, and foreground AI work.
@@ -65,17 +63,59 @@ enum AIAnalysisFailurePresentation {case modal,inline}
 /// Both analysis entry points use the same modal presentation and layout.
 /// Interactive dismissal is disabled; cancellation always goes through the
 /// session so that its request/idle-timer lifecycle is closed as well.
+struct AIBatchProgressHistory {
+    struct Entry:Identifiable {
+        let page:Int,mode:AIAnalysisMode,elapsed:TimeInterval
+        var id:String {"\(page)-"+mode.rawValue}
+        func label()->String {
+            let phase=mode == .people
+                ? NSLocalizedString("AIBatch_People",value:"Character extraction",comment:"AI phase")
+                : NSLocalizedString("AIBatch_Dialogue",value:"Speaker assignment",comment:"AI phase")
+            return String(format:NSLocalizedString("AIBatch_ProgressHistoryEntry",value:"Page %d · %@ · %@",comment:"Completed AI phase and elapsed time"),
+                          page,phase,AIBatchProgressHistory.duration(elapsed))
+        }
+    }
+    static let limit=12
+    private(set) var entries:[Entry]=[]
+    mutating func record(page:Int,mode:AIAnalysisMode,elapsed:TimeInterval) {
+        let entry=Entry(page:page,mode:mode,elapsed:elapsed)
+        guard !entries.contains(where:{$0.id==entry.id}) else{return}
+        entries.insert(entry,at:0)
+        if entries.count>Self.limit {entries.removeLast()}
+    }
+    static func duration(_ elapsed:TimeInterval)->String {
+        let seconds=elapsed.isFinite ? Int(min(Double(Int32.max),max(0,elapsed))) : 0
+        return String(format:NSLocalizedString("AIBatch_ProgressDuration",value:"%d min %02d sec",comment:"AI elapsed duration"),seconds/60,seconds%60)
+    }
+}
+
 @MainActor private struct AIAnalysisProgressModal:View {
     let progress:String,notice:String,cancelLabel:String
     var capacity:AIEffectiveCapacity?=nil
+    var startedAtUptime:TimeInterval?=nil
+    var recent:AIBatchProgressHistory?=nil
     let cancel:()->Void
     var body:some View {
-        VStack(alignment:.leading,spacing:20) {
-            ScrollView {VStack(alignment:.leading,spacing:20) {
-                Text(NSLocalizedString("IrodoriL10n_Contacting_AI",value:"Contacting AI",comment:"Irodori and AI interface")).font(.title2).accessibilityAddTraits(.isHeader)
+        VStack(alignment:.leading,spacing:16) {
+            Text(NSLocalizedString("IrodoriL10n_Contacting_AI",value:"Contacting AI",comment:"Irodori and AI interface")).font(.title2).accessibilityAddTraits(.isHeader)
+            if let startedAtUptime {
+                TimelineView(.periodic(from:.now,by:1)) { _ in
+                    let elapsed=AIBatchProgressHistory.duration(ProcessInfo.processInfo.systemUptime-startedAtUptime)
+                    Text(String(format:NSLocalizedString("AIBatch_ProgressElapsed",value:"Elapsed time: %@",comment:"Live AI elapsed time"),elapsed))
+                        .monospacedDigit().accessibilityIdentifier("AIAnalysisElapsed")
+                }
+            }
+            ScrollView {VStack(alignment:.leading,spacing:16) {
                 ProgressView()
                 Text(progress.isEmpty ? NSLocalizedString("IrodoriL10n_Preparing_request",value:"Preparing request…",comment:"Irodori and AI interface") : progress).accessibilityIdentifier("AIAnalysisWaitProgress")
                 if let capacity {Text(String(format:NSLocalizedString("IrodoriL10n_Context",value:"Context: %@ (%@)",comment:"Irodori and AI interface"),String(describing:capacity.context),String(describing:capacity.source))).font(.footnote)}
+                if let recent,!recent.entries.isEmpty {
+                    Text(NSLocalizedString("AIBatch_ProgressHistoryTitle",value:"Recently completed (newest first)",comment:"AI phase history"))
+                        .font(.headline).accessibilityAddTraits(.isHeader)
+                    ForEach(recent.entries) { entry in
+                        Text(entry.label()).font(.footnote).accessibilityIdentifier("AIAnalysisRecent-\(entry.id)")
+                    }
+                }
                 Text(notice).font(.footnote).accessibilityIdentifier("AIAnalysisKeepOpen")
             }.frame(maxWidth:.infinity,alignment:.leading)}.accessibilityIdentifier("AIAnalysisWaiting")
             Button(action:cancel){Text(cancelLabel).frame(maxWidth:.infinity,minHeight:44,alignment:.leading).contentShape(Rectangle())}.accessibilityIdentifier("AIAnalysisCancel")
@@ -571,11 +611,45 @@ enum AIAnalysisFailurePresentation {case modal,inline}
 /// take time to observe cancellation; do not begin another request meanwhile.
 #endif
 
+struct AIBatchRunSummary: Equatable {
+    let peoplePages:Int,dialoguePages:Int,elapsed:TimeInterval
+    var noAudioTarget=false
+    var shouldWriteNotice:Bool {elapsed.isFinite && elapsed>600}
+    func title(failed:Bool=false,localization:Bundle = .main)->String {
+        if failed {
+            return NSLocalizedString("AIBatch_ResultFailed",bundle:localization,value:"AI analysis stopped due to an error",comment:"AI run result")
+        }
+        return NSLocalizedString("AIBatch_ResultCompleted",bundle:localization,value:"AI analysis is complete",comment:"AI run result")
+    }
+    func detail(localization:Bundle = .main)->String {
+        func localized(_ key:String,_ fallback:String)->String {
+            NSLocalizedString("AIBatch_"+key,bundle:localization,value:fallback,comment:"AI run result")
+        }
+        let seconds=elapsed.isFinite ? Int(min(Double(Int32.max),max(0,elapsed))) : 0
+        var lines=[
+            localized("ResultUsedPages","Pages analyzed with AI"),
+            String(format:localized("ConsentExtractPagesV2","Character extraction: %d page(s)"),peoplePages),
+            String(format:localized("ConsentDialoguePagesV2","Speaker assignment: %d page(s)"),dialoguePages),
+            "",
+            String(format:localized("ResultElapsed","Elapsed time: %d min %02d sec"),seconds/60,seconds%60)
+        ]
+        if noAudioTarget {lines.append(localized("ResultNoAudioTarget","There were no dialogue assignments eligible for audio preparation."))}
+        return lines.joined(separator:"\n")
+    }
+    func recordNoticeIfLong(failed:Bool) {
+        guard shouldWriteNotice else{return}
+        AppInformationLogger.AddLogWithStruct(message:title(failed:failed)+"\n\n"+detail(),isForDebug:false,category:"ai-batch-result")
+    }
+}
+
 @MainActor final class AIBatchRunSession:ObservableObject {
     @Published private(set) var running=false
     @Published private(set) var busy=false
     @Published private(set) var progress=""
     private(set) var runID:UUID?
+    private(set) var resultSummary:AIBatchRunSummary?
+    private(set) var startedAtUptime:TimeInterval?
+    @Published private(set) var recent=AIBatchProgressHistory()
     private var task:Task<Void,Never>?
     private var owner:String?
     private var deferredRelease:(()->Void)?
@@ -589,19 +663,38 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                                    client:AITextCompleting,context:Int,failureLog:AIResponseLogStore?=nil,keepAwake:Bool=true,phaseAlreadySaved:@escaping(AIAnalysisSnapshot,AIAnalysisMode)throws->Bool={_,_ in false},checkpoint:@escaping(AIBatchDraft)throws->Void,
                                    complete:@escaping(AIBatchDraft)->Void,failed:@escaping(Error)->Void)->Bool {
         guard !busy,task==nil else{return false}
-        runID=UUID();busy=true;running=true;progress=""
+        let began=ProcessInfo.processInfo.systemUptime
+        startedAtUptime=began;recent = .init()
+        runID=UUID();busy=true;running=true;progress="";resultSummary=nil
         if keepAwake {let owner="ai-batch-"+UUID().uuidString;self.owner=owner;idleTimer.set(true,owner:owner)}
         task=Task{@MainActor [self] in
+            var people=0,dialogue=0
+            func summarize()->AIBatchRunSummary {
+                .init(peoplePages:people,dialoguePages:dialogue,elapsed:ProcessInfo.processInfo.systemUptime-began)
+            }
             do {
-                let value=try await AIBatchRunner.run(initial,load:load,rule:rule,client:client,context:context,failureLog:failureLog,phaseAlreadySaved:phaseAlreadySaved,checkpoint:{draft in
+                let value=try await AIBatchRunner.run(initial,load:load,rule:rule,client:client,context:context,failureLog:failureLog,phaseAlreadySaved:phaseAlreadySaved,didProcessPhase:{page,stage in
+                    if stage == .people {people+=1}else{dialogue+=1}
+                    recent.record(page:page,mode:stage,elapsed:ProcessInfo.processInfo.systemUptime-began)
+                },checkpoint:{draft in
                     guard self.running,!Task.isCancelled else{throw CancellationError()};try checkpoint(draft)
                 },progress:{page,mode in
                     guard self.running,!Task.isCancelled else{return}
                     let stage=mode == .people ? NSLocalizedString("AIBatch_People",value:"Character extraction",comment:"") : NSLocalizedString("AIBatch_Dialogue",value:"Speaker inference",comment:"")
                     self.progress=String(format:NSLocalizedString("AIBatch_Page",value:"Page %d",comment:""),page)+" — "+stage
                 })
-                if running,!Task.isCancelled{complete(value)}
-            }catch{if running,!Task.isCancelled{failed(error)}}
+                if running,!Task.isCancelled {
+                    resultSummary=summarize()
+                    releaseAwake()
+                    complete(value)
+                }
+            }catch{
+                if running,!Task.isCancelled {
+                    resultSummary=summarize()
+                    releaseAwake()
+                    failed(error)
+                }
+            }
             running=false;releaseAwake();task=nil;busy=false
             let release=deferredRelease;deferredRelease=nil;release?()
         }
@@ -611,76 +704,75 @@ enum AIAnalysisFailurePresentation {case modal,inline}
 
 @available(iOS 16, *)
 @MainActor struct AIBatchAnalysisView:View {
+    private struct ActionNotice {
+        let title:String,detail:String
+    }
+
+    // Only the active app process remembers choices for a new run. An
+    // interrupted run still uses the settings stored on that run itself.
+    private static var sessionSkipEarlierPeople=true
+    private static var sessionPrepareAudio=false
+
     let novelID:String,initialChapter:Int,lastChapter:Int
     @ObservedObject var store:AIConnectionStore
     let chatGPT:AIChatGPTConnection,compatible:AICompatibleConnection
     let load:(Int)throws->AIAnalysisSnapshot,rule:()throws->String
-    var localLoad:((Int,String?)throws->AIAnalysisSnapshot)?=nil
-    var localReceipt:((AIAnalysisSnapshot,AIAnalysisMode)throws->Bool)?=nil
-    var publishLocal:((AIBatchDraft)throws->Void)?=nil
-    var localReviewChapters:(()->[Int])?=nil
-    var settleLocal:((Int,Bool)throws->Void)?=nil
-    var loadLocalEvidence:(()->[AIAnalysisRealmStore.LocalEvidence])?=nil
-    var adoptLocalVoice:((String,String)throws->Bool)?=nil
-    @State private var localEvidence:[AIAnalysisRealmStore.LocalEvidence]=[]
-    @State private var pendingLocalChapters:[Int]=[]
-    @State private var localScope=0
-    @State private var confirmLocalReview=false
-    private var usesNewLocalWorkflow:Bool {localLoad != nil && draft?.autoRunID==nil && (draft==nil || draft?.localPendingRunID != nil)}
-    private func inputLoad(_ chapter:Int)throws->AIAnalysisSnapshot{
-        if let run=draft?.localPendingRunID ?? reviewedBatch?.localPendingRunID,let localLoad{return try localLoad(chapter,run)}
-        return try load(chapter)
-    }
-    private func phaseSaved(_ source:AIAnalysisSnapshot,_ mode:AIAnalysisMode)throws->Bool {
-        usesNewLocalWorkflow ? (try localReceipt?(source,mode) ?? false):false
-    }
-    private func planFor(_ value:AIBatchDraft,rule:String)throws->AIBatchDraft.PhasePlan {
-        try value.phasePlan(rule:rule,load:inputLoad,phaseAlreadySaved:value.localPendingRunID == nil ? {_,_ in false}:phaseSaved)
-    }
-    private func refreshLocalList(){pendingLocalChapters=localReviewChapters?() ?? [];localEvidence=loadLocalEvidence?() ?? []}
-    private func settleLocalPage(accept:Bool){
-        do{try settleLocal?(localScope,accept);refreshLocalList()}catch{message=error.localizedDescription}
-    }
-    private var discardTitle:String {
-        if draft?.directRunID != nil{return l("DiscardDirectWork","Discard unfinished work (keep applied results)")}
-        if draft?.localPendingRunID != nil {return l("DiscardLocalWork","Discard unfinished work (keep pending results)")}
-        return l("Discard","Discard saved draft")
-    }
+    private var discardTitle:String { l("DiscardDirectWork","Discard unfinished work (keep applied results)") }
     var hasConfiguredRule=true
     var onConfigureRule:(()->Void)?=nil
+    var onSuccessfulFinish:((AIBatchRunSummary?)->Void)?=nil
+    var onPostAnalysisAudio:((Int?)->Void)?=nil
     var initialStatus=""
     var directlyResume=false
     var sharedOwner:UUID?=nil
     @State private var castAvailable:Bool?
     private var readyForChosenMode:Bool {hasConfiguredRule || (draft?.phases ?? phases) == .peopleOnly}
     private var consentMessage:String {
-        if offlineScope != nil {
-            return l("OfflineNotice","This preview uses synthetic responses on this device. Nothing is sent.")+planDetails
+        let planSummary=previewPlan.map { Self.consentPlanSummary($0, localization:.main) } ?? ""
+        let privacy=l("ConsentPrivacyV2","The AI receives relevant page text, dialogue information, and the character dictionary. Character extraction may also send approved voice and bundled icon information, but not images. Don’t send information you cannot share. Provider limits or charges may apply.")
+        return planSummary + "\n\n" + privacy
+    }
+    static func consentPlanSummary(_ plan:AIBatchDraft.PhasePlan,localization:Bundle)->String {
+        func line(_ key:String,_ english:String,_ count:Int)->String {
+            String(format:NSLocalizedString("AIBatch_"+key,bundle:localization,value:english,comment:"Consecutive page AI consent summary"),count)
         }
-        let phase=(reviewedBatch?.phases ?? draft?.phases ?? phases).title
-        let notice=l("DirectNotice","Each completed phase is applied immediately. Existing characters and dialogue assignments are kept.")
-        let format=l("Disclosure","Destination: %@ / %@ / %@. Range: pages %d–%d. For phases still needed, the text, dialogue ranges and character dictionary are sent one page at a time, including temporary characters from earlier pages. Character extraction also sends the attributes and opaque IDs of approved voice candidates, and bundled icon IDs and names. No images are sent. Requests may use your allowance or incur charges. Auto-lock is disabled during analysis, but closing or backgrounding the app interrupts it. Unfinished work is saved on this device and can be resumed.")
-        let destination=row?.baseURL ?? row?.provider.rawValue ?? ""
-        let connectionName=row?.name ?? "",model=row?.modelID ?? ""
-        let lower=draft?.first ?? first,upper=extensionLast ?? draft?.last ?? last
-        let disclosure=String(format:format,destination,connectionName,model,lower,upper)
-        return longRangeNotice + phase + "\n" + notice + "\n\n" + disclosure + planDetails
+        let extraction=Set(plan.remaining.filter{$0.mode == .people}.map(\.chapter)).count
+        let dialogue=Set(plan.remaining.filter{$0.mode == .dialogue}.map(\.chapter)).count
+        let savedPeople=Set(plan.saved.filter{$0.mode == .people}.map(\.chapter)).count
+        let savedDialogue=Set(plan.saved.filter{$0.mode == .dialogue}.map(\.chapter)).count
+        let noUnassigned=Set(plan.notNeeded.filter{$0.mode == .dialogue}.map(\.chapter)).count
+        func heading(_ key:String,_ english:String)->String {
+            NSLocalizedString("AIBatch_"+key,bundle:localization,value:english,comment:"Consecutive page AI consent heading")
+        }
+        var sending=[
+            heading("ConsentSentPagesHeading","Pages to analyze with AI"),
+            line("ConsentExtractPagesV2","Character extraction: %d page(s)",extraction),
+            line("ConsentDialoguePagesV2","Speaker assignment: %d page(s)",dialogue)
+        ]
+        if noUnassigned>0 {
+            sending.append("")
+            sending.append(heading("ConsentNoDialogueHeading","Pages skipped (no dialogue to assign)"))
+            sending.append(line("ConsentDialoguePagesV2","Speaker assignment: %d page(s)",noUnassigned))
+        }
+        if savedPeople>0 {
+            sending.append("")
+            sending.append(heading("ConsentCompletedPeopleHeading","Steps skipped (pages already analyzed for characters)"))
+            sending.append(line("ConsentExtractPagesV2","Character extraction: %d page(s)",savedPeople))
+        }
+        if savedDialogue>0 {
+            sending.append("")
+            sending.append(heading("ConsentCompletedHeading","Steps skipped (already completed)"))
+            sending.append(line("ConsentDialoguePagesV2","Speaker assignment: %d page(s)",savedDialogue))
+        }
+        return sending.joined(separator:"\n")
     }
     private var speakerOnlyBlocked:Bool {
         (draft?.phases ?? phases) == .dialogueOnly && draft?.complete != true && castAvailable == false
     }
     var beginDirect:((AIBatchDraft)throws->Void)?=nil
     var publishDirect:((AIBatchDraft)throws->Void)?=nil
-    private var startsDirect:Bool {offlineScope==nil && publishDirect != nil && !usesNewLocalWorkflow}
-    private var directApplication:Bool {draft.map{$0.directRunID != nil} ?? startsDirect}
     var windowScene:UIWindowScene?=nil
-    struct OfflineScope {
-        fileprivate let client:AITextCompleting
-        fileprivate let connection:UUID
-        fileprivate let diagnostics:AIResponseLogStore
-    }
     var reviews=AIBatchReviewStore()
-    var offlineScope:OfflineScope?=nil
     @State private var first=1
     @State private var last=1
     @State private var firstText="1"
@@ -689,6 +781,9 @@ enum AIAnalysisFailurePresentation {case modal,inline}
     @FocusState private var rangeField:RangeField?
     @State private var connection=""
     @State private var message=""
+    @State private var failure:AIAnalysisFailure?
+    @State private var returnedSuccess=false
+    @State private var returnAfterSuccess=false
     @State private var draft:AIBatchDraft?
     @StateObject private var session=AIBatchRunSession()
     @State private var foreground=true
@@ -698,12 +793,56 @@ enum AIAnalysisFailurePresentation {case modal,inline}
     @State private var locked=false
     @State private var loadFailed=false
     @State private var confirmSend=false
+    @State private var prepareAudioAfterAI=false
+    @State private var sendAfterLongConsentDismisses=false
     @State private var extensionLast:Int?=nil
     @State private var previewPlan:AIBatchDraft.PhasePlan?=nil
+    @State private var consentPreparation:Task<Void,Never>?
+    @State private var actionNotice:ActionNotice?
     @State private var reviewedBatch:AIBatchDraft?=nil
     @State private var confirmDiscard=false
     @State private var phases:AIBatchPhases = .both
+    @State private var skipEarlierPeopleExtraction=true
+    @State private var completedPeoplePages:[Int]=[]
+    @State private var completedPeopleRange:ClosedRange<Int>?
+    private var selectedPeopleRange:ClosedRange<Int>? {
+        if !(draft?.phases ?? phases).extractsPeople || movingRangeSlider {return nil}
+        if let draft {return draft.first...(extensionLast ?? draft.last)}
+        return checkedRange
+    }
+    static func compactPeoplePages(_ pages:[Int],localization:Bundle = .main)->String {
+        var spans:[ClosedRange<Int>]=[]
+        for page in Set(pages.filter{$0>0 && $0<Int.max}).sorted() {
+            if let last=spans.last,last.upperBound+1==page {spans[spans.count-1]=last.lowerBound...page}
+            else {spans.append(page...page)}
+        }
+        let gap=NSLocalizedString("AIBatch_CompletedPeopleRangeSeparator",bundle:localization,value:"–",comment:"AI extraction page range")
+        let delimiter=NSLocalizedString("AIBatch_CompletedPeopleListSeparator",bundle:localization,value:", ",comment:"AI extraction page list")
+        let displayed=spans.prefix(32).map { $0.lowerBound==$0.upperBound ? String($0.lowerBound) : String($0.lowerBound)+gap+String($0.upperBound) }
+        return displayed.joined(separator:delimiter)+(displayed.count<spans.count ? " …":"")
+    }
+    private func refreshPeopleCompletionList() async {
+        guard let range=selectedPeopleRange else {completedPeopleRange=nil;completedPeoplePages=[];return}
+        do {
+            try await Task.sleep(nanoseconds:200_000_000)
+            let configuration=try RealmUtil.GetRealm().configuration,activeRule=try rule(),id=novelID
+            let worker=Task.detached(priority:.utility) {
+                try autoreleasepool {
+                    let realm=try Realm(configuration:configuration)
+                    return try AIAnalysisRealmStore.completedPeoplePages(realm:realm,novelID:id,range:range,rule:activeRule)
+                }
+            }
+            let pages=try await withTaskCancellationHandler(operation:{try await worker.value},onCancel:{worker.cancel()})
+            try Task.checkCancellation()
+            guard selectedPeopleRange==range,try rule()==activeRule else{return}
+            completedPeoplePages=pages;completedPeopleRange=range
+        } catch {
+            if !Task.isCancelled,selectedPeopleRange==range {completedPeoplePages=[];completedPeopleRange=nil}
+        }
+    }
+
     @State private var consentIdentity=""
+    @State private var movingRangeSlider=false
     private var row:AIConnectionRecord?{store.records.first{$0.id.uuidString==connection}}
     private func l(_ key:String,_ english:String)->String{NSLocalizedString("AIBatch_"+key,value:english,comment:"Consecutive page AI analysis")}
     private var availableChapters:ClosedRange<Int> {1...max(1,lastChapter)}
@@ -722,47 +861,53 @@ enum AIAnalysisFailurePresentation {case modal,inline}
         else if let range=checkedRange {setRange(range.lowerBound,range.upperBound)}
         rangeField=nil
     }
-    private var longRangeNotice:String {
-        guard offlineScope==nil,
-              AIBatchDraft.requiresLongRangeWarning(first:draft?.first ?? first,last:extensionLast ?? draft?.last ?? last) else{return ""}
-        return l("LongRangeWarning","This range exceeds 10 pages. Because AI analyzes one page at a time, an early mistake may affect later pages. This can use a substantial amount of your AI allowance.")+"\n\n"
+    private func rangeSlider(firstControl:Bool)->some View {
+        let start=enteredFirst ?? first
+        let domain = firstControl || start==availableChapters.upperBound
+            ? availableChapters : start...availableChapters.upperBound
+        let value = firstControl ? start : max(start,enteredLast ?? last)
+        let label=firstControl ? l("FirstInput","First page") : l("LastInput","Last page")
+        let binding=Binding<Double>(get:{Double(value)},set:{ value in
+            let page=Int(value.rounded())
+            let start=enteredFirst ?? first
+            if firstControl {
+                setRange(page,max(page,enteredLast ?? last))
+            }else{
+                setRange(start,max(start,page))
+            }
+        })
+        return Slider(value:binding,in:Double(domain.lowerBound)...Double(domain.upperBound),step:1,onEditingChanged:{ editing in
+            movingRangeSlider=editing
+            if editing {rangeField=nil}
+            else {refreshAvailability()}
+        })
+        .accessibilityLabel(Text(label))
+        .accessibilityValue(Text(String(value)))
+        .accessibilityIdentifier(firstControl ? "AIBatchFirstSlider" : "AIBatchLastSlider")
+        .disabled(busy || !firstControl && start==availableChapters.upperBound)
+    }
+    private var longRangeNotice:String? {
+        guard AIBatchDraft.requiresLongRangeWarning(first:draft?.first ?? first,last:extensionLast ?? draft?.last ?? last) else{return nil}
+        return l("LongRangeWarning","This range exceeds 10 pages. Because AI analyzes one page at a time, an early mistake may affect later pages. This can use a substantial amount of your AI allowance.")
+    }
+    private func consentPresentation(warning:Bool)->Binding<Bool> {
+        Binding(get:{confirmSend && (longRangeNotice != nil)==warning},
+                set:{if !$0,(longRangeNotice != nil)==warning {confirmSend=false}})
+    }
+    private func finishLongConsent() {
+        guard sendAfterLongConsentDismisses else{return}
+        sendAfterLongConsentDismisses=false
+        start()
     }
     private var running:Bool{session.running}
-    private var busy:Bool{session.busy || presentedRun != nil}
+    private var busy:Bool{session.busy || presentedRun != nil || consentPreparation != nil}
     // The app is UIKit-hosted; SwiftUI's scenePhase can remain inactive in
     // this hosting controller. Observe its actual window scene instead.
     private var actuallyForeground:Bool {UIApplication.shared.applicationState == .active && (windowScene.map{$0.activationState == .foregroundActive} ?? true)}
     var body:some View {
         List {
-            if !pendingLocalChapters.isEmpty {
-                Section(l("LocalPendingTitle","Pending AI results on this device")){
-                    ForEach(pendingLocalChapters,id:\.self){chapter in
-                        Button(String(format:l("ReviewLocalPage","Review pending results on page %d…"),chapter)){
-                            localScope=chapter;confirmLocalReview=true
-                        }.disabled(busy || draft?.localPendingRunID != nil).accessibilityIdentifier("AIBatchLocalReview-\(chapter)")
-                        ForEach(localEvidence.filter{$0.chapter==chapter}){entry in
-                            VStack(alignment:.leading,spacing:6){
-                                Text(entry.detection.name).font(.headline)
-                                Text(entry.detection.evidence).font(.footnote)
-                                if let reason=entry.detection.reason,!reason.isEmpty{Text(reason).font(.footnote)}
-                                if entry.canAdoptVoice,let voice=entry.voiceLabel,let adoptLocalVoice {
-                                    Text(String(format:l("LocalSuggestedVoice","Suggested voice: %@"),voice)).font(.footnote)
-                                    Button(l("AdoptLocalVoice","Adopt only this voice")){
-                                        do{_ = try adoptLocalVoice(entry.receiptID,entry.detection.personID);refreshLocalList()}catch{message=error.localizedDescription}
-                                    }.buttonStyle(.borderless).disabled(busy || draft?.localPendingRunID != nil)
-                                    .accessibilityIdentifier("AIBatchLocalVoice-\(entry.detection.personID)")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
             Section {
-                if directApplication {
-                    Text(l("DirectNotice","Each completed phase is applied immediately. Existing characters and dialogue assignments are kept.")).font(.footnote)
-                } else {
-                Text(l("Explanation","Analyze one page at a time: discover characters, recommend eligible voices, update a temporary dictionary, then infer speakers. Merge characters or change voices and icons during draft review. Nothing is registered or applied until you confirm.")).font(.footnote)
-                }
+                Text(l("Introduction","The selected AI reads the novel text to find characters or infer who is speaking. Results are added only for new characters and unassigned dialogue. Existing characters and assignments are kept. Requests may fail, take time, use your allowance, or incur charges.")).font(.footnote)
                 if let draft {Text("\(draft.first)–\(draft.last)");Text(String(format:l("Progress","Completed pages: %d / %d"),draft.completedPages,draft.last-draft.first+1)).accessibilityIdentifier("AIBatchProgress")
                     Text(draft.phases.title)
                     if !draft.complete {let page=draft.pages.first(where:{!draft.isComplete($0)});let stage=draft.nextStage == .people ? l("People","Character extraction"):l("Dialogue","Speaker inference");Text(String(format:l("NextStage","Next: page %d — %@"),draft.nextPage,stage));if let state=page?.stage{Text(String(format:l("SavedChunks","Saved request results: %d"),state.completed));if state.responseUnknown{Text(l("ResponseUnknown","The previous request may have been submitted, but its response was not saved. Explicit resume may send that request again.")).font(.footnote)}}}
@@ -777,7 +922,7 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                 }
                 if speakerOnlyBlocked {Text(AIAnalysisError.dialogueOnlyNoCharacters.localizedDescription).font(.footnote).accessibilityIdentifier("AIBatchNoCast")}
                 if draft==nil {
-                    if usesNewLocalWorkflow {Text(l("LocalPendingNotice","Results are used for playback as pending on this device. Confirm or reject them by page. Pending results do not sync or go into backups.")).font(.footnote)}
+                    Group {
                     Picker(l("Phases","Analyze"),selection:$phases){ForEach(AIBatchPhases.allCases.filter{$0 != .dialogueOnly || castAvailable != false},id:\.self){Text($0.title).tag($0)}}.accessibilityIdentifier("AIBatchPhases")
                     if castAvailable == false,phases != .dialogueOnly {Text(AIAnalysisError.dialogueOnlyNoCharacters.localizedDescription).font(.footnote).accessibilityIdentifier("AIBatchNoCast")}
                     HStack {
@@ -792,6 +937,7 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                             if let page=enteredFirst,page>1 {setRange(page-1,max(page-1,enteredLast ?? last))}
                         }) {Text(l("FirstInput","First page"))}.labelsHidden().accessibilityIdentifier("AIBatchFirstPage")
                     }
+                    if availableChapters.upperBound>1 {rangeSlider(firstControl:true)}
                     HStack {
                         Text(l("LastInput","Last page"))
                         TextField(l("LastInput","Last page"),text:$lastText).keyboardType(.numberPad)
@@ -804,6 +950,7 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                             if let page=enteredLast,let start=enteredFirst,page>start {setRange(start,page-1)}
                         }) {Text(l("LastInput","Last page"))}.labelsHidden().accessibilityIdentifier("AIBatchLastPage")
                     }
+                    if availableChapters.upperBound>1 {rangeSlider(firstControl:false)}
                     if checkedRange==nil {
                         Text(String(format:l("InvalidRangeInput","Enter a first and last page between 1 and %d. The last page must not precede the first."),availableChapters.upperBound)).font(.footnote).accessibilityIdentifier("AIBatchInvalidRange")
                     }
@@ -811,14 +958,40 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                         guard let start=enteredFirst else{return}
                         setRange(start,maximumRangeSelected ? start:max(start,lastChapter));rangeField=nil
                     }.disabled(enteredFirst.map{lastChapter<=$0} ?? true).accessibilityIdentifier("AIBatchMaximumRange")
+                    }.disabled(consentPreparation != nil)
                 }
-                Picker(l("Connection","Connection"),selection:$connection){Text(l("None","Not selected")).tag("");ForEach(store.records){Text($0.name).tag($0.id.uuidString)}}.disabled(draft != nil || busy || offlineScope != nil)
-                if offlineScope==nil {TabSafeNavigationLink(l("Settings","AI connection settings")){AIConnectionSettingsView(store:store,connection:chatGPT,compatible:compatible)}.disabled(busy)}
+                if (draft?.phases ?? phases).infersSpeakers {
+                    Toggle(l("PrepareAudio","Prepare audio after AI analysis"),isOn:Binding(
+                        get:{prepareAudioAfterAI},
+                        set:{prepareAudioAfterAI=$0;Self.sessionPrepareAudio=$0}
+                    ))
+                        .disabled(busy).accessibilityIdentifier("AIBatchPrepareAudio")
+                }
+                if (draft?.phases ?? phases).extractsPeople {
+                    Toggle(l("SkipEarlierPeopleExtraction","Skip pages where characters were already extracted"),isOn:Binding(
+                        get:{draft?.skipsEarlierPeople ?? skipEarlierPeopleExtraction},
+                        set:{skipEarlierPeopleExtraction=$0;Self.sessionSkipEarlierPeople=$0}
+                    )).disabled(draft != nil || busy).accessibilityIdentifier("AIBatchSkipEarlierPeople")
+                    if completedPeopleRange==selectedPeopleRange,!completedPeoplePages.isEmpty {
+                        Text(String(format:l("CompletedPeopleRange","Characters already extracted: %@"),Self.compactPeoplePages(completedPeoplePages)))
+                            .font(.footnote).accessibilityIdentifier("AIBatchCompletedPeopleRange")
+                    }
+                }
+                Picker(l("Connection","AI to use"),selection:$connection){Text(l("None","Not selected")).tag("");ForEach(store.records){Text($0.name).tag($0.id.uuidString)}}.disabled(draft != nil || busy)
+                TabSafeNavigationLink(l("Settings","AI connection settings")){AIConnectionSettingsView(store:store,connection:chatGPT,compatible:compatible)}.disabled(busy)
                 if session.busy && !running {Text(l("Stopping","Waiting for the current request to stop…")).font(.footnote)}
-                if !running && !loadFailed && (draft?.complete != true || (extensionLast ?? 0) > (draft?.last ?? Int.max)) {
-                    Button(draft == nil ? l("Start","Start analysis…") : l("Resume","Resume analysis…")){prepareConsent()}.disabled(!locked || busy || !foreground || row?.modelID.isEmpty != false || !readyForChosenMode || speakerOnlyBlocked || (draft==nil && checkedRange==nil)).accessibilityIdentifier("AIBatchStart")
+                if consentPreparation != nil {
+                    ProgressView(l("PreparingConsent","Checking selected pages…")).accessibilityIdentifier("AIBatchPreparingConsent")
+                    Button(l("Cancel","Cancel")){cancelConsentPreparation()}.accessibilityIdentifier("AIBatchCancelPreparation")
+                } else if !running && !loadFailed && (draft?.complete != true || (extensionLast ?? 0) > (draft?.last ?? Int.max)) {
+                    Button(draft == nil ? l("Start","Start analysis…") : l("Resume","Resume analysis…")){prepareConsent()}.disabled(!locked || busy || !foreground || row?.modelID.isEmpty != false || !readyForChosenMode || speakerOnlyBlocked || (draft==nil && checkedRange==nil)).buttonStyle(.borderedProminent).accessibilityIdentifier("AIBatchStart")
                 }
                 if !message.isEmpty{Text(message).font(.footnote)}
+                if let failure, failure.logID != nil {
+                    TabSafeNavigationLink(l("FailureLog","Open this request’s diagnostic log")) {
+                        AIAnalysisFailureLogView(failure:failure)
+                    }.accessibilityIdentifier("AIBatchFailureDiagnostics")
+                }
             }
             if (draft != nil || loadFailed) && !running {
                 Button(discardTitle,role:.destructive){confirmDiscard=true}.disabled(!locked || busy)
@@ -829,28 +1002,50 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                     if rangeField != nil {Spacer();Button(l("RangeInputDone","Done")){finishRangeEntry()}}
                 }
             }
-            .onChange(of:first){_ in refreshAvailability()}
-            .onChange(of:last){_ in refreshAvailability()}
-            .onAppear{foreground=actuallyForeground;session.returned();open();refreshAvailability();refreshLocalList()}.onDisappear{stop();presentedRun=nil;if locked,sharedOwner==nil{let store=reviews,id=novelID,lease=leaseOwner;session.leave{store.release(id,owner:lease)};locked=false}}
-            .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)){_ in foreground=false;stop()}
+            .task(id:selectedPeopleRange) {await refreshPeopleCompletionList()}
+            .onChange(of:first){_ in if !movingRangeSlider{refreshAvailability()}}
+            .onChange(of:last){_ in if !movingRangeSlider{refreshAvailability()}}
+            .onChange(of:session.busy){_ in finishSuccessfulReturnIfReady()}
+            .onAppear{foreground=actuallyForeground;session.returned();open();refreshAvailability()}.onDisappear{cancelConsentPreparation();stop();presentedRun=nil;if locked,sharedOwner==nil{let store=reviews,id=novelID,lease=leaseOwner;session.leave{store.release(id,owner:lease)};locked=false}}
+            .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)){_ in foreground=false;cancelConsentPreparation();stop()}
             .onReceive(NotificationCenter.default.publisher(for:UIApplication.didBecomeActiveNotification)){_ in foreground=actuallyForeground}
-            .onReceive(NotificationCenter.default.publisher(for:UIScene.willDeactivateNotification)){note in if let windowScene,(note.object as? UIScene) === windowScene{foreground=false;stop()}}
+            .onReceive(NotificationCenter.default.publisher(for:UIScene.willDeactivateNotification)){note in if let windowScene,(note.object as? UIScene) === windowScene{foreground=false;cancelConsentPreparation();stop()}}
             .onReceive(NotificationCenter.default.publisher(for:UIScene.didActivateNotification)){note in if let windowScene,(note.object as? UIScene) === windowScene{foreground=actuallyForeground}}
-            .sheet(isPresented:Binding(get:{running},set:{if !$0,let shown=presentedRun,shown==session.runID{stop()}}),onDismiss:{let shown=presentedRun;presentedRun=nil;if let shown,shown==session.runID,running{stop()}}){
-                AIAnalysisProgressModal(progress:session.progress,notice:l("KeepOpen","Keep this screen open. Going to the background interrupts analysis. Completed results are saved and you can resume from where you stopped."),cancelLabel:l("Stop","Stop"),cancel:{stop()})
+            .sheet(isPresented:Binding(get:{running},set:{if !$0,let shown=presentedRun,shown==session.runID{stop()}}),onDismiss:{let shown=presentedRun;presentedRun=nil;if let shown,shown==session.runID,running{stop()};finishSuccessfulReturnIfReady()}){
+                AIAnalysisProgressModal(progress:session.progress,notice:l("KeepOpen","Keep this screen open. Going to the background interrupts analysis. Completed results are saved and you can resume from where you stopped."),cancelLabel:l("Stop","Stop"),startedAtUptime:session.startedAtUptime,recent:session.recent,cancel:{stop()})
                     .onAppear{presentedRun=session.runID}
             }
-            .alert(offlineScope == nil ? l("Send","Send this information to AI?") : l("OfflineConsent","Analyze locally?"),isPresented:$confirmSend){
-                Button(l("Cancel","Cancel"),role:.cancel){}
-                Button(offlineScope == nil ? l("SendAction","Send and analyze") : l("OfflineStart","Analyze locally")){start()}
-            } message:{Text(consentMessage)}
-            .alert(discardTitle,isPresented:$confirmDiscard){Button(l("Cancel","Cancel"),role:.cancel){};Button(l("Confirm","Confirm"),role:.destructive){do{try reviews.discard(novelID);draft=nil;loadFailed=false;message="";refreshLocalList()}catch{message=error.localizedDescription}}}
-            .confirmationDialog(String(format:l("Page","Page %d"),localScope),isPresented:$confirmLocalReview,titleVisibility:.visible){
-                Button(l("AcceptLocalPage","Confirm this page")){settleLocalPage(accept:true)}
-                Button(l("RejectLocalPage","Reject this page"),role:.destructive){settleLocalPage(accept:false)}
-                Button(l("Cancel","Cancel"),role:.cancel){}
-            } message:{Text(l("RejectLocalNotice","Only pending AI results for this page are affected. Rejected phases can be analyzed again."))}
-
+            .sheet(isPresented:consentPresentation(warning:true),onDismiss:finishLongConsent){
+                if let warning=longRangeNotice {
+                    AIBatchLongConsentView(title:l("ConsentTitleV2","Start AI analysis?"),
+                        warningTitle:l("LongRangeWarningHeading","Warning"),warning:warning,
+                        message:consentMessage,cancelTitle:l("Cancel","Cancel"),
+                        sendTitle:l("SendAction","Send and analyze"),
+                        cancel:{confirmSend=false},send:{
+                            sendAfterLongConsentDismisses=true
+                            confirmSend=false
+                        })
+                }
+            }
+            .alert(actionNotice?.title ?? l("ConsentTitleV2","Start AI analysis?"),isPresented:Binding(
+                get:{actionNotice != nil || consentPresentation(warning:false).wrappedValue},
+                set:{if !$0 {
+                    if actionNotice != nil {actionNotice=nil}
+                    else {consentPresentation(warning:false).wrappedValue=false}
+                }}
+            )) {
+                if actionNotice != nil {
+                    Button(NSLocalizedString("OK_button",comment:"OK"),role:.cancel){actionNotice=nil}
+                } else {
+                    Button(l("Cancel","Cancel"),role:.cancel){}
+                    Button(l("SendAction","Send and analyze")){start()}
+                }
+            } message:{Text(actionNotice?.detail ?? consentMessage)}
+            .alert(discardTitle,isPresented:$confirmDiscard){Button(l("Cancel","Cancel"),role:.cancel){};Button(l("Confirm","Confirm"),role:.destructive){do{try reviews.discard(novelID);draft=nil;useSessionOptions();loadFailed=false;message="";failure=nil}catch{message=error.localizedDescription}}}
+    }
+    private func useSessionOptions() {
+        skipEarlierPeopleExtraction=Self.sessionSkipEarlierPeople
+        prepareAudioAfterAI=Self.sessionPrepareAudio
     }
     private func open(){
         guard !locked else{return};locked=reviews.acquire(novelID,owner:leaseOwner)
@@ -858,30 +1053,47 @@ enum AIAnalysisFailurePresentation {case modal,inline}
         guard locked else{message=l("Busy","This novel is already open in another batch analysis screen.");return}
         let initial=min(max(1,initialChapter),max(1,lastChapter));setRange(initial,initial)
         do {
-            draft=try reviews.loadActive(novelID,allowPending:usesNewLocalWorkflow)
+            draft=try reviews.loadActive(novelID)
             loadFailed=false
             if let saved=draft {
-                if saved.directRunID != nil {
-                    guard let publishDirect else{throw AIAnalysisError.stale}
-                    if saved.hasCompletedDirectPhase {try publishDirect(saved)}
-                    if saved.complete {try reviews.discard(novelID);draft=nil;message=l("DirectDone","AI results have been applied.")}
-                } else {
-                    guard let publishLocal else{throw AIAnalysisError.stale}
-                    if saved.completedPages>0 {try publishLocal(saved)}
-                    if saved.complete {try reviews.discard(novelID);draft=nil}
-                }
+                guard let publishDirect else{throw AIAnalysisError.stale}
+                if saved.hasCompletedDirectPhase {try publishDirect(saved)}
+                if saved.complete {try completeSavedWork();return}
             }
             if let draft {
                 connection=draft.connectionID;phases=draft.phases
+                prepareAudioAfterAI=draft.prepareAudioAfterAI==true
                 if directlyResume,!draft.complete {prepareConsent()}
-            } else if connection.isEmpty {
-                let previous=offlineScope?.connection.uuidString ?? (UserDefaults.standard.string(forKey:"AIAnalysis.lastConnection.v1") ?? "")
-                connection=store.records.contains{$0.id.uuidString==previous} ? previous : store.records.first?.id.uuidString ?? ""
+            } else {
+                useSessionOptions()
+                if connection.isEmpty {
+                    let previous=UserDefaults.standard.string(forKey:"AIAnalysis.lastConnection.v1") ?? ""
+                    connection=store.records.contains{$0.id.uuidString==previous} ? previous : store.records.first?.id.uuidString ?? ""
+                }
             }
         } catch {loadFailed=true;message=error.localizedDescription}
     }
+    @State private var finishedSummary:AIBatchRunSummary?
+    private func completeSavedWork(summary:AIBatchRunSummary?=nil)throws {
+        try reviews.discard(novelID)
+        finishedSummary=summary
+        draft=nil;failure=nil
+        message=l("DirectDone","AI results have been applied.")
+        returnAfterSuccess=true
+        finishSuccessfulReturnIfReady()
+    }
+    private func finishSuccessfulReturnIfReady() {
+        // UIKit cannot safely pop the hosting controller while the progress modal
+        // is still dismissing. Very fast runs may never present the sheet.
+        guard returnAfterSuccess,!returnedSuccess,!session.busy,presentedRun==nil else{return}
+        returnedSuccess=true
+        Task { @MainActor in
+            await Task.yield()
+            onSuccessfulFinish?(finishedSummary)
+        }
+    }
     private func refreshAvailability() {
-        let saved=try? reviews.loadActive(novelID,allowPending:usesNewLocalWorkflow)
+        let saved=try? reviews.loadActive(novelID)
         if let saved {
             castAvailable = !saved.inferenceDictionary.isEmpty
         }else{
@@ -890,16 +1102,15 @@ enum AIAnalysisFailurePresentation {case modal,inline}
         if saved==nil,castAvailable==false,phases == .dialogueOnly {phases = .both}
     }
     private func stop(){guard running else{return};session.stop();message=l("Stopped","Stopped. Saved results are kept; resume explicitly to continue.")}
-    private var planDetails:String {
-        guard let plan=previewPlan else{return ""}
-        func list(_ work:[AIBatchDraft.PhaseWork])->String {
-            work.prefix(12).map{String($0.chapter)+" · "+($0.mode == .people ? l("People","Character extraction"):l("Dialogue","Speaker inference"))}.joined(separator:", ")+(work.count>12 ? " …":"")
-        }
-        let action=offlineScope == nil ? l("PlanSend","Phases to send (%d): %@") : l("OfflinePlan","Local phases to run (%d): %@")
-        return "\n\n"+String(format:action,plan.remaining.count,list(plan.remaining))+"\n"+String(format:l("PlanSkip","Already saved or not needed (%d): %@"),plan.saved.count+plan.notNeeded.count,list(plan.saved+plan.notNeeded))
+    private func cancelConsentPreparation() {
+        consentPreparation?.cancel()
+        consentPreparation=nil
+    }
+    private func showActionFailure(_ error:Error) {
+        actionNotice=ActionNotice(title:l("CannotStart","Could not start AI analysis"),detail:error.localizedDescription)
     }
     private func prepareConsent() {
-        guard readyForChosenMode else{return}
+        guard !busy,readyForChosenMode else{return}
         if draft==nil {
             guard let range=checkedRange else{return}
             setRange(range.lowerBound,range.upperBound);rangeField=nil
@@ -907,240 +1118,177 @@ enum AIAnalysisFailurePresentation {case modal,inline}
         consentIdentity=row?.analysisIdentity ?? "";reviewedBatch=nil;previewPlan=nil
         do{
             guard let row else{throw AIAnalysisError.noConnection}
-            let activeRule=try rule();var value:AIBatchDraft
+            let activeRule=try rule()
+            let value:AIBatchDraft
             if let draft {
                 guard draft.identityHash==AIAnalysisSnapshot.digest(row.analysisIdentity),draft.connectionID==row.id.uuidString else{throw AIAnalysisError.stale}
                 value=try draft.extending(to:extensionLast ?? draft.last)
             }else{
-                value=try AIBatchDraft.begin(first:first,last:last,source:inputLoad(first),rule:activeRule,connectionID:row.id.uuidString,identity:row.analysisIdentity,phases:phases)
-                if startsDirect {value.directRunID=UUID().uuidString}
-                if usesNewLocalWorkflow {value.localPendingRunID=UUID().uuidString}
+                var new=try AIBatchDraft.begin(first:first,last:last,source:load(first),rule:activeRule,connectionID:row.id.uuidString,identity:row.analysisIdentity,phases:phases)
+                new.directRunID=UUID().uuidString
+                new.skipEarlierPeopleExtraction=skipEarlierPeopleExtraction
+                value=new
             }
             try value.validateSpeakerOnlyCast()
-            let plan=try planFor(value,rule:activeRule)
-            previewPlan=plan;reviewedBatch=value
-            if plan.remaining.isEmpty {
-                message=l("NothingRemaining","All selected phases already have saved results. Nothing was sent.")+planDetails
-                return
+            try checkPhasePlan(for:value,rule:activeRule) { plan in
+                previewPlan=plan;reviewedBatch=value
+                if plan.remaining.isEmpty {
+                    actionNotice=ActionNotice(title:l("ConsentNothingV2","There’s nothing to send for these pages."),
+                        detail:Self.consentPlanSummary(plan,localization:.main))
+                } else {
+                    confirmSend=true
+                }
             }
-            confirmSend=true
-        }catch{message=error.localizedDescription}
+        }catch{showActionFailure(error)}
+    }
+    private func checkPhasePlan(for value:AIBatchDraft, rule activeRule:String,
+                                complete:@escaping(AIBatchDraft.PhasePlan)throws->Void)throws {
+        // Open a Realm from the same configuration on the worker. Never
+        // pass a live Realm or UIKit-owned loader to another thread.
+        let configuration=try RealmUtil.GetRealm().configuration
+        let work=Task.detached(priority:.userInitiated) {
+            try autoreleasepool {
+                try Task.checkCancellation()
+                let realm=try Realm(configuration:configuration)
+                return try AIAnalysisRealmStore.consentPhasePlan(realm:realm,draft:value,rule:activeRule)
+            }
+        }
+        consentPreparation=Task { @MainActor in
+            do{
+                let plan=try await withTaskCancellationHandler(operation:{try await work.value},onCancel:{work.cancel()})
+                try Task.checkCancellation()
+                consentPreparation=nil
+                guard actuallyForeground,row?.analysisIdentity==consentIdentity else{return}
+                guard try rule()==activeRule else{throw AIAnalysisError.stale}
+                try complete(plan)
+            } catch is CancellationError {
+                if !Task.isCancelled {consentPreparation=nil}
+            } catch {
+                if !Task.isCancelled {consentPreparation=nil;showActionFailure(error)}
+            }
+        }
     }
     private func start(){
         guard locked,!busy,foreground,actuallyForeground,readyForChosenMode,let row,row.analysisIdentity==consentIdentity else{return}
+        failure=nil
         do {
-            if let offlineScope {guard row.id==offlineScope.connection,usesNewLocalWorkflow else{throw AIAnalysisError.stale}}
+            let activeRule=try rule()
             let initial:AIBatchDraft
             if draft != nil {
-                guard let saved=try reviews.loadActive(novelID,allowPending:usesNewLocalWorkflow),
+                guard let saved=try reviews.loadActive(novelID),
                       saved.identityHash==AIAnalysisSnapshot.digest(row.analysisIdentity),saved.connectionID==row.id.uuidString else{throw AIAnalysisError.stale}
                 initial=try saved.extending(to:extensionLast ?? saved.last)
             } else {
-                var value=try AIBatchDraft.begin(first:first,last:last,source:inputLoad(first),rule:rule(),connectionID:row.id.uuidString,identity:row.analysisIdentity,phases:phases)
-                value.localPendingRunID=reviewedBatch?.localPendingRunID
+                var value=try AIBatchDraft.begin(first:first,last:last,source:load(first),rule:activeRule,connectionID:row.id.uuidString,identity:row.analysisIdentity,phases:phases)
                 value.directRunID=reviewedBatch?.directRunID
-                guard value.directRunID != nil || value.localPendingRunID != nil else{throw AIAnalysisError.stale}
+                value.skipEarlierPeopleExtraction=reviewedBatch?.skipEarlierPeopleExtraction
+                guard value.directRunID != nil else{throw AIAnalysisError.stale}
                 initial=value
             }
             try initial.validateSpeakerOnlyCast()
             guard let reviewedBatch,initial.pages==reviewedBatch.pages,initial.last==reviewedBatch.last,
-                  initial.directRunID==reviewedBatch.directRunID,initial.localPendingRunID==reviewedBatch.localPendingRunID,
-                  try planFor(initial,rule:rule())==previewPlan else{throw AIAnalysisError.stale}
-            try reviews.save(initial);draft=initial;extensionLast=nil
-            if initial.directRunID != nil,!initial.hasCompletedDirectPhase {
-                guard let beginDirect else{throw AIAnalysisError.stale}
-                try beginDirect(initial)
+                  initial.directRunID==reviewedBatch.directRunID else{throw AIAnalysisError.stale}
+            try checkPhasePlan(for:initial,rule:activeRule) { plan in
+                guard plan==previewPlan else{throw AIAnalysisError.stale}
+                try startApproved(initial,connection:row)
             }
-            if initial.directRunID != nil,initial.hasCompletedDirectPhase {
+        }catch{showActionFailure(error)}
+    }
+    private func startApproved(_ approved:AIBatchDraft,connection row:AIConnectionRecord)throws {
+        var initial=approved
+        initial.prepareAudioAfterAI=prepareAudioAfterAI && initial.phases.infersSpeakers ? true : nil
+        try reviews.save(initial);draft=initial;extensionLast=nil
+        if initial.directRunID != nil,!initial.hasCompletedDirectPhase {
+            guard let beginDirect else{throw AIAnalysisError.stale}
+            try beginDirect(initial)
+        }
+        if initial.directRunID != nil,initial.hasCompletedDirectPhase {
+            guard let publishDirect else{throw AIAnalysisError.stale}
+            try publishDirect(initial)
+        }
+        var appliedFrontier=initial.directRunID != nil ? initial.latestDirectPhase:nil
+        let client=try AIConfiguredAnalysisClient(store:store,id:row.id,chatGPT:chatGPT,compatible:compatible)
+        message=""
+        let earlierPeoplePages=previewPlan?.earlierPeoplePages ?? []
+        let ruleIdentity=initial.ruleIdentity
+        session.start(initial,load:load,rule:rule,client:client,context:row.effectiveCapacity().context,phaseAlreadySaved:{source,mode in
+            guard mode == .people,earlierPeoplePages.contains(source.chapter) else{return false}
+            let realm=try RealmUtil.GetRealm()
+            guard ManualDialoguePeopleCompletion.matches(realm,novelID:source.novelID,chapter:source.chapter,hash:source.hash,rule:ruleIdentity)
+            else{throw AIAnalysisError.stale}
+            return true
+        },checkpoint:{value in
+            try reviews.save(value);draft=value
+            if value.directRunID != nil,let frontier=value.latestDirectPhase,frontier != appliedFrontier {
                 guard let publishDirect else{throw AIAnalysisError.stale}
-                try publishDirect(initial)
+                try publishDirect(value);appliedFrontier=frontier
             }
-            var appliedFrontier=initial.directRunID != nil ? initial.latestDirectPhase:nil
-            let client:AITextCompleting
-            if let offlineScope {client=offlineScope.client}
-            else {client=try AIConfiguredAnalysisClient(store:store,id:row.id,chatGPT:chatGPT,compatible:compatible)}
-            try initial.validateCurrent(rule:rule(),load:inputLoad);message=""
-            let ownRun=initial.localPendingRunID
-            let sessionLoad:(Int)throws->AIAnalysisSnapshot={chapter in
-                if let ownRun,let localLoad{return try localLoad(chapter,ownRun)}
-                return try load(chapter)
+        },complete:{value in
+            do {
+                let wantsAudio=value.prepareAudioAfterAI==true && value.phases.infersSpeakers
+                let through=value.postAnalysisAudioEndChapter
+                var summary=session.resultSummary
+                summary?.noAudioTarget=wantsAudio && through==nil
+                try completeSavedWork(summary:summary)
+                if wantsAudio,let through {onPostAnalysisAudio?(through)}
+                summary?.recordNoticeIfLong(failed:false)
+            } catch {
+                session.resultSummary?.recordNoticeIfLong(failed:true)
+                message=error.localizedDescription
             }
-            session.start(initial,load:sessionLoad,rule:rule,client:client,context:row.effectiveCapacity().context,failureLog:offlineScope?.diagnostics,keepAwake:offlineScope==nil,phaseAlreadySaved:{source,mode in
-                ownRun != nil ? (try localReceipt?(source,mode) ?? false):false
-            },checkpoint:{value in
-                try reviews.save(value);draft=value
-                if value.directRunID != nil,let frontier=value.latestDirectPhase,frontier != appliedFrontier {
-                    guard let publishDirect else{throw AIAnalysisError.stale}
-                    try publishDirect(value);appliedFrontier=frontier
-                }
-                if ownRun != nil,value.completedPages>0 {
-                    guard let publishLocal else{throw AIAnalysisError.stale}
-                    try publishLocal(value);refreshLocalList()
-                }
-            },complete:{_ in
-                do {
-                    try reviews.discard(novelID);draft=nil
-                    if ownRun != nil {refreshLocalList();message=l("LocalPendingReady","Results are active for playback and pending review.")}
-                    else {message=l("DirectDone","AI results have been applied.")}
-                }catch{message=error.localizedDescription}
-            },failed:{error in
-                message=session.progress+"\n"+AIChatGPTConnection.errorMessage(error)
-                if let reset=(error as? AIAnalysisFailureContext)?.resetDate{message += "\n"+NSLocalizedString("IrodoriL10n_Estimated_availability",value:"Estimated availability: ",comment:"")+reset.formatted(date:.abbreviated,time:.shortened)}
-                if let saved=try? reviews.loadActive(novelID,allowPending:usesNewLocalWorkflow){draft=saved}
-            })
-        }catch{message=error.localizedDescription}
+        },failed:{error in
+            session.resultSummary?.recordNoticeIfLong(failed:true)
+            failure=AIAnalysisFailure.make(error,mode:draft?.nextStage ?? initial.nextStage,connectionID:row.id.uuidString)
+            message=session.progress+"\n"+AIChatGPTConnection.errorMessage(error)
+            if let reset=(error as? AIAnalysisFailureContext)?.resetDate{message += "\n"+NSLocalizedString("IrodoriL10n_Estimated_availability",value:"Estimated availability: ",comment:"")+reset.formatted(date:.abbreviated,time:.shortened)}
+            if let saved=try? reviews.loadActive(novelID){draft=saved}
+        })
     }
 
 }
 
-#if DEBUG && targetEnvironment(simulator)
-/// Off by default. Only a separately supplied synthetic fixture creates it.
 @available(iOS 16, *)
-@MainActor final class AIBatchOfflinePendingPreview {
-    final class BlockedTransport:AIConnectionHTTP,AIConnectionBrowser {
-        func send(_ request:URLRequest)async throws->(Data,Int){throw AIAnalysisError.noConnection}
-        func authorize(makeURL:@escaping(URL)throws->URL)async throws->[URLQueryItem]{throw AIAnalysisError.noConnection}
-        func cancel(){}
-    }
-    final class Provider:AITextCompleting {
-        let personID:String
-        private(set) var completed=0
-        var failBeforeRequest: Int?
-        var extractsSyntheticPerson = false
-        var usesCrossPageBirth = false
-        var zeroSecondDialogue = false
-        let recordsResponseBody=false
-        init(personID:String){self.personID=personID}
-        func complete(_ prompt:AIAnalysisPrompt)async throws->String {
-            let input=try JSONSerialization.jsonObject(with:Data(prompt.user.utf8)) as? [String:Any]
-            guard let page=input?["page_text"] as? String,Self.bodies.contains(page) else{throw AIAnalysisError.stale}
-            if failBeforeRequest == completed {
-                failBeforeRequest = nil
-                throw AIAnalysisError.quota
+@MainActor private struct AIBatchLongConsentView: View {
+    let title:String,warningTitle:String,warning:String,message:String,cancelTitle:String,sendTitle:String
+    let cancel:()->Void,send:()->Void
+    var body:some View {
+        VStack(spacing:0) {
+            ScrollView {
+                VStack(alignment:.leading,spacing:16) {
+                    Text(title).font(.title2).bold().accessibilityAddTraits(.isHeader)
+                    VStack(alignment:.leading,spacing:8) {
+                        Label(warningTitle,systemImage:"exclamationmark.triangle.fill")
+                            .font(.headline).foregroundStyle(.red)
+                            .accessibilityAddTraits(.isHeader)
+                        Text(warning).font(.body.weight(.semibold))
+                            .accessibilityIdentifier("AIBatchLongWarning")
+                    }
+                    .padding(12)
+                    .frame(maxWidth:.infinity,alignment:.leading)
+                    .background(Color.red.opacity(0.10),in:RoundedRectangle(cornerRadius:12))
+                    Text(message).font(.body).accessibilityIdentifier("AIBatchLongConsentDetails")
+                }
+                .frame(maxWidth:.infinity,alignment:.leading)
+                .padding()
             }
-            completed+=1
-            let response:[String:Any]
-            if let targets=input?["targets"] as? [[String:Any]] {
-                let selected = usesCrossPageBirth ?
-                    (input?["dictionary"] as? [[String: Any]])?.first(where: { $0["name"] as? String == "小桃" })?["id"] as? String : nil
-                response=["assignments":targets.compactMap{row in
-                    (row["quote_id"] as? String).map{["quote_id":$0,"person_id":zeroSecondDialogue && page == Self.bodies[1] ? "UNKNOWN" : (selected ?? personID)]}
-                }]
-            } else if usesCrossPageBirth && page.contains("小桃が来た") {
-                response=["people": [["candidate_id":"new-tou","name":"小桃","evidence":"小桃が来た"]]]
-            } else if extractsSyntheticPerson && page.contains("小梅が来た") {
-                response=["people": [["candidate_id":"new-ko","name":"小梅","evidence":"小梅が来た"]]]
-            } else {
-                response=["people": [] as [[String:String]]]
+            .accessibilityIdentifier("AIBatchLongConsentScroll")
+            Divider()
+            VStack(spacing:6) {
+                Button(action:send) {Text(sendTitle).multilineTextAlignment(.center).frame(maxWidth:.infinity)}
+                    .buttonStyle(.borderedProminent).controlSize(.large)
+                    .accessibilityIdentifier("AIBatchLongConsentSend")
+                Button(role:.cancel,action:cancel) {Text(cancelTitle).multilineTextAlignment(.center).frame(maxWidth:.infinity,minHeight:44)}
+                    .buttonStyle(.borderless)
+                    .accessibilityIdentifier("AIBatchLongConsentCancel")
             }
-            return String(decoding:try JSONSerialization.data(withJSONObject:response),as:UTF8.self)
+            .padding(.horizontal)
+            .padding(.vertical,8)
+            .background(.regularMaterial)
         }
-        private static let bodies=AIBatchOfflinePendingPreview.bodies
-    }
-    static let bodies=["甲は言った。「一つ目」 次郎。「手動のまま」小桃が来た。","甲は続けた。「二つ目」小梅が来た。"]
-    let realm:Realm,novelID:String,reviews:AIBatchReviewStore,client:Provider
-    let store:AIConnectionStore,connection:UUID,diagnostics:AIResponseLogStore
-    private let chat:AIChatGPTConnection,compatible:AICompatibleConnection
-    private let authoredFixture: IsolatedCurrentStateFixture?
-
-    init(directory:URL, managedAuthored: Bool = false, wireRun: UUID? = nil)throws {
-        guard directory.isFileURL,
-              directory.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path ==
-                FileManager.default.temporaryDirectory.resolvingSymlinksInPath().standardizedFileURL.path,
-              !FileManager.default.fileExists(atPath:directory.path) else{throw AIAnalysisError.stale}
-        try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false)
-        let id=UUID(),novelID=wireRun.map { "synthetic-current-wire-" + $0.uuidString } ?? ("synthetic-offline-"+id.uuidString)
-        self.novelID=novelID
-        let base = try Realm(configuration:.init(inMemoryIdentifier:id.uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
-        if managedAuthored {
-            let types = base.schema.objectSchema.compactMap { $0.objectClass as? ObjectBase.Type } +
-                [AIReviewBodyAuthorityRecord.self, AIReviewCurrentAssignmentRecord.self]
-            let fixture = try IsolatedCurrentStateFixture(objectTypes:types)
-            authoredFixture = fixture
-            realm = try fixture.open()
-        } else { authoredFixture = nil; realm = base }
-        let p=RealmManualDialoguePerson(),q=RealmManualDialoguePerson()
-        let book=RealmNovel();book.novelID=novelID;book.title="Offline synthetic review";book.type = .UserCreated
-        book.dialogueDetectionRuleRaw=DialogueDetectionRule.japanese.rawValue
-        book.m_lastChapterStoryID=RealmStoryBulk.CreateUniqueID(novelID:novelID,chapterNumber:2)
-        p.novelID=novelID;p.name="甲";q.novelID=novelID;q.name="次郎"
-        client=Provider(personID:p.id)
-        reviews=AIBatchReviewStore(directory:directory.appendingPathComponent("reviews",isDirectory:true))
-        diagnostics=AIResponseLogStore(file:directory.appendingPathComponent("diagnostics.json"),responseRecording:{_ in false},
-            successRecording:{_ in false},successfulRequestRecording:{_ in false})
-        let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets())
-        self.store=store
-        let connection=try store.addCompatible(baseURL:"https://offline-preview.invalid",key:"",context:16_000)
-        self.connection=connection
-        var row=try store.record(connection)
-        row.models=[.init(id:"offline-fixture",name:"Offline fixture",efforts:[])]
-        row.modelID="offline-fixture";row.status = .connected;try store.update(row)
-        let transport=BlockedTransport()
-        chat=AIChatGPTConnection(store:store,http:transport,browser:transport)
-        compatible=AICompatibleConnection(store:store,http:transport)
-        try realm.write {
-            realm.add(book);realm.add([p,q])
-            for (offset,body) in Self.bodies.enumerated() {
-                RealmStoryBulk.SetStoryWith(realm:realm,story:.init(url:"",subtitle:"",content:body,novelID:novelID,chapterNumber:offset+1,downloadDate:Date(timeIntervalSince1970:0)))
-            }
-            guard let manual=ManualDialogueDetector.candidates(Self.bodies[0],rule:.japanese).last else{throw AIAnalysisError.stale}
-            guard !managedAuthored else { return }
-            let a=RealmManualDialogueAssignment()
-            a.novelID=novelID;a.chapterNumber=1;a.contentHash=ManualDialogueDetector.hash(Self.bodies[0])
-            a.location=manual.range.location;a.length=manual.range.length;a.kind="person";a.personID=q.id
-            realm.add(a)
-        }
-        if managedAuthored {
-            for (index, body) in Self.bodies.enumerated() {
-                let head = AIAnalysisRealmStore.IsolatedBodyRetirement.Head(page: .init(novelID: novelID, chapter: index + 1,
-                    contentHash: ManualDialogueDetector.hash(body), ruleIdentity: DialogueDetectionRule.japanese.rawValue),
-                    version: 1, token: UUID())
-                let authority = try AIAnalysisRealmStore.IsolatedBodyRetirement(realm: realm, authorizedHead: head)
-                try AIAnalysisRealmStore.IsolatedAuthoredEnrollment.enroll(authority, head: head)
-            }
-            guard let manual = ManualDialogueDetector.candidates(Self.bodies[0], rule: .japanese).last else { throw AIAnalysisError.stale }
-            try realm.write {
-                try ManualDialogueStore.setDialogueRanges(realm: realm, novelID: novelID, chapter: 1,
-                    hash: ManualDialogueDetector.hash(Self.bodies[0]), ranges: [manual.range], kind: "person", personID: q.id, speakerID: "")
-            }
-        }
-    }
-
-    func snapshot(_ chapter:Int,run:String?=nil)throws->AIAnalysisSnapshot {
-        try AIAnalysisRealmStore.snapshot(realm:realm,novelID:novelID,chapter:chapter,excludingPendingRunID:run)
-    }
-    func rule()throws->String {try AIAnalysisRealmStore.batchRule(realm:realm,novelID:novelID)}
-    func saved(_ snapshot:AIAnalysisSnapshot,mode:AIAnalysisMode)throws->Bool {
-        guard snapshot.novelID==novelID else{throw AIAnalysisError.stale}
-        return AIAnalysisRealmStore.hasPendingPhase(realm:realm,snapshot:snapshot,rule:try rule(),mode:mode)
-    }
-    func publish(_ draft:AIBatchDraft)throws {
-        guard draft.novelID==novelID,draft.localPendingRunID != nil else{throw AIAnalysisError.stale}
-        try realm.write{try AIAnalysisRealmStore.materializeIsolatedPending(realm:realm,draft:draft)}
-    }
-    func settle(_ chapter:Int,accept:Bool)throws {
-        guard (1...2).contains(chapter) else{throw AIAnalysisError.stale}
-        try realm.write{try AIAnalysisRealmStore.settleIsolatedPending(realm:realm,novelID:novelID,chapters:[chapter],accept:accept)}
-    }
-    func pageView(_ page:Int)->AIBatchAnalysisView {
-        AIBatchAnalysisView(novelID:novelID,initialChapter:page,lastChapter:2,store:store,chatGPT:chat,compatible:compatible,
-            load:{try self.snapshot($0)},rule:{try self.rule()},
-            localLoad:{try self.snapshot($0,run:$1)},localReceipt:{try self.saved($0,mode:$1)},
-            publishLocal:{try self.publish($0)},localReviewChapters:{
-                AIAnalysisRealmStore.pendingReviewChapters(realm: self.realm, novel: self.novelID)
-            },settleLocal:{try self.settle($0,accept:$1)},reviews:reviews,offlineScope:.init(client:client,connection:connection,diagnostics:diagnostics))
-    }
-
-    func makeOrdinaryPreview()throws->ManualDialogueViewController {
-        guard let screen=ManualDialogueViewController.makeIsolatedPreview(realm:realm,novelID:novelID) else{throw AIAnalysisError.stale}
-        screen.isolatedOfflineBatchEntry={[weak screen,self] in
-            guard let screen,let nav=screen.navigationController else{return}
-            nav.pushViewController(UIHostingController(rootView:self.pageView(screen.chapterNumber)),animated:true)
-        }
-        return screen
+        .presentationDragIndicator(.visible)
+        .accessibilityAction(.escape,cancel)
     }
 }
-#endif
 
 @available(iOS 16, *)
 @MainActor struct AIAnalysisFailureLogView:View {
@@ -1160,6 +1308,7 @@ enum AIAnalysisFailurePresentation {case modal,inline}
 @available(iOS 16, *)
 @MainActor enum AIAnalysisUIFixture {
     final class HTTP:AIConnectionHTTP {
+        private var batchFailureSent=false
         func send(_ request:URLRequest)async throws->(Data,Int) {
             if request.url!.path.hasSuffix("/api/v1/models"){
                 if ProcessInfo.processInfo.arguments.contains("-AIAnalysisTestingCapacity"){return(try JSONSerialization.data(withJSONObject:["models":[["key":"fixture-model","type":"llm","max_context_length":262144,"loaded_instances":[["id":"fixture-model","config":["context_length":32768]]]]]]),200)}
@@ -1169,6 +1318,10 @@ enum AIAnalysisFailurePresentation {case modal,inline}
             else{try await Task.sleep(nanoseconds:ProcessInfo.processInfo.arguments.contains("-AIAnalysisTestingModalHold") ? 30_000_000_000 : ProcessInfo.processInfo.arguments.contains("-AIAnalysisTestingSlow") ? 8_000_000_000 : 1_500_000_000)}
             if request.url!.path.hasSuffix("/models"){return(try JSONSerialization.data(withJSONObject:["data":[["id":"fixture-model"]]]),200)}
             let flags=ProcessInfo.processInfo.arguments
+            if flags.contains("-ManualDialogueBatchFailOnce"),!batchFailureSent {
+                batchFailureSent=true
+                return (try JSONSerialization.data(withJSONObject:["model":"fixture-model","choices":[["finish_reason":"stop","message":["content":"BATCH_REQUEST_EXPECTED_DIAGNOSTIC"]]]]),200)
+            }
             if flags.contains("-AIAnalysisTestingFailureQuota"){throw AIAnalysisFailureContext(underlying:AIAnalysisError.quota,resetDate:flags.contains("-AIAnalysisTestingResetDate") ? Date(timeIntervalSince1970:2_000_000_000) : nil)}
             if flags.contains("-AIAnalysisTestingFailureSafety"){throw AIPCCError.guardrailViolation}
             if flags.contains("-AIAnalysisTestingFailureNetwork"){throw URLError(.notConnectedToInternet)}
@@ -1183,6 +1336,9 @@ enum AIAnalysisFailurePresentation {case modal,inline}
                     rows.append(["quote_id": last["quote_id"]!, "person_id": "p-b"])
                 }
                 result = ["assignments": rows]
+            }
+            else if flags.contains("-ManualDialogueAliasSuggestionFixture"){
+                result=["people":[],"alias_suggestions":[["person_id":"p-a","name":"エーさん","evidence":"Synthetic Aはエーさんと呼ばれていた。"]]]
             }
             else if flags.contains("-ManualDialogueOnePagePeopleFixture"){result=["people":[["candidate_id":"p0","name":"Synthetic A","evidence":"Synthetic Aは答えた"]]]}
             else if flags.contains("-ManualDialogueBatchFixture") {let names=flags.contains("-ManualDialogueBatchMergeFixture") ? ["次郎太","太次郎","次郎"]:["次郎"];let name=names.first{(input["page_text"] as? String ?? "").contains($0+"が登場")};result=["people":name.map{[["candidate_id":"p0","name":$0,"evidence":$0+"が登場"]]} ?? []]}

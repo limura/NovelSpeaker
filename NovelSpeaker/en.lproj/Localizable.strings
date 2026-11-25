@@ -4298,7 +4298,9 @@ First release.
 "AIBatch_Progress" = "Completed pages: %d / %d";
 "AIBatch_First" = "First page: %d";
 "AIBatch_Last" = "Last page: %d";
-"AIBatch_Connection" = "Connection";
+"AIBatch_Connection" = "AI to use";
+"AIBatch_Introduction" = "The selected AI reads the novel text to find characters or infer who is speaking. Results are added only for new characters and unassigned dialogue. Existing characters and assignments are kept. Requests may fail, take time, use your allowance, or incur charges.";
+"AIBatch_FailureLog" = "Open this request’s diagnostic log";
 "AIBatch_None" = "Not selected";
 "AIBatch_Settings" = "AI connection settings";
 "AIBatch_Stop" = "Stop";
@@ -4437,3 +4439,81 @@ First release.
 
 "SettingsViewController_CloudEnableHeldLocalReview" = "iCloud sync did not start because this device has AI review history. Your local data has been kept.";
 "SettingsViewController_CloudEnableHeldUnreadable" = "iCloud sync did not start because this device’s local data could not be checked.";
+
+"Dialogue_ChapterCapacityExceeded" = "This page reached the dialogue assignment storage limit. Existing assignments were kept.";
+
+"Dialogue_AIReviewTitle" = "Review AI results…";
+"Dialogue_AIReviewCurrentPage" = "This page";
+"Dialogue_AIReviewFirstPage" = "First page";
+"Dialogue_AIReviewLastPage" = "Last page";
+"Dialogue_AIReviewPreview" = "Continue";
+"Dialogue_AIReviewInvalidRange" = "Enter a valid page range.";
+"Dialogue_AIReviewEmpty" = "No unconfirmed AI results in this range.";
+"Dialogue_AIReviewCounts" = "Pages %d–%d: %d characters and %d dialogue assignments.";
+"Dialogue_AIReviewDecisionHelp" = "Confirming removes the “AI inference” mark from dialogue in this range.\nRejecting returns speaker assignments marked “AI inference” in this range to unassigned.";
+"Dialogue_AIReviewPersonDecisionHelp" = "Confirming removes the mark from AI-suggested characters in this range. Rejecting removes those not used by any remaining assignments.";
+"Dialogue_AIReviewAccept" = "Confirm";
+"Dialogue_AIReviewReject" = "Reject";
+"Dialogue_AIReviewChanged" = "Results could not be saved. Check the current results and try again.";
+"Dialogue_AIReviewBadge" = "AI inference";
+"Dialogue_AIReviewUnfinished" = "Finish the current analysis or discard unfinished work before reviewing results. Already applied results are kept.";
+"Dialogue_AIReviewRetained" = "%d characters will be kept if you reject because other assignments still use them.";
+
+"AIBatch_ConsentTitleV2" = "Start AI analysis?";
+"AIBatch_ConsentExtractPagesV2" = "Character extraction: %d page(s)";
+"AIBatch_ConsentDialoguePagesV2" = "Speaker assignment: %d page(s)";
+"AIBatch_ConsentNothingV2" = "There’s nothing to send for these pages.";
+"AIBatch_ConsentPrivacyV2" = "The AI receives relevant page text, dialogue information, and the character dictionary. Character extraction may also send approved voice and bundled icon information, but not images. Don’t send information you cannot share. Provider limits or charges may apply.";
+
+"Dialogue_AIReviewEmptyNovel" = "No unconfirmed AI results in this novel.";
+"Dialogue_AIReviewRangeTitle" = "Review AI results";
+"Dialogue_AIReviewPendingPagesHelp" = "Only pages with unconfirmed AI results will be affected.";
+"Dialogue_AIReviewPendingPages" = "Pages with unconfirmed results";
+"Dialogue_AIReviewPendingSelection" = "Pages to review: %d of %d";
+"Dialogue_AIReviewAllPending" = "Select all unconfirmed pages";
+
+"Dialogue_AIReviewStepBack" = "Decrease %@ by one page";
+"Dialogue_AIReviewStepForward" = "Increase %@ by one page";
+
+"AIBatch_ConsentSentPagesHeading" = "Pages to analyze with AI";
+
+"AIBatch_ConsentNoDialogueHeading" = "Pages skipped (no dialogue to assign)";
+"AIBatch_ConsentCompletedHeading" = "Steps skipped (already completed)";
+
+"AIBatch_LongRangeWarningHeading" = "Warning";
+
+"AIBatch_PreparingConsent" = "Checking selected pages…";
+
+"BugReport_AIDiagnosticsSwitch" = "Attach AI diagnostic logs";
+"BugReport_AIDiagnosticsWarningTitle" = "Attach AI diagnostic logs?";
+"BugReport_AIDiagnosticsWarning" = "Saved logs of successful and failed requests may contain novel text, data sent to the AI, and its replies. Logs may include other novels and connections. Leave this off if you cannot share that information with the developer.";
+"BugReport_AIDiagnosticsAllow" = "Attach logs";
+"BugReport_AIDiagnosticsUnavailableTitle" = "AI logs were not attached";
+"BugReport_AIDiagnosticsEmpty" = "No AI diagnostic logs have been saved on this device. You can create the email again without them.";
+"BugReport_AIDiagnosticsReadFailed" = "Saved AI diagnostic logs could not be read. You can create the email again without them.";
+
+"BugReport_AIDiagnosticsRecordingHelp" = "To attach AI diagnostic logs, there must be logs saved on this device. To record request text and replies, go to Settings → AI Connections, choose a connection, and turn on Save AI responses on this device. Successful responses have a separate recording option.";
+"BugReport_AIDiagnosticsOldTitle" = "Attach older AI logs?";
+"BugReport_AIDiagnosticsOldMessage" = "No AI request logs were saved in the past week. The latest log is from %@. Attach the older logs anyway?";
+
+"AIBatch_PrepareAudio" = "Prepare audio after AI analysis";
+
+"AIBatch_SkipEarlierPeopleExtraction" = "Skip pages where characters were already extracted";
+"AIBatch_CompletedPeopleRange" = "Characters already extracted: %@";
+"AIBatch_CompletedPeopleRangeSeparator" = "–";
+"AIBatch_CompletedPeopleListSeparator" = ", ";
+
+"AIBatch_CannotStart" = "Could not start AI analysis";
+
+"AIBatch_ConsentCompletedPeopleHeading" = "Steps skipped (pages already analyzed for characters)";
+"AIBatch_ResultCompleted" = "AI analysis is complete";
+"AIBatch_ResultFailed" = "AI analysis stopped due to an error";
+"AIBatch_ResultUsedPages" = "Pages analyzed with AI";
+"AIBatch_ResultElapsed" = "Elapsed time: %d min %02d sec";
+
+"AIBatch_ResultNoAudioTarget" = "There were no dialogue assignments eligible for audio preparation.";
+
+"AIBatch_ProgressDuration" = "%d min %02d sec";
+"AIBatch_ProgressElapsed" = "Elapsed time: %@";
+"AIBatch_ProgressHistoryTitle" = "Recently completed (newest first)";
+"AIBatch_ProgressHistoryEntry" = "Page %d · %@ · %@";

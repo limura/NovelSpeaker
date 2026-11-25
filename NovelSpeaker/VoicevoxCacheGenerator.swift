@@ -60,6 +60,20 @@ final class VoicevoxCacheGenerator {
     /// どの画面にいても「今CPUを使っている」事が分かるようにする。
 
     private let lock = NSLock()
+    // Serialize admission of the one-shot job with ordinary starts and stops.
+    private let commandLock = NSRecursiveLock()
+    private var boundedDialogueRevision: ManualDialogueRevision?
+    struct ManualDialogueRevision: Equatable {
+        let assignments:ManualDialoguePlaybackObservation.Inputs
+        let detectionRule:DialogueDetectionRule
+        init(realm:Realm,novelID:String) {
+            assignments=ManualDialoguePlaybackObservation.inputs(realm:realm,novelID:novelID)
+            detectionRule=DialogueRuleStore.effective(realm:realm,novelID:novelID)
+        }
+        func hasChanged(realm:Realm,novelID:String)->Bool {
+            self != Self(realm:realm,novelID:novelID)
+        }
+    }
     private var task: Task<Void, Never>?
     private var runningNovelIDUnsafe: String?
     private var runningModeUnsafe: Mode = .manual
@@ -110,9 +124,116 @@ final class VoicevoxCacheGenerator {
     // MARK: - 開始と停止
 
     func start(novelID: String, mode: Mode = .manual) {
-        guard VoicevoxCore.shared.isAcceptingSynthesisRequests else { return }
+        start(novelID:novelID,mode:mode,throughChapter:nil)
+    }
+
+    /// One job only. Never interrupt another cache generation or opt the book
+    /// into persistent cache generation beyond the authorized boundary.
+    struct AfterAIStats {
+        var created=0
+        var cached=0
+        var failed=0
+        var unavailablePages=0
+        var lastPreparedChapter:Int?
+        var missingModelCount=0
+
+        func outcome(_ reason:StopReason) -> (title:String,detail:String) {
+            let count=String(format:NSLocalizedString("AfterAI_AudioCounts",value:"Created %lld. Already cached %lld. Failed %lld.",comment:""),Int64(created),Int64(cached),Int64(failed))
+            if case .finished=reason {
+                if failed>0 || unavailablePages>0 {
+                    let missing = unavailablePages>0 ? "\n"+String(format:NSLocalizedString("AfterAI_AudioMissingPages",value:"Pages that could not be read: %lld.",comment:""),Int64(unavailablePages)) : ""
+                    let note=missingModelCount>0 ? "\n"+NSLocalizedString("AfterAI_AudioMissingVoiceModel",value:"Some selected VOICEVOX voice models are not installed.",comment:"") : ""
+                    let title=created+cached>0
+                        ? NSLocalizedString("AfterAI_AudioPartial",value:"Some audio could not be prepared",comment:"")
+                        : NSLocalizedString("AfterAI_AudioFailed",value:"Audio could not be prepared",comment:"")
+                    return (title,count+missing+note)
+                }
+                if created==0 {
+                    let detail = cached>0 ? NSLocalizedString("AfterAI_AudioCached",value:"All eligible audio was already cached.",comment:"")
+                        : NSLocalizedString("AfterAI_AudioNoEligible",value:"There was no audio eligible for pre-generation.",comment:"")
+                    return (NSLocalizedString("AfterAI_AudioNoWork",value:"No new audio to prepare",comment:""),detail)
+                }
+                let coverage=lastPreparedChapter.map { chapter in
+                    String(format:NSLocalizedString("AfterAI_AudioThroughPage",value:"Eligible audio through page %lld is ready.",comment:""),Int64(chapter))+"\n"
+                } ?? ""
+                return (NSLocalizedString("AfterAI_AudioFinished",value:"Audio pre-generation complete",comment:""),coverage+count)
+            }
+            return (NSLocalizedString("AfterAI_AudioStopped",value:"Audio pre-generation stopped",comment:""),reason.message+"\n"+count)
+        }
+    }
+
+    struct AfterAIPageProgress {
+        let chapter:Int
+        let lastChapter:Int
+        /// A checked cache hit or a completed synthesis attempt advances this
+        /// counter. The terminal result reports saved and failed separately.
+        let processed:Int
+        let eligible:Int
+
+        var percent:Int {
+            guard eligible>0 else{return 0}
+            if processed>=eligible {return 100}
+            return min(99, Int((Double(max(0,processed))/Double(eligible))*100))
+        }
+
+        var message:String {
+            String(format:NSLocalizedString("AfterAI_AudioPageProgress",value:"Page %lld/%lld %lld%%",comment:""),
+                   Int64(chapter),Int64(lastChapter),Int64(percent))
+        }
+    }
+
+    enum AfterAIEvent {
+        case chapter(AfterAIPageProgress)
+        case terminal(title:String,detail:String)
+    }
+
+    @MainActor func startAfterAI(novelID:String,throughChapter:Int?,report:@escaping @MainActor (AfterAIEvent)->Void) {
+        func notStarted(_ reason:String) {
+            report(.terminal(title:NSLocalizedString("AfterAI_AudioNoWork",value:"No new audio to prepare",comment:""),detail:reason))
+        }
+        guard let throughChapter,throughChapter>0 else {
+            return notStarted(NSLocalizedString("AfterAI_AudioNoPage",value:"This run processed no pages for speaker assignment.",comment:""))
+        }
+        guard UIApplication.shared.applicationState == .active else {
+            return notStarted(NSLocalizedString("AfterAI_AudioInactive",value:"The app was not in the foreground.",comment:""))
+        }
+        start(novelID:novelID,mode:.manual,throughChapter:throughChapter,report:report)
+    }
+
+    private func start(novelID:String,mode:Mode,throughChapter:Int?,report:(@MainActor (AfterAIEvent)->Void)?=nil) {
+        commandLock.lock();defer{commandLock.unlock()}
+        func reject(_ reason:String) {
+            guard let report else{return}
+            DispatchQueue.main.async {
+                report(.terminal(title:NSLocalizedString("AfterAI_AudioNotStarted",value:"Audio pre-generation did not start",comment:""),detail:reason))
+            }
+        }
+        var initialDialogueRevision:ManualDialogueRevision?
+        if let throughChapter {
+            guard !isRunning else {
+                return reject(NSLocalizedString("AfterAI_AudioBusy",value:"Another audio generation is in progress.",comment:""))
+            }
+            let admission=RealmUtil.RealmBlock { realm -> (Int,ManualDialogueRevision?)? in
+                guard let novel=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID) else{return nil}
+                let chapter=novel.readingChapterNumber ?? 1
+                guard chapter<=throughChapter else{return (chapter,nil)}
+                return (chapter,ManualDialogueRevision(realm:realm,novelID:novelID))
+            }
+            guard let (chapter,revision)=admission else {
+                return reject(NSLocalizedString("AfterAI_AudioMissingBook",value:"The book could not be opened.",comment:""))
+            }
+            guard let revision else {
+                let reason=String(format:NSLocalizedString("AfterAI_AudioPastEnd",value:"The reading position (page %lld) is past the last processed page (%lld).",comment:""),Int64(chapter),Int64(throughChapter))
+                return reject(reason)
+            }
+            initialDialogueRevision=revision
+        }
+        guard VoicevoxCore.shared.isAcceptingSynthesisRequests else {
+            return reject(NSLocalizedString("AfterAI_AudioUnavailable",value:"The audio engine is not accepting requests.",comment:""))
+        }
         let session = VoicevoxCore.shared.newSynthesisSession()
         stop()
+        boundedDialogueRevision=initialDialogueRevision
         // 前回の小説の物が残っていると、鍵が食い違って全部作り直しになる。
         pagePreparationLock.lock()
         preparedPages.removeAll()
@@ -123,7 +244,7 @@ final class VoicevoxCacheGenerator {
         loadedStories.removeAll()
         loadedStoriesNovelID = nil
         pagePreparationLock.unlock()
-        VoicevoxCacheGenerationState.shared.setEnabled(true, novelID: novelID)
+        if throughChapter==nil {VoicevoxCacheGenerationState.shared.setEnabled(true, novelID: novelID)}
         // 前の生成がまだ止まりきっていない事がある。必ず打ち切っておく。
         task?.cancel()
         lock.lock()
@@ -150,13 +271,18 @@ final class VoicevoxCacheGenerator {
         // 「生成中」としか出ず「本当に動いているのか」が分からない
         //(1ブロックに数十秒かかる端末があるので、その間ずっと不安になる)。
         // 先に 0% の進捗を出しておく。
-        observeManualSettings(novelID: novelID)
-        publishInitialProgress(novelID: novelID)
+        observeManualSettings(novelID:novelID,serial:serial)
+        if throughChapter == nil {publishInitialProgress(novelID: novelID, throughChapter: nil)}
 
         task = Task(priority: .utility) { [weak self] in
             guard let self = self else { return }
-            let reason = await self.run(novelID: novelID, session: session)
-            self.finish(reason: reason, serial: serial)
+            var stats=AfterAIStats()
+            let reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter,stats:&stats,report:report)
+            let effective=self.finish(reason: reason, serial: serial,reportInLegacyLog:report==nil)
+            if let report {
+                let result=stats.outcome(effective)
+                await report(.terminal(title:result.title,detail:result.detail))
+            }
         }
     }
 
@@ -164,6 +290,7 @@ final class VoicevoxCacheGenerator {
     ///   `run()` は打ち切りを一律 `.stoppedByUser` として返してくるので、
     ///   誰がなぜ止めたのかはここでしか分からない。
     func stop(reason: StopReason? = nil) {
+        commandLock.lock();defer{commandLock.unlock()}
         lock.lock()
         requestedStopReasonUnsafe = reason
         #if DEBUG && !targetEnvironment(macCatalyst)
@@ -172,6 +299,7 @@ final class VoicevoxCacheGenerator {
         lock.unlock()
         task?.cancel()
         task = nil
+        boundedDialogueRevision=nil
         let wasRunning = runningNovelID != nil
         let wasManual = runningMode == .manual
         lock.lock()
@@ -192,11 +320,13 @@ final class VoicevoxCacheGenerator {
     /// 利用者が明示的に始めた生成は、読み上げを止めても続ける。
     /// - Parameter reason: なぜ止めるのか(ログに残る)。
     func stopIfFollowingPlayback(reason: String) {
+        commandLock.lock();defer{commandLock.unlock()}
         guard runningNovelID != nil, runningMode == .followingPlayback else { return }
         stop(reason: .stoppedAutomatically(reason))
     }
 
-    private func finish(reason: StopReason, serial: Int) {
+    private func finish(reason: StopReason, serial: Int,reportInLegacyLog:Bool) -> StopReason {
+        commandLock.lock();defer{commandLock.unlock()}
         let wasManual = runningMode == .manual
         lock.lock()
         // 自分より後に始まった生成があるなら、その状態を消してはいけない。
@@ -209,7 +339,7 @@ final class VoicevoxCacheGenerator {
             // 実際に起きているという事(直す前はここで消していた)。
             // 再現手順が分からなかったので、起きた事だけでも残す。
             AppInformationLogger.AddLog(message: "[VOICEVOX音声生成] 前の生成の後始末が遅れて届きました(状態は消していません)", isForDebug: true)
-            return
+            return .stoppedAutomatically(NSLocalizedString("AfterAI_AudioSuperseded",value:"Another audio generation took over.",comment:""))
         }
         // run() は打ち切りを一律 .stoppedByUser として返してくるので、
         // stop() を呼んだ側が理由を申告していればそちらを優先する。
@@ -219,6 +349,7 @@ final class VoicevoxCacheGenerator {
         }
         requestedStopReasonUnsafe = nil
         runningNovelIDUnsafe = nil
+        boundedDialogueRevision=nil
         lastStopReasonUnsafe = reason
         #if DEBUG && !targetEnvironment(macCatalyst)
         print("[IrodoriFlow] autogen.finish t=\(Date().timeIntervalSince1970) stale=0 serial=\(serial) reason=\(reason) foreground=\(IrodoriRuntime.shared.canGenerate)")
@@ -230,8 +361,11 @@ final class VoicevoxCacheGenerator {
             self.manualSettingTokens.removeAll()
         }
         if wasManual { setIdleTimerDisabled(false) }
-        AppInformationLogger.AddLog(message: "[VOICEVOX音声生成] \(reason.message)", isForDebug: true)
+        if reportInLegacyLog {
+            AppInformationLogger.AddLog(message: "[VOICEVOX音声生成] \(reason.message)", isForDebug: true)
+        }
         notifyProgressChanged()
+        return reason
     }
 
     private func setIdleTimerDisabled(_ disabled: Bool) {
@@ -248,16 +382,18 @@ final class VoicevoxCacheGenerator {
 
     // MARK: - 本体
 
-    private func run(novelID: String, session: VoicevoxSynthesisSession) async -> StopReason {
+    private func run(novelID: String, session: VoicevoxSynthesisSession, throughChapter:Int?,stats:inout AfterAIStats,report:(@MainActor (AfterAIEvent)->Void)?) async -> StopReason {
         // 文章間・章間・一時待機も同じ生成バッチ。stop要求後も実処理が抜けるまで返却しない。
         let modelUse = VoicevoxCore.shared.beginModelUse()
         defer { withExtendedLifetime(modelUse) {} }
-        guard let start = startPosition(novelID: novelID) else {
+        guard let start = startPosition(novelID: novelID,throughChapter:throughChapter) else {
             return .failed("読み込む話が見つかりません")
         }
-        guard let lastChapterNumber = Self.lastChapterNumber(novelID: novelID) else {
+        guard let bookLastChapter = Self.lastChapterNumber(novelID: novelID) else {
             return .failed("話数が分かりません")
         }
+        let lastChapterNumber=min(bookLastChapter,throughChapter ?? bookLastChapter)
+        guard start.chapterNumber<=lastChapterNumber else{return .finished}
         lock.lock()
         lastChapterNumberUnsafe = lastChapterNumber
         lock.unlock()
@@ -269,7 +405,15 @@ final class VoicevoxCacheGenerator {
             if Task.isCancelled { return .stoppedByUser }
             if let cause = Self.currentStopCause() { return .limitReached(cause) }
 
+            let currentChapter=chapterNumber
+            func reportPage(processed:Int,eligible:Int) async {
+                if let report {
+                    await report(.chapter(.init(chapter:currentChapter,lastChapter:lastChapterNumber,processed:processed,eligible:eligible)))
+                }
+            }
+            await reportPage(processed:0,eligible:0)
             guard let prepared = preparedPage(novelID: novelID, chapterNumber: chapterNumber) else {
+                stats.unavailablePages += 1
                 // 未ダウンロードの話などは飛ばす(あとから落とされたら次回作られる)。
                 chapterNumber += 1
                 blockIndex = 0
@@ -277,16 +421,20 @@ final class VoicevoxCacheGenerator {
             }
 
             let story = prepared.story
-            let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared: prepared)
+            let bookmark = throughChapter != nil && chapterNumber==start.chapterNumber
+                ? (blockIndex: start.blockIndex, displayOffset: start.displayOffset) : nil
+            let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared:prepared,
+                requiresReadyDialogue:throughChapter != nil,bookmark:bookmark)
             var generatedCount = targets.filter { $0.blockIndex < blockIndex }.count
+            if throughChapter != nil {updateProgress(novelID:novelID,story:story,generatedCount:generatedCount,totalCount:targets.count)}
 
-            for target in targets where target.blockIndex >= blockIndex {
+            let failuresBeforePage=stats.failed
+            let eligibleTargets=targets.filter {$0.blockIndex>=blockIndex}
+            var processed=0
+            for target in eligibleTargets {
                 if Task.isCancelled { return .stoppedByUser }
                 await waitWhilePaused(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
                 if Task.isCancelled { return .stoppedByUser }
-
-                // 他の所有者と共有しつつ、画面が消えないよう手動生成中の要求を維持する。
-                if runningMode == .manual { setIdleTimerDisabled(true) }
 
                 if VoicevoxDiskCacheStore.shared.contains(novelID: novelID, chapterNumber: chapterNumber, key: target.key) {
                     // 既にある物を合成し直しはしないが、それが一時分だった場合は
@@ -296,7 +444,10 @@ final class VoicevoxCacheGenerator {
                         VoicevoxDiskCacheStore.shared.promoteToPermanent(
                             novelID: novelID, chapterNumber: chapterNumber, key: target.key)
                     }
+                    stats.cached += 1
                     generatedCount += 1
+                    processed += 1
+                    await reportPage(processed:processed,eligible:eligibleTargets.count)
                     continue
                 }
                 if let cause = Self.currentStopCause() { return .limitReached(cause) }
@@ -311,7 +462,9 @@ final class VoicevoxCacheGenerator {
                     try await VoicevoxCore.shared.synthesizeForBackgroundFill(
                         text: target.text, styleId: target.styleId, voiceIdentifier: target.voiceIdentifier,
                         novelID: novelID, chapterNumber: chapterNumber,
-                        isPermanent: runningMode == .manual, session: session, blockIndex: target.blockIndex)
+                        isPermanent: runningMode == .manual, session: session, blockIndex: target.blockIndex,
+                        requiresDiskCommit:throughChapter != nil)
+                    stats.created += 1
                 } catch is BufferedSpeculationDeferred {
                     return .stoppedAutomatically("現在の再生位置で必要な音声を優先するため")
                 } catch is CancellationError {
@@ -319,16 +472,22 @@ final class VoicevoxCacheGenerator {
                 } catch {
                     // 1ブロックの失敗で全体を止めない(記号だけのブロック等で形態素解析に
                     // 失敗する事がある)。数十分かけた生成が1件で止まる方が困る。
+                    stats.failed += 1
+                    if case .styleNotFound = error as? VoicevoxCoreError {stats.missingModelCount += 1}
                     AppInformationLogger.AddLog(message: "[VOICEVOX音声生成] 1ブロックの生成に失敗(飛ばします): \(error.localizedDescription)", isForDebug: true)
                 }
 
                 generatedCount += 1
+                processed += 1
+                await reportPage(processed:processed,eligible:eligibleTargets.count)
                 updateProgress(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
             }
 
+            if !eligibleTargets.isEmpty,stats.failed==failuresBeforePage {stats.lastPreparedChapter=chapterNumber}
             chapterNumber += 1
             blockIndex = 0
         }
+        if Task.isCancelled {return .stoppedByUser}
         return .finished
     }
 
@@ -393,14 +552,15 @@ final class VoicevoxCacheGenerator {
     /// 開始直後に出す進捗。
     /// 最初の1ブロックが出来るまで何も出ないと、押した直後に「本当に動いているのか」が
     /// 分からない(1ブロックに数十秒かかる端末がある)。
-    private func publishInitialProgress(novelID: String) {
+    private func publishInitialProgress(novelID: String,throughChapter:Int?) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            guard let start = self.startPosition(novelID: novelID) else {
+            guard let start = self.startPosition(novelID: novelID,throughChapter:throughChapter) else {
                 self.notifyProgressChanged()
                 return
             }
-            let lastChapterNumber = Self.lastChapterNumber(novelID: novelID)
+            let lastChapterNumber = Self.lastChapterNumber(novelID:novelID).map{min($0,throughChapter ?? $0)}
+            guard lastChapterNumber.map({start.chapterNumber<=$0}) ?? false else{return}
             self.lock.lock()
             self.lastChapterNumberUnsafe = lastChapterNumber
             self.lock.unlock()
@@ -414,7 +574,10 @@ final class VoicevoxCacheGenerator {
                 self.notifyProgressChanged()
                 return
             }
-            let targets = VoicevoxCacheBlockSource.synthesisTargets(story: story, settings: settings)
+            let targets = VoicevoxCacheBlockSource.synthesisTargets(
+                prepared: StoryTextClassifier.PrepareStorySpeech(story:story,settings:settings),
+                requiresReadyDialogue:throughChapter != nil,
+                bookmark:throughChapter == nil ? nil : (start.blockIndex,start.displayOffset))
             let generatedCount = targets.filter { $0.blockIndex < start.blockIndex }.count
             self.updateProgress(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
         }
@@ -430,35 +593,44 @@ final class VoicevoxCacheGenerator {
     /// 作成済みの範囲を通り抜けるコストはページの分割処理だけで済む。
     /// これで「読んでいる所から先を埋める」という一貫した意味になり、
     /// 「どこから作ったか」を覚えておく必要も無くなる。
-    private func startPosition(novelID: String) -> VoicevoxCacheGenerationState.Position? {
-        return RealmUtil.RealmBlock { (realm) -> VoicevoxCacheGenerationState.Position? in
+    private struct StartPosition {
+        let chapterNumber:Int
+        let blockIndex:Int
+        var displayOffset:Int=0
+    }
+    private func startPosition(novelID: String, throughChapter:Int?) -> StartPosition? {
+        return RealmUtil.RealmBlock { (realm) -> StartPosition? in
             guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else { return nil }
             let chapterNumber = novel.readingChapterNumber ?? 1
+            if let throughChapter,chapterNumber>throughChapter {
+                return .init(chapterNumber:chapterNumber,blockIndex:0)
+            }
             guard let story = RealmStoryBulk.SearchStoryWith(realm: realm, novelID: novelID, chapterNumber: chapterNumber) else {
-                return VoicevoxCacheGenerationState.Position(chapterNumber: chapterNumber, blockIndex: 0)
+                return StartPosition(chapterNumber:chapterNumber,blockIndex:0)
             }
             // 読んでいる途中なら、その位置を含むブロックから作る。
             // 手前を作っても聴き直さないなら無駄になるため。
             let readLocation = story.readLocation(realm: realm)
-            let blockIndex = blockIndex(story: story, displayLocation: readLocation)
-            return VoicevoxCacheGenerationState.Position(chapterNumber: chapterNumber, blockIndex: blockIndex)
+            guard readLocation>0,let prepared=preparedPage(novelID:novelID,chapterNumber:chapterNumber) else {
+                return StartPosition(chapterNumber:chapterNumber,blockIndex:0)
+            }
+            let blocks=VoicevoxCacheBlockSource.blocks(prepared:prepared)
+            let bookmark=Self.locateBookmark(in:blocks,displayLocation:readLocation)
+            return StartPosition(chapterNumber:chapterNumber,
+                blockIndex:bookmark?.blockIndex ?? (throughChapter == nil ? 0 : blocks.count),
+                displayOffset:throughChapter == nil ? 0 : bookmark?.displayOffset ?? 0)
         }
     }
 
     /// SpeechBlockSpeaker.SetSpeechLocation() と同じ手順で、表示位置からブロック番号を求める。
-    private func blockIndex(story: Story, displayLocation: Int) -> Int {
-        guard displayLocation > 0 else { return 0 }
-        var remaining = displayLocation
-        guard let prepared = preparedPage(novelID: story.novelID, chapterNumber: story.chapterNumber) else { return 0 }
-        for (index, block) in VoicevoxCacheBlockSource.blocks(prepared: prepared).enumerated() {
-            let length = block.displayText.unicodeScalars.count
-            if remaining >= length {
-                remaining -= length
-                continue
-            }
-            return index
+    static func locateBookmark(in blocks:[CombinedSpeechBlock],displayLocation:Int)->(blockIndex:Int,displayOffset:Int)? {
+        var remaining=max(0,displayLocation)
+        for (index,block) in blocks.enumerated() {
+            let length=block.displayText.unicodeScalars.count
+            if remaining>=length {remaining-=length;continue}
+            return (index,remaining)
         }
-        return 0
+        return nil
     }
 
     // MARK: - Realm / ディスク
@@ -490,20 +662,38 @@ final class VoicevoxCacheGenerator {
         return preparedPages.prepare(story: story, settings: settings(novelID: novelID), sourceRevision: loadedStoriesRevision)
     }
 
-    private func observeManualSettings(novelID: String) {
+    /// A StorySpeaker observer can deliver the last AI write after the
+    /// one-shot job starts. It is safe only if the current playback inputs
+    /// still match the revision captured at handoff. Later edits still stop it.
+    func stopForDialogueChange(novelID:String) {
+        commandLock.lock();defer{commandLock.unlock()}
+        guard runningNovelID==novelID else{return}
+        if let revision=boundedDialogueRevision,
+           !RealmUtil.RealmBlock(block:{revision.hasChanged(realm:$0,novelID:novelID)}) {return}
+        stop(reason:.stoppedAutomatically("人物・セリフの割り当てが変更されたため"))
+    }
+
+    private func ownsObserverRun(novelID:String,serial:Int)->Bool {
+        lock.lock();defer{lock.unlock()}
+        return runningNovelIDUnsafe==novelID && runSerialUnsafe==serial
+    }
+
+    private func observeManualSettings(novelID:String,serial:Int) {
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.runningNovelID == novelID else { return }
-            func changed() {
-                guard self.runningNovelID == novelID else { return }
-                self.stop(reason: .stoppedAutomatically("人物・セリフの割り当てが変更されたため"))
+            guard let self,self.ownsObserverRun(novelID:novelID,serial:serial) else{return}
+            func changed(dialogueOnly:Bool=false) {
+                self.commandLock.lock();defer{self.commandLock.unlock()}
+                guard self.ownsObserverRun(novelID:novelID,serial:serial) else{return}
+                if dialogueOnly {self.stopForDialogueChange(novelID:novelID)}
+                else {self.stop(reason: .stoppedAutomatically("人物・セリフの割り当てが変更されたため"))}
             }
             RealmUtil.RealmBlock { realm in
                 self.manualSettingTokens = [
-                    DialogueRuleStore.observe(realm: realm, novelID: novelID) { changed() },
+                    DialogueRuleStore.observe(realm: realm, novelID: novelID) { changed(dialogueOnly:true) },
                     realm.objects(RealmSpeakerSetting.self).observe { change in if case .update = change { changed() } },
                     realm.objects(RealmSpeechSectionConfig.self).observe { change in if case .update = change { changed() } },
                     realm.objects(RealmStoryBulk.self).filter("novelID = %@", novelID).observe { change in if case .update = change { changed() } }
-                ] + ManualDialoguePlaybackObservation.observe(realm:realm,novelID:novelID,changed:changed)
+                ] + ManualDialoguePlaybackObservation.observe(realm:realm,novelID:novelID){changed(dialogueOnly:true)}
             }
         }
     }
@@ -553,6 +743,81 @@ final class VoicevoxCacheGenerator {
         let url = URL(fileURLWithPath: NSHomeDirectory())
         guard let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]) else { return nil }
         return values.volumeAvailableCapacityForImportantUsage
+    }
+}
+
+/// The UI waits for the return to the originating screen; the actual audio
+/// job never waits for an acknowledgement. The generator callback retains this presenter
+/// until a result is recorded, even if the originating screen has gone away.
+@MainActor final class PostAnalysisAudioNotice {
+    private var chapter:VoicevoxCacheGenerator.AfterAIPageProgress?
+    private var result:(title:String,detail:String)?
+    private var wantsProgress=true
+    private var allowed=false
+    private var retryScheduled=false
+    private var attempts=0
+    private weak var progress:UIAlertController?
+    private let presenter:()->UIViewController?
+
+    init(presenter:@escaping ()->UIViewController?) {self.presenter=presenter}
+
+    func receive(_ event:VoicevoxCacheGenerator.AfterAIEvent) {
+        switch event {
+        case .chapter(let page):
+            chapter=page
+        case .terminal(let title,let detail):
+            guard result==nil else{return}
+            result=(title,detail)
+            attempts=0
+            AppInformationLogger.AddLogWithStruct(message:title+"\n"+detail,isForDebug:false,category:"post-analysis-audio")
+        }
+        render()
+    }
+
+    func allowPresentation() {allowed=true;attempts=0;render()}
+
+    private func render() {
+        guard allowed else{return}
+        if result != nil,let progress,progress.presentingViewController != nil,!progress.isBeingDismissed {
+            self.progress=nil
+            progress.dismiss(animated:true) { self.render() }
+            return
+        }
+        guard result != nil || (wantsProgress && chapter != nil) else{return}
+        guard let visible=presenter(),visible.viewIfLoaded?.window != nil,
+              UIApplication.shared.applicationState == .active else{retry();return}
+        if let progress,visible.presentedViewController === progress,let chapter {
+            progress.message=chapter.message
+            return
+        }
+        guard visible.presentedViewController==nil,visible.transitionCoordinator==nil,
+              !visible.isBeingDismissed,!visible.isMovingFromParent else{retry();return}
+        if let result {
+            // Keep the durable notice even if presentation is no longer possible.
+            self.result=nil
+            allowed=false
+            let alert=UIAlertController(title:result.title,message:result.detail,preferredStyle:.alert)
+            alert.addAction(UIAlertAction(title:NSLocalizedString("AfterAI_AudioOK",value:"OK",comment:""),style:.default))
+            visible.present(alert,animated:true)
+        } else if let chapter {
+            let alert=UIAlertController(title:NSLocalizedString("AfterAI_AudioWorking",value:"Preparing audio…",comment:""),
+                                        message:chapter.message,preferredStyle:.alert)
+            alert.addAction(UIAlertAction(title:NSLocalizedString("AfterAI_AudioOK",value:"OK",comment:""),style:.default) {[weak self] _ in
+                self?.wantsProgress=false
+                self?.progress=nil
+            })
+            progress=alert
+            visible.present(alert,animated:true)
+        }
+    }
+    private func retry() {
+        guard !retryScheduled,attempts<20 else{return}
+        retryScheduled=true
+        attempts += 1
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.15) {
+            self.retryScheduled=false
+            self.render()
+        }
     }
 }
 #endif

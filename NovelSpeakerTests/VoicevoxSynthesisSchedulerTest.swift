@@ -377,6 +377,30 @@ class VoicevoxSynthesisSchedulerTest: XCTestCase {
         XCTAssertEqual(stores.diskDestination(key: target.key)?.isPermanent, true, "頼まれた置き場所(作成済み)に置くべき")
     }
 
+    func testPostAIFillWaitsForVerifiedDiskCommit() async throws {
+        let target=request("事前生成")
+        let destination=fillDestination(isPermanent:true)
+        _ = try await scheduler.resultForBackgroundFill(request:target,destination:destination,requiresCommit:true)
+        XCTAssertNotNil(stores.disk[target.key])
+        XCTAssertEqual(stores.diskDestination(key:target.key),destination)
+        let memory=request("メモリ経由")
+        stores.putMemory(key:memory.key,data:Data("wav".utf8))
+        _ = try await scheduler.resultForBackgroundFill(request:memory,destination:destination,requiresCommit:true)
+        XCTAssertNotNil(stores.disk[memory.key])
+        XCTAssertFalse(engine.synthesizedTexts.contains("メモリ経由"))
+
+        let base=stores.storage
+        let failing=VoicevoxSynthesisScheduler(engine:engine,storage:.init(
+            peekMemory:base.peekMemory,peekDisk:base.peekDisk,isOnDisk:base.isOnDisk,storeToMemory:base.storeToMemory,
+            storeToDisk:{_,_,_ in},onUnobservedError:base.onUnobservedError))
+        do {
+            _ = try await failing.resultForBackgroundFill(request:request("保存失敗"),destination:destination,requiresCommit:true)
+            XCTFail("Unwritten disk entry cannot be acknowledged")
+        } catch {
+            XCTAssertEqual((error as NSError).code,CocoaError.fileWriteUnknown.rawValue)
+        }
+    }
+
     // MARK: - キャンセル
 
     /// 停止/シークでは、待機中の先行合成の予約だけが捨てられる。

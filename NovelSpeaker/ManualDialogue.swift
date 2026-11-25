@@ -99,36 +99,53 @@ enum ManualDialogueDetector {
 
     /// Only complete outer dialogue ranges become editable rows. Nested quotes stay in the row.
     static func candidates(_ content: String, rule: DialogueDetectionRule = .japanese) -> [ManualDialogueCandidate] {
+        var result:[ManualDialogueCandidate]=[]
+        scan(content,rule:rule) {range, first, end in
+            let before = content.index(first, offsetBy: -30, limitedBy: content.startIndex) ?? content.startIndex
+            let after = content.index(end, offsetBy: 30, limitedBy: content.endIndex) ?? content.endIndex
+            result.append(ManualDialogueCandidate(range:range,
+                text:String(content[first..<end]),context:String(content[before..<first]) + NSLocalizedString("ManualDialogue_ContextMarker",value:"[Dialogue]",comment:"Marker replacing dialogue in the surrounding context preview") + String(content[end..<after])))
+        }
+        return result
+    }
+
+    static func boundedRanges(_ content:String,rule:DialogueDetectionRule,limit:Int)->[NSRange]? {
+        enum Overflow:Error {case limit}
+        var result:[NSRange]=[]
+        do {
+            try scan(content,rule:rule) {range, _, _ in
+                guard result.count<limit else {throw Overflow.limit}
+                result.append(range)
+            }
+            return result
+        } catch {return nil}
+    }
+
+    private static func scan(_ content:String,rule:DialogueDetectionRule,
+                             yield:(NSRange,String.Index,String.Index)throws->Void) rethrows {
         let pairs = rule.pairs
-        var stack: [Character] = []
-        var start: String.Index?
-        var offset = 0
-        var startOffset = 0
-        var result: [ManualDialogueCandidate] = []
-        var backslashes = 0
+        var stack:[Character]=[]
+        var start:String.Index?
+        var offset=0,startOffset=0,backslashes=0
         for index in content.indices {
-            let c = content[index]
-            let width = String(c).utf16.count
-            let escaped = c == "\"" && backslashes % 2 == 1
-            backslashes = c == "\\" ? backslashes + 1 : 0
-            defer { offset += width }
-            if escaped { continue }
-            if let end = pairs[c], c != stack.last {
-                if stack.isEmpty { start = index; startOffset = offset }
+            let c=content[index]
+            let width=String(c).utf16.count
+            let escaped=c == "\"" && backslashes % 2 == 1
+            backslashes=c == "\\" ? backslashes+1 : 0
+            defer {offset+=width}
+            if escaped {continue}
+            if let end=pairs[c],c != stack.last {
+                if stack.isEmpty {start=index;startOffset=offset}
                 stack.append(end)
             } else if c == stack.last {
                 stack.removeLast()
-                if stack.isEmpty, let first = start {
-                    let end = content.index(after: index)
-                    let before = content.index(first, offsetBy: -30, limitedBy: content.startIndex) ?? content.startIndex
-                    let after = content.index(end, offsetBy: 30, limitedBy: content.endIndex) ?? content.endIndex
-                    result.append(ManualDialogueCandidate(range: NSRange(location: startOffset, length: offset + width - startOffset),
-                        text: String(content[first..<end]), context: String(content[before..<first]) + NSLocalizedString("ManualDialogue_ContextMarker", value: "[Dialogue]", comment: "Marker replacing dialogue in the surrounding context preview") + String(content[end..<after])))
-                    start = nil
+                if stack.isEmpty,let first=start {
+                    let end=content.index(after:index)
+                    try yield(NSRange(location:startOffset,length:offset+width-startOffset),first,end)
+                    start=nil
                 }
             }
         }
-        return result
     }
 }
 

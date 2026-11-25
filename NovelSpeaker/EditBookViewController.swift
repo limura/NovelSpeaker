@@ -54,14 +54,9 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
         super.viewDidLoad()
 
         initWidgets()
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        let managedPreview = DeveloperAuthoredProfile.selectedBundle
-        #else
-        let managedPreview = false
-        #endif
-        if !managedPreview { StorySpeaker.shared.AddDelegate(delegate: self) }
+        StorySpeaker.shared.AddDelegate(delegate: self)
         RealmUtil.RealmBlock { (realm) -> Void in
-            if !managedPreview { StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession:true) }
+            StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession:true)
             if let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: self.targetNovelID) {
                 applyNovelWith(realm: realm, novelID: novel.novelID)
             }else{
@@ -72,7 +67,6 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
         }
         self.movePreviousButton.accessibilityLabel = NSLocalizedString("SpeechViewController_PreviousChapterButton_VoiceOverTitle", comment: "前のページ")
         self.moveNextButton.accessibilityLabel = NSLocalizedString("SpeechViewController_NextChapterButton_VoiceOverTitle", comment: "次のページ")
-        if managedPreview { navigationItem.rightBarButtonItems = [] }
         self.titleTextField.clearButtonMode = .always
         self.titleTextField.delegate = self
         registNotificationCenter()
@@ -87,10 +81,7 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
     }
     
     override func viewWillAppear(_ animated: Bool) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.selectedBundle { return }
-        #endif
-        NovelDownloadQueue.shared.downloadStop()
+            NovelDownloadQueue.shared.downloadStop()
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -648,20 +639,6 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
         disableCursorKeys()
     }
 
-    #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-    private var loadedAuthoredHeads: [String: AIAnalysisRealmStore.IsolatedBodyRetirement.Head] = [:]
-    private func isManagedPreviewBook() -> Bool {
-        DeveloperAuthoredProfile.selectedBundle &&
-        RealmUtil.RealmBlock { DeveloperAuthoredProfile.hasManagedBook($0, novel: targetNovelID) }
-    }
-    private func showAuthoredEditRefusal(_ error: Error) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self, self.viewIfLoaded?.window != nil, self.presentedViewController == nil else { return }
-            NiftyUtility.EasyDialogMessageDialog(viewController: self, message: error.localizedDescription)
-        }
-    }
-    #endif
-
     func setStory(storyID:String) {
         DispatchQueue.main.async {
             RealmUtil.RealmBlock { (realm) -> Void in
@@ -669,27 +646,7 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
                 guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else { return }
                 let chapterNumber = RealmStoryBulk.StoryIDToChapterNumber(storyID: storyID)
                 var story: Story
-                #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-                let managed = DeveloperAuthoredProfile.hasManagedBook(realm, novel: novelID)
-                #else
-                let managed = false
-                #endif
-                if managed {
-                    #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-                    guard let persisted = DialogueRuleStore.persistedStory(realm: realm, novelID: novelID, chapter: chapterNumber),
-                          let rule = DialogueRuleStore.configured(realm: realm, novelID: novelID) else {
-                        self.showAuthoredEditRefusal(AIAnalysisError.stale); return
-                    }
-                    let page = AIReviewCloudBoundary.PageProof(novelID: novelID, chapter: chapterNumber,
-                        contentHash: ManualDialogueDetector.hash(persisted.content), ruleIdentity: rule.rawValue)
-                    do {
-                        self.loadedAuthoredHeads[storyID] = try AIAnalysisRealmStore.IsolatedBodyRetirement.enrolledCurrentHead(realm: realm, page: page)
-                    } catch { self.showAuthoredEditRefusal(error); return }
-                    story = persisted
-                    #else
-                    return
-                    #endif
-                } else if let storyObj = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) {
+                if let storyObj = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) {
                     story = storyObj
                 }else{
                     story = Story()
@@ -720,8 +677,7 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
                     self.chapterSlider.maximumValue = Float(maxChapterNumber) + 0.01
                     self.chapterSlider.value = Float(chapterNumber)
                     
-                    self.addChapterButton.isEnabled = !managed
-                    if managed { self.deleteChapterButton.isEnabled = false }
+                    self.addChapterButton.isEnabled = true
                     if chapterNumber >= maxChapterNumber {
                         self.moveNextButton.isEnabled = false
                     }else{
@@ -755,53 +711,9 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
         }
     }
     
-    #if DEBUG && targetEnvironment(simulator)
-    private var isolatedStorySave: ((String, String, String?) -> Void)?
-
-    // No production or storyboard construction route opts in. The actual
-    // save action can be exercised without loading the ordinary app Realm.
-    func configureIsolatedStorySave(authority: AIAnalysisRealmStore.IsolatedBodyRetirement,
-                                    head: AIAnalysisRealmStore.IsolatedBodyRetirement.Head,
-                                    requireEnrollment: Bool = false,
-                                    beforeCommit: @escaping (URL) throws -> Void = { _ in },
-                                    completed: @escaping (Result<AIAnalysisRealmStore.IsolatedBodyRetirement.Head, Error>) -> Void) {
-        var expected = head
-        isolatedStorySave = { storyID, content, subtitle in
-            let expectedID = RealmStoryBulk.CreateUniqueID(novelID: expected.page.novelID, chapterNumber: expected.page.chapter)
-            guard storyID == expectedID else {
-                completed(.failure(AIAnalysisRealmStore.IsolatedBodyRetirement.Failure.stale)); return
-            }
-            do {
-                expected = try authority.saveIsolatedEditorBody(expected: expected,
-                    content: content.replacingOccurrences(of: "\u{00}", with: ""), subtitle: subtitle,
-                    requireEnrollment: requireEnrollment, beforeCommit: beforeCommit)
-                completed(.success(expected))
-            } catch { completed(.failure(error)) }
-        }
-    }
-    #endif
-
     func saveCurrentStory() {
         guard let content = storyTextView.text else { return }
-        #if DEBUG && targetEnvironment(simulator)
-        if let isolatedStorySave {
-            isolatedStorySave(currentStoryID, content, subTitleTextField?.text)
-            return
-        }
-        #endif
         RealmUtil.RealmBlock { (realm) -> Void in
-            #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-            let novel = RealmStoryBulk.StoryIDToNovelID(storyID: self.currentStoryID)
-            if DeveloperAuthoredProfile.hasManagedBook(realm, novel: novel) {
-                do {
-                    guard let expected = self.loadedAuthoredHeads[self.currentStoryID] else { throw AIAnalysisError.stale }
-                    let authority = try AIAnalysisRealmStore.IsolatedBodyRetirement(realm: realm, authorizedHead: expected)
-                    self.loadedAuthoredHeads[self.currentStoryID] = try authority.saveIsolatedEditorBody(expected: expected,
-                        content: content.replacingOccurrences(of: "\u{00}", with: ""), subtitle: self.subTitleTextField?.text, requireEnrollment: true)
-                } catch { self.showAuthoredEditRefusal(error) }
-                return
-            }
-            #endif
             var story:Story
             if let storyObj = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: self.currentStoryID) {
                 story = storyObj
@@ -861,9 +773,6 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
     }
     
     func insertNewChapter(chapterNumber:Int) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        guard !isManagedPreviewBook() else { return }
-        #endif
         RealmUtil.RealmBlock { (realm) in
             var story = Story()
             story.novelID = RealmStoryBulk.StoryIDToNovelID(storyID: self.currentStoryID)
@@ -892,9 +801,6 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
     }
     
     @IBAction func addChapterButtonClicked(_ sender: Any) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        guard !isManagedPreviewBook() else { return }
-        #endif
         saveCurrentStory()
         let currentChapterNumber = RealmStoryBulk.StoryIDToChapterNumber(storyID: self.currentStoryID)
         if currentChapterNumber == 1 {
@@ -925,9 +831,6 @@ class EditBookViewController: UIViewController, RealmObserverResetDelegate, UITe
     var deleteChapterButtonClickCounter = 3
     var isDisableDeleteChapterConifirm = false
     @IBAction func deleteChapterButtonClicked(_ sender: Any) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        guard !isManagedPreviewBook() else { return }
-        #endif
         let switchMessage:String?
         if deleteChapterButtonClickCounter >= 3 && isDisableDeleteChapterConifirm == false {
             switchMessage = NSLocalizedString("EditBookViewController_ConifirmDeleteStory_IsNeedConifirmSwitch_Message", comment: "暫くの間は確認を求めないようにする")

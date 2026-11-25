@@ -26,24 +26,18 @@ struct ManualDialogueSettings {
     }
     static let empty = ManualDialogueSettings(byPage: [:], speakers: [:], personSpeakers: [:])
 
-    static func load(realm: Realm, novelID: String, cache: StoryTextClassifier.SpeakerSettingCache, page:Int?=nil, includeAssignment: ((RealmManualDialogueAssignment) -> Bool)? = nil) -> Self {
+    static func load(realm: Realm, novelID: String, cache: StoryTextClassifier.SpeakerSettingCache, page:Int?=nil, includeAssignment: ((ManualDialogueAssignment) -> Bool)? = nil) -> Self {
         let rule = DialogueRuleStore.effective(realm: realm, novelID: novelID)
         let scoped = FixedChapterDialogueAssignments.rows(realm,novelID:novelID,chapter:page)
         if let includeAssignment {
             return loadRecords(scoped.filter(includeAssignment), realm: realm, novelID: novelID, cache: cache, rule: rule)
         }
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        if IsolatedCurrentStateFixture.permits(realm) {
-            return loadRecords(scoped.filter { ManualDialogueStore.includesAssignment($0, realm: realm) },
-                               realm: realm, novelID: novelID, cache: cache, rule: rule)
-        }
-        #endif
-        return loadRecords(scoped.filter{!$0.aiReviewOrigin.hasPrefix("current-state:")},
-                           realm: realm, novelID: novelID, cache: cache, rule: rule)
+        return loadRecords(scoped.filter{ManualDialogueStore.includesAssignment($0,realm:realm)},
+                           realm:realm,novelID:novelID,cache:cache,rule:rule)
     }
 
     private static func loadRecords<Rows: Collection>(_ records: Rows, realm: Realm, novelID: String,
-        cache: StoryTextClassifier.SpeakerSettingCache, rule: DialogueDetectionRule) -> Self where Rows.Element == RealmManualDialogueAssignment {
+        cache: StoryTextClassifier.SpeakerSettingCache, rule: DialogueDetectionRule) -> Self where Rows.Element == ManualDialogueAssignment {
         guard !records.isEmpty else { return Self(byPage: [:], speakers: [:], personSpeakers: [:], databaseQueryCount: 2, rule: rule) }
         var pages: [Int:[Record]] = [:]
         for r in records {
@@ -139,26 +133,47 @@ enum CharacterAliases {
     }
     static func checkAmbiguity(_ aliases: [String], personID: String, novelID: String, realm: Realm) throws {
         for other in realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@ AND isDeleted = false", novelID) where other.id != personID {
-            let names = Set(try decode(other.aliasesJSON, canonical: other.name)).union([other.name])
+            let names = Set(other.aliases).union([other.name])
             if let conflict = aliases.first(where: { names.contains($0) }) { throw CharacterAliasError.ambiguous(conflict) }
         }
     }
-    static func update(realm: Realm, id: String, expectedName: String, expectedAliases: String, name rawName: String, aliases: [String]) throws {
+    static func update(realm: Realm, id: String, expectedName: String, expectedAliases: [String], name rawName: String, aliases: [String]) throws {
         guard realm.isInWriteTransaction, let person = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id), !person.isDeleted,
-              person.name == expectedName, person.aliasesJSON == expectedAliases else { throw CharacterAliasError.stale }
+              person.name == expectedName, Array(person.aliases) == expectedAliases else { throw CharacterAliasError.stale }
         let name = try self.name(rawName), values = try normalized(aliases, canonical: name)
         // Existing ambiguous spellings can be retained; newly introduced aliases must be reviewed.
-        let old = Set(try decode(person.aliasesJSON, canonical: person.name))
+        let old = Set(person.aliases)
         try checkAmbiguity((name == person.name ? [] : [name]) + values.filter { !old.contains($0) }, personID: id, novelID: person.novelID, realm: realm)
-        person.name = name; person.aliasesJSON = try encode(values, canonical: name); person.updatedDate = Date()
-        if person.aiReviewState == "pending" {person.aiReviewState = ""}
+        _ = try encode(values, canonical: name) // Keep the existing wire-size ceiling.
+        person.name = name; person.replaceAliases(values); person.updatedDate = Date()
+        ManualDialogueAIReview.confirmPerson(person)
     }
 }
 
 /// Source of truth for the fixed-key chapter value. Do not mirror the
 /// legacy UUID records: a remote winner represents the complete chapter.
+struct ManualDialogueAssignment: Equatable {
+    var id=UUID().uuidString
+    var novelID=""
+    var chapterNumber=0
+    var contentHash=""
+    var location=0,length=0
+    var kind="",personID="",speakerID=""
+    var updatedDate=Date()
+    var aiReviewState="",aiReviewOrigin=""
+}
+
 enum FixedChapterDialogueAssignments {
-    enum Failure:Error {case invalidValue,staleBody,wrongTransaction}
+    enum Failure: LocalizedError {
+        case invalidValue, staleBody, wrongTransaction, capacityExceeded
+
+        var errorDescription: String? {
+            guard case .capacityExceeded = self else { return nil }
+            return NSLocalizedString("Dialogue_ChapterCapacityExceeded",
+                                     value: "This page reached the dialogue assignment storage limit. Existing assignments were kept.",
+                                     comment: "A chapter snapshot exceeded its entry or byte limit")
+        }
+    }
     struct Entry: Codable, Equatable {
         let location:Int,length:Int
         let kind:String,personID:String,speakerID:String
@@ -174,7 +189,7 @@ enum FixedChapterDialogueAssignments {
                   ["","pending","rejected"].contains(reviewState ?? ""),
                   updated?.timeIntervalSinceReferenceDate.isFinite != false else{return false}
             switch kind {
-            case "normal":return personID.isEmpty && speakerID.isEmpty
+            case "normal","clear":return personID.isEmpty && speakerID.isEmpty
             case "person":return !personID.isEmpty && speakerID.isEmpty
             case "speaker":return personID.isEmpty && !speakerID.isEmpty
             default:return false
@@ -214,14 +229,15 @@ enum FixedChapterDialogueAssignments {
     }
     static func effective(_ realm:Realm,novelID:String,chapter:Int,bodyHash:String)throws->[Entry] {
         guard let value=try read(realm,novelID:novelID,chapter:chapter),value.bodyHash==bodyHash else{return []}
-        return value.entries
+        return value.entries.filter(isOrdinary)
     }
     static func put(_ realm:Realm,novelID:String,chapter:Int,_ value:Value)throws {
         guard realm.isInWriteTransaction else{throw Failure.wrongTransaction}
+        guard value.entries.count <= maxEntries else { throw Failure.capacityExceeded }
         guard chapter>0,!novelID.isEmpty,value.valid else{throw Failure.invalidValue}
         let e=JSONEncoder();e.outputFormatting=[.sortedKeys]
         let payload=try e.encode(value)
-        guard payload.count<=maxPayload else{throw Failure.invalidValue}
+        guard payload.count <= maxPayload else { throw Failure.capacityExceeded }
         let r=RealmManualDialogueChapterAssignments();r.novelID=novelID;r.chapterNumber=chapter
         r.id=key(novelID:novelID,chapter:chapter);r.payload=payload
         realm.add(r,update:.modified)
@@ -235,27 +251,28 @@ enum FixedChapterDialogueAssignments {
         let valid=Set(ManualDialogueDetector.candidates(body.content,rule:rule).map(\.range))
         let selected=Set(ranges)
         guard !selected.isEmpty,selected.isSubset(of:valid) else{throw Failure.invalidValue}
-        var entries=try writableEntries(realm,novelID:novelID,chapter:chapter,hash:expectedBodyHash).filter{!selected.contains($0.range)}
-        if let kind {entries += selected.map{Entry(location:$0.location,length:$0.length,kind:kind,personID:personID,speakerID:speakerID,
-            writeID:entryIDs[$0] ?? UUID().uuidString,updated:Date())}}
+        let prior=try writableEntries(realm,novelID:novelID,chapter:chapter,hash:expectedBodyHash)
+        var entries=prior.filter{!selected.contains($0.range)}
+        let timestamp=Date()
+        entries += selected.map{range in
+            if let kind {return Entry(location:range.location,length:range.length,kind:kind,personID:personID,speakerID:speakerID,
+                writeID:entryIDs[range] ?? UUID().uuidString,updated:timestamp)}
+            return Entry(location:range.location,length:range.length,kind:"clear",personID:"",speakerID:"")
+        }
         try put(realm,novelID:novelID,chapter:chapter,Value(bodyHash:expectedBodyHash,entries:entries))
+        ManualDialogueAIReview.pruneDisplacedPeople(realm,novelID:novelID,
+            entries:prior.filter{selected.contains($0.range)})
     }
     static func available(_ realm:Realm)->Bool {
         realm.schema.objectSchema.contains{$0.className==RealmManualDialogueChapterAssignments.className()}
     }
-    static func legacyProjection(_ realm:Realm,novelID:String,chapter:Int)->Bool {
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        if AIAnalysisRealmStore.IsolatedAuthoredEnrollment.hasMarker(realm,novel:novelID,chapter:chapter){return true}
-        #endif
-        return !available(realm)
-    }
-    static func entry(_ row:RealmManualDialogueAssignment)->Entry {
+    static func entry(_ row:ManualDialogueAssignment)->Entry {
         .init(location:row.location,length:row.length,kind:row.kind,personID:row.personID,speakerID:row.speakerID,
               writeID:row.id,updated:row.updatedDate,reviewState:row.aiReviewState.isEmpty ? nil:row.aiReviewState,
               reviewOrigin:row.aiReviewOrigin.isEmpty ? nil:row.aiReviewOrigin)
     }
-    private static func projection(_ entry:Entry,id:String,novelID:String,chapter:Int,hash:String)->RealmManualDialogueAssignment {
-        let row=RealmManualDialogueAssignment()
+    private static func projection(_ entry:Entry,id:String,novelID:String,chapter:Int,hash:String)->ManualDialogueAssignment {
+        var row=ManualDialogueAssignment()
         row.id=entry.writeID ?? id+":"+String(entry.location)+":"+String(entry.length)
         row.novelID=novelID;row.chapterNumber=chapter;row.contentHash=hash
         row.location=entry.location;row.length=entry.length;row.kind=entry.kind;row.personID=entry.personID
@@ -263,41 +280,38 @@ enum FixedChapterDialogueAssignments {
         row.aiReviewState=entry.reviewState ?? "";row.aiReviewOrigin=entry.reviewOrigin ?? ""
         return row
     }
-    static func rows(_ realm:Realm,novelID:String,chapter:Int?=nil,includeRejected:Bool=false)->[RealmManualDialogueAssignment] {
-        let old=realm.objects(RealmManualDialogueAssignment.self).filter("novelID == %@ AND isDeleted == false",novelID)
-        let oldScope=chapter.map{old.filter("chapterNumber == %@",$0)} ?? old
-        guard available(realm) else{return Array(oldScope).filter{includeRejected || $0.aiReviewState != "rejected"}}
+    static func isOrdinary(_ entry:Entry)->Bool {
+        (entry.reviewState ?? "").isEmpty && !(entry.reviewOrigin ?? "").hasPrefix("current-state:")
+    }
+    /// The format already describes ordinary and experimental states; keep ordinary bytes unchanged when possible.
+    static func withoutRetiredReview(_ data:Data)->Data? {
+        guard data.count<=maxPayload,
+              let value=try? JSONDecoder().decode(Value.self,from:data),value.valid else{return nil}
+        let ordinary=value.entries.filter(isOrdinary)
+        guard ordinary.count != value.entries.count else{return nil}
+        let encoder=JSONEncoder();encoder.outputFormatting=[.sortedKeys]
+        guard let clean=try? encoder.encode(Value(bodyHash:value.bodyHash,entries:ordinary)),
+              clean.count<=maxPayload else{return nil}
+        return clean
+    }
+    static func rows(_ realm:Realm,novelID:String,chapter:Int?=nil)->[ManualDialogueAssignment] {
+        guard available(realm) else{return []}
         let fixed=realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID == %@",novelID)
-        let fixedScope=chapter.map{fixed.filter("chapterNumber == %@",$0)} ?? fixed
-        var occupied=Set<Int>(), result=[RealmManualDialogueAssignment]()
-        for stored in fixedScope where !legacyProjection(realm,novelID:novelID,chapter:stored.chapterNumber) {
-            occupied.insert(stored.chapterNumber)
-            guard let value=try? read(realm,novelID:novelID,chapter:stored.chapterNumber) else{continue}
-            result += value.entries.filter{includeRejected || $0.reviewState != "rejected"}.map{
+        let scope=chapter.map{fixed.filter("chapterNumber == %@",$0)} ?? fixed
+        return scope.flatMap { stored -> [ManualDialogueAssignment] in
+            guard let value=try? read(realm,novelID:novelID,chapter:stored.chapterNumber) else{return []}
+            return value.entries.filter{$0.kind != "clear" && isOrdinary($0)}.map{
                 projection($0,id:stored.id,novelID:novelID,chapter:stored.chapterNumber,hash:value.bodyHash)
             }
         }
-        // Existing unpublished rows are compatibility input only until there
-        // is a fixed value for the page. Even empty, deleted or stale fixed
-        // values mask old rows; receiving does not rewrite either table.
-        result += oldScope.filter{!occupied.contains($0.chapterNumber) && (includeRejected || $0.aiReviewState != "rejected")}
-        return result
     }
     static func writableEntries(_ realm:Realm,novelID:String,chapter:Int,hash:String)throws->[Entry] {
-        if row(realm,novelID:novelID,chapter:chapter) != nil {return try effective(realm,novelID:novelID,chapter:chapter,bodyHash:hash)}
-        var seen=Set<NSRange>()
-        return rows(realm,novelID:novelID,chapter:chapter,includeRejected:true)
-            .filter{$0.contentHash==hash && !$0.aiReviewOrigin.hasPrefix("current-state:")}
-            .sorted{$0.updatedDate == $1.updatedDate ? $0.id<$1.id : $0.updatedDate>$1.updatedDate}
-            .map(entry).filter{$0.valid && seen.insert($0.range).inserted}
+        try effective(realm,novelID:novelID,chapter:chapter,bodyHash:hash)
     }
-    static func append(_ realm:Realm,_ entries:[RealmManualDialogueAssignment])throws {
+    static func append(_ realm:Realm,_ entries:[ManualDialogueAssignment])throws {
         for group in Dictionary(grouping:entries,by:{key(novelID:$0.novelID,chapter:$0.chapterNumber)}).values {
             guard let first=group.first else{continue}
             let n=first.novelID,c=first.chapterNumber,h=first.contentHash
-            if legacyProjection(realm,novelID:n,chapter:c) {
-                group.forEach{realm.add($0,update:.modified)};continue
-            }
             guard let body=DialogueRuleStore.persistedStory(realm:realm,novelID:n,chapter:c),
                   ManualDialogueDetector.hash(body.content)==h,group.allSatisfy({$0.contentHash==h}) else{throw Failure.staleBody}
             let new=group.map(entry),ranges=Set(new.map(\.range))
@@ -306,28 +320,24 @@ enum FixedChapterDialogueAssignments {
             try put(realm,novelID:n,chapter:c,.init(bodyHash:h,entries:existing.filter{!ranges.contains($0.range)}+new))
         }
     }
-    static func replace(_ realm:Realm,row expected:RealmManualDialogueAssignment,with replacement:Entry?)throws {
+    static func replace(_ realm:Realm,row expected:ManualDialogueAssignment,with replacement:Entry?)throws {
         let n=expected.novelID,c=expected.chapterNumber,h=expected.contentHash
-        guard available(realm),!legacyProjection(realm,novelID:n,chapter:c) else{throw Failure.staleBody}
-        let entries:[Entry]
-        if let value=try read(realm,novelID:n,chapter:c) {
-            guard value.bodyHash==h else{throw Failure.staleBody}
-            entries=value.entries
-        } else {
-            // A local explicit edit can promote the visible old chapter. It
-            // must not switch a known different body back to a stale hash.
-            if let current=DialogueRuleStore.persistedStory(realm:realm,novelID:n,chapter:c),
-               ManualDialogueDetector.hash(current.content) != h {throw Failure.staleBody}
-            entries=try writableEntries(realm,novelID:n,chapter:c,hash:h)
-        }
+        guard available(realm), let value=try read(realm,novelID:n,chapter:c),
+              value.bodyHash==h else {throw Failure.staleBody}
+        let entries=value.entries
         guard let selected=entries.first(where:{$0.range==NSRange(location:expected.location,length:expected.length)}),
-              projection(selected,id:key(novelID:n,chapter:c),novelID:n,chapter:c,hash:h).id==expected.id,
-              selected==entry(expected) || selected.writeID==nil && selected.range==entry(expected).range
+              projection(selected,id:key(novelID:n,chapter:c),novelID:n,chapter:c,hash:h)==expected
         else{throw Failure.invalidValue}
         try put(realm,novelID:n,chapter:c,.init(bodyHash:h,entries:entries.filter{$0.range != selected.range}+(replacement.map{[$0]} ?? [])))
     }
-    static func find(_ realm:Realm,novelID:String,chapter:Int,id:String)->RealmManualDialogueAssignment? {
-        rows(realm,novelID:novelID,chapter:chapter,includeRejected:true).first{$0.id==id}
+    static func removeNovel(_ realm:Realm,novelID:String) {
+        guard available(realm) else{return}
+        for row in Array(realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID == %@",novelID)) {
+            RealmUtil.Delete(realm:realm,model:row)
+        }
+    }
+    static func find(_ realm:Realm,novelID:String,chapter:Int,id:String)->ManualDialogueAssignment? {
+        rows(realm,novelID:novelID,chapter:chapter).first{$0.id==id}
     }
     /// Intended for the normal authored editor's write boundary (not raw
     /// StoryBulk import or restore). The body store and the optional reset
@@ -343,10 +353,10 @@ enum FixedChapterDialogueAssignments {
         RealmStoryBulk.SetStoryWith(realm:realm,story:story)
         if let prior,prior.content != story.content {
             let oldHash=ManualDialogueDetector.hash(prior.content),newHash=ManualDialogueDetector.hash(story.content)
+            ManualDialoguePeopleCompletion.replaceBody(realm,novelID:story.novelID,chapter:story.chapterNumber,oldHash:oldHash)
             if available(realm) {try localBodyChanged(realm,novelID:story.novelID,chapter:story.chapterNumber,oldHash:oldHash,newHash:newHash)}
             guard DialogueRuleStore.persistedStory(realm:realm,novelID:story.novelID,chapter:story.chapterNumber)?.content==story.content
             else{throw Failure.staleBody}
-            ManualDialogueStore.pruneDetachedReceipts(realm,novelID:story.novelID,chapter:story.chapterNumber,oldHash:oldHash)
         }
     }
     /// Called only by a trusted local body-edit transaction, not IceCream
@@ -361,162 +371,373 @@ enum FixedChapterDialogueAssignments {
     }
 }
 
-enum ManualDialogueStore {
-    static func effectivePersonID(realm:Realm,novel:String,id:String)->String? {
-        #if DEBUG && targetEnvironment(simulator)
-        return try? IsolatedCurrentPersonMerge.effectiveID(realm,novel:novel,id:id)
-        #else
-        return id
-        #endif
+/// Review is metadata on effective assignments/persons, not a parallel set
+/// of drafts or an operation history. Unmarked data is never eligible.
+enum ManualDialoguePeopleCompletion {
+    private static func available(_ realm:Realm)->Bool {
+        realm.schema.objectSchema.contains{$0.className==RealmManualDialoguePeopleCompletion.className()}
+    }
+    private static func marker(_ realm:Realm,novelID:String,chapter:Int)->RealmManualDialoguePeopleCompletion? {
+        guard available(realm) else{return nil}
+        return realm.object(ofType:RealmManualDialoguePeopleCompletion.self,forPrimaryKey:FixedChapterDialogueAssignments.key(novelID:novelID,chapter:chapter))
+    }
+    private static func stamp(hash:String,rule:String)->String {hash+"|"+rule}
+    static func matches(_ realm:Realm,novelID:String,chapter:Int,hash:String,rule:String)->Bool {
+        guard let row=marker(realm,novelID:novelID,chapter:chapter),!row.isDeleted else{return false}
+        return row.novelID==novelID && row.chapter==chapter && row.stamp==stamp(hash:hash,rule:rule)
+    }
+    static func matches(_ stamps:[Int:String],chapter:Int,hash:String,rule:String)->Bool {
+        stamps[chapter]==stamp(hash:hash,rule:rule)
+    }
+    static func mark(_ realm:Realm,novelID:String,chapter:Int,hash:String,rule:String) {
+        guard available(realm),realm.isInWriteTransaction else{return}
+        let row=RealmManualDialoguePeopleCompletion()
+        row.id=FixedChapterDialogueAssignments.key(novelID:novelID,chapter:chapter)
+        row.novelID=novelID;row.chapter=chapter;row.stamp=stamp(hash:hash,rule:rule)
+        realm.add(row,update:.modified)
+    }
+    static func scoped(_ realm:Realm,novelID:String,range:ClosedRange<Int>,rule:String)->[Int:String] {
+        guard available(realm) else{return [:]}
+        var stamps:[Int:String]=[:]
+        let rows=realm.objects(RealmManualDialoguePeopleCompletion.self)
+            .filter("novelID == %@ AND chapter >= %@ AND chapter <= %@ AND isDeleted == false",novelID,range.lowerBound,range.upperBound)
+        for row in rows where row.id==FixedChapterDialogueAssignments.key(novelID:novelID,chapter:row.chapter) && row.stamp.hasSuffix("|"+rule) {
+            stamps[row.chapter]=row.stamp
+        }
+        return stamps
+    }
+    static func remove(_ realm:Realm,novelID:String,from chapter:Int?=nil) {
+        guard available(realm),realm.isInWriteTransaction else{return}
+        let rows=realm.objects(RealmManualDialoguePeopleCompletion.self).filter("novelID == %@ AND isDeleted == false",novelID)
+        for row in Array(chapter.map{rows.filter("chapter >= %@",$0)} ?? rows) {RealmUtil.Delete(realm:realm,model:row)}
+    }
+    static func replaceBody(_ realm:Realm,novelID:String,chapter:Int,oldHash:String) {
+        guard realm.isInWriteTransaction,let row=marker(realm,novelID:novelID,chapter:chapter),
+              !row.isDeleted,row.stamp.hasPrefix(oldHash+"|") else{return}
+        RealmUtil.Delete(realm:realm,model:row)
+    }
+    private struct BackupRow {
+        let novelID:String,chapter:Int,stamp:String
+        var hash:String {String(stamp.prefix(64))}
+        var rule:String {String(stamp.dropFirst(65))}
+        var key:String {FixedChapterDialogueAssignments.key(novelID:novelID,chapter:chapter)}
+    }
+    private static let maxBackupMarkers=200_000
+    private static let maxBackupMarkerBytes=32*1024*1024
+    private static func checked(_ novel:String,_ page:Int,_ stamp:String)->BackupRow? {
+        let parts=stamp.split(separator:"|",omittingEmptySubsequences:false)
+        guard (1...8192).contains(novel.utf8.count),(1..<Int.max).contains(page),
+              parts.count==2,parts[0].utf8.count==64,
+              parts[0].utf8.allSatisfy({(48...57).contains($0)||(97...102).contains($0)}),
+              DialogueDetectionRule(rawValue:String(parts[1])) != nil
+        else{return nil}
+        return .init(novelID:novel,chapter:page,stamp:stamp)
+    }
+    static func exportBackup(_ realm:Realm,novelIDs:Set<String>?)throws->[[String:Any]] {
+        guard available(realm) else{return []}
+        var result:[[String:Any]]=[],bytes=0
+        let rows=realm.objects(RealmManualDialoguePeopleCompletion.self).filter("isDeleted == false").sorted(byKeyPath:"id")
+        for row in rows where novelIDs?.contains(row.novelID) ?? true {
+            guard let value=checked(row.novelID,row.chapter,row.stamp),value.key==row.id else{continue}
+            bytes+=value.novelID.utf8.count+value.stamp.utf8.count+64
+            guard result.count<maxBackupMarkers,bytes<=maxBackupMarkerBytes else{throw ManualDialogueStore.BackupGuardFailure.managed}
+            result.append(["novelID":value.novelID,"chapterNumber":value.chapter,"stamp":value.stamp])
+        }
+        return result
+    }
+    private static func backupRows(_ raw:Any?)throws->[BackupRow] {
+        guard let raw else{return []}
+        guard let rows=raw as? [[String:Any]],rows.count<=maxBackupMarkers else{throw ManualDialogueStore.BackupGuardFailure.managed}
+        var seen=Set<String>(),bytes=0
+        return try rows.map {
+            guard let novel=$0["novelID"] as? String,
+                  let page=$0["chapterNumber"] as? Int,
+                  let stamp=$0["stamp"] as? String,stamp.utf8.count<=100,
+                  let value=checked(novel,page,stamp),seen.insert(value.key).inserted
+            else{throw ManualDialogueStore.BackupGuardFailure.managed}
+            bytes+=novel.utf8.count+stamp.utf8.count+64
+            guard bytes<=maxBackupMarkerBytes else{throw ManualDialogueStore.BackupGuardFailure.managed}
+            return value
+        }
+    }
+    static func validateBackup(_ raw:Any?)throws { _=try backupRows(raw) }
+    static func restoreBackup(_ realm:Realm,raw:Any?)throws {
+        let rows=try backupRows(raw)
+        guard !rows.isEmpty else{return}
+        guard available(realm),realm.isInWriteTransaction else{throw ManualDialogueStore.BackupGuardFailure.managed}
+        for (novelID,group) in Dictionary(grouping:rows,by:{ $0.novelID }) {
+            guard let novel=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID),!novel.isDeleted else{continue}
+            let rule=DialogueRuleStore.effective(realm:realm,novelID:novelID).rawValue
+            let last=novel.lastChapterNumber
+            var bulkNumber:Int?,bodies:[Int:String]=[:]
+            for row in group.sorted(by:{$0.chapter<$1.chapter}) where row.rule==rule {
+                guard (last.map{row.chapter<=$0} ?? true),marker(realm,novelID:novelID,chapter:row.chapter)==nil else{continue}
+                let number=RealmStoryBulk.CalcBulkChapterNumber(chapterNumber:row.chapter)
+                if number != bulkNumber {
+                    bodies.removeAll(keepingCapacity:true)
+                    if let bulk=RealmStoryBulk.SearchStoryBulkWith(realm:realm,novelID:novelID,chapterNumber:row.chapter),
+                       let bytes=bulk.LoadCreamAssetBinary(),let stories=RealmStoryBulk.StoryZipedAssetToStoryArray(zipedData:bytes) {
+                        for story in stories where story.novelID==novelID && bodies[story.chapterNumber]==nil {
+                            bodies[story.chapterNumber]=story.content
+                        }
+                    }
+                    bulkNumber=number
+                }
+                // Lightweight restore may not contain downloaded chapter text. Such
+                // a marker remains inert until the exact body is present. An already
+                // occupied but different chapter is not eligible at all.
+                guard bodies[row.chapter].map({ManualDialogueDetector.hash($0)==row.hash}) ?? (novel.type != .UserCreated) else{continue}
+                mark(realm,novelID:novelID,chapter:row.chapter,hash:row.hash,rule:rule)
+            }
+        }
+    }
+    static func copy(from:Realm,to:Realm)throws {
+        guard available(from) else{return}
+        let rows=from.objects(RealmManualDialoguePeopleCompletion.self)
+        guard !rows.isEmpty else{return}
+        guard available(to) else{throw ManualDialogueStore.BackupGuardFailure.managed}
+        for row in rows {to.add(RealmManualDialoguePeopleCompletion(value:row),update:.modified)}
+    }
+}
+
+enum ManualDialogueAIReview {
+    typealias Fixed = FixedChapterDialogueAssignments
+    private static let pending = "unconfirmed-ai-v1"
+    private static let deferred = "rejected-ai-v1"
+    static var assignmentOrigin: String { pending }
+    static func isUnconfirmed(_ origin: String) -> Bool {
+        origin == pending || origin.hasPrefix(pending + ":")
     }
 
-    static func includesAssignment(_ row: RealmManualDialogueAssignment, realm: Realm) -> Bool {
-        let managed = row.aiReviewOrigin.hasPrefix("current-state:")
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        if AIAnalysisRealmStore.IsolatedAuthoredEnrollment.hasMarker(realm, novel: row.novelID, chapter: row.chapterNumber) {
-            guard managed,
-                  AIAnalysisRealmStore.IsolatedAuthoredEnrollment.visibilityIsAuthorized(realm, novel: row.novelID, chapter: row.chapterNumber),
-                  let store = try? AIReviewCloudBoundary.CurrentAssignment.Store(
-                realm: realm, source: realm, projectsEffectiveRows: true) else { return false }
-            return store.includesEffectiveRow(row)
+    private struct Birth: Equatable {
+        let chapter: Int
+        let hash: String
+        let fingerprint: String
+        let wasRejected: Bool
+        var encoded: String {
+            "\(wasRejected ? ManualDialogueAIReview.deferred : ManualDialogueAIReview.pending):\(chapter):\(hash):\(fingerprint)"
         }
-        #endif
-        // Never interpret a managed row in an unmanaged/legacy reader.
-        return !managed
+        init?(origin: String) {
+            let parts=origin.split(separator:":",omittingEmptySubsequences:false)
+            guard parts.count==4, [Self.pendingPrefix, Self.deferredPrefix].contains(String(parts[0])),
+                  let chapter=Int(parts[1]),chapter>0,
+                  [parts[2],parts[3]].allSatisfy({v in
+                      v.utf8.count==64 && v.utf8.allSatisfy{(48...57).contains($0) || (97...102).contains($0)}
+                  }) else{return nil}
+            self.init(chapter:chapter,hash:String(parts[2]),fingerprint:String(parts[3]),wasRejected:parts[0]==Self.deferredPrefix)
+        }
+        init(chapter:Int,hash:String,fingerprint:String,wasRejected:Bool=false) {
+            self.chapter=chapter;self.hash=hash;self.fingerprint=fingerprint;self.wasRejected=wasRejected
+        }
+        private static var pendingPrefix: String { ManualDialogueAIReview.pending }
+        private static var deferredPrefix: String { ManualDialogueAIReview.deferred }
+        var rejected: Birth { .init(chapter:chapter,hash:hash,fingerprint:fingerprint,wasRejected:true) }
+    }
+    private static func fingerprint(_ person: RealmManualDialoguePerson) -> String {
+        // Verify the person's user-visible content, including changes received
+        // from a build that did not know to clear the origin on a manual edit.
+        let fields=[person.name,person.speakerID,person.avatarStyleJSON]+Array(person.aliases)
+        let framed=fields.map{"\($0.utf8.count):\($0)"}.joined()
+        return AIAnalysisSnapshot.digest(framed)
+    }
+    static func markPerson(_ person: RealmManualDialoguePerson, chapter: Int, hash: String) {
+        person.aiReviewOrigin=Birth(chapter:chapter,hash:hash,fingerprint:fingerprint(person)).encoded
+    }
+    static func confirmPerson(_ person: RealmManualDialoguePerson) {
+        guard Birth(origin:person.aiReviewOrigin) != nil else {return}
+        person.aiReviewOrigin=""
+        person.updatedDate=Date()
+    }
+    static func checkedPersonOrigin(_ raw: String, person: RealmManualDialoguePerson) -> String {
+        guard let birth=Birth(origin:raw),birth.fingerprint==fingerprint(person) else{return ""}
+        return birth.encoded
+    }
+
+    fileprivate struct Change: Equatable {
+        let chapter:Int
+        let value:Fixed.Value
+        let targeted:Set<NSRange>
+    }
+    fileprivate struct PersonChange: Equatable {
+        let id:String
+        let origin:String
+        let retainOnReject:Bool
+        let wasRejected:Bool
+        let chapter:Int
+    }
+    struct Preview: Equatable {
+        let novelID:String
+        let chapters:ClosedRange<Int>
+        fileprivate let changes:[Change]
+        fileprivate let people:[PersonChange]
+        var assignmentCount:Int { changes.reduce(0){$0+$1.targeted.count} }
+        var personCount:Int { people.filter{!$0.wasRejected}.count }
+        var retainedPersonCount:Int { people.filter{!$0.wasRejected && $0.retainOnReject}.count }
+        var pendingChapters:[Int] {
+            Set(changes.map(\.chapter)+people.filter{!$0.wasRejected}.map(\.chapter)).sorted()
+        }
+        var isEmpty:Bool { assignmentCount==0 && personCount==0 }
+    }
+
+    /// Earlier rejected people kept alive by another page can be removed
+    /// after a manual replacement/clear removes their last reference too.
+    static func pruneDisplacedPeople(_ realm:Realm,novelID:String,entries:[Fixed.Entry]) {
+        var candidates=Set(entries.lazy.filter{$0.kind=="person"}.map(\.personID)).filter{id in
+            guard let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id),
+                  !person.isDeleted,person.novelID==novelID,let birth=Birth(origin:person.aiReviewOrigin),
+                  birth.wasRejected,birth.fingerprint==fingerprint(person) else{return false}
+            return true
+        }
+        guard !candidates.isEmpty else{return}
+        let stored=realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID = %@ AND isDeleted = false",novelID)
+        for row in stored {
+            // Corrupt/unreadable data is not proof a person is unreferenced.
+            guard let value=try? Fixed.read(realm,novelID:novelID,chapter:row.chapterNumber) else{return}
+            candidates.subtract(value.entries.lazy.filter{$0.kind=="person" && Fixed.isOrdinary($0)}.map(\.personID))
+            if candidates.isEmpty{return}
+        }
+        for id in candidates {
+            if let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id) {
+                RealmUtil.Delete(realm:realm,model:person)
+            }
+        }
+    }
+
+    /// Reuse the editor's decoded assignment rows; a label refresh must not
+    /// construct a full review or read body text for pages without AI results.
+    static func hasPending(realm:Realm,novelID:String,people:Results<RealmManualDialoguePerson>,
+                           assignments:[ManualDialogueAssignment])->Bool {
+        guard let last=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID)?.lastChapterNumber,
+              last>0 else{return false}
+        var checked:[Int:String]=[:]
+        func current(_ chapter:Int,_ hash:String)->Bool {
+            guard (1...last).contains(chapter) else{return false}
+            if let prior=checked[chapter] {return prior==hash}
+            let actual=DialogueRuleStore.persistedStory(realm:realm,novelID:novelID,chapter:chapter)
+                .map{ManualDialogueDetector.hash($0.content)} ?? ""
+            checked[chapter]=actual
+            return actual==hash
+        }
+        if assignments.contains(where:{row in
+            isPendingAssignment(kind:row.kind,origin:row.aiReviewOrigin) && current(row.chapterNumber,row.contentHash)
+        }) {return true}
+        return people.contains{person in
+            guard let birth=validBirth(of:person),!birth.wasRejected else{return false}
+            return current(birth.chapter,birth.hash)
+        }
+    }
+    private static func validBirth(of person:RealmManualDialoguePerson)->Birth? {
+        guard let birth=Birth(origin:person.aiReviewOrigin),birth.fingerprint==fingerprint(person) else{return nil}
+        return birth
+    }
+    private static func isPendingAssignment(kind:String,origin:String?)->Bool {
+        kind=="person" && origin==pending
+    }
+
+    static func preview(realm: Realm, novelID: String, chapters: ClosedRange<Int>) throws -> Preview {
+        guard chapters.lowerBound>0,
+              let novel=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID),
+              !novel.isDeleted,let last=novel.lastChapterNumber,chapters.upperBound<=last else{throw AIAnalysisError.stale}
+        var hashes:[Int:String]=[:]
+        func hash(_ chapter:Int)->String? {
+            if let prior=hashes[chapter] {return prior}
+            guard let story=DialogueRuleStore.persistedStory(realm:realm,novelID:novelID,chapter:chapter) else{return nil}
+            let hash=ManualDialogueDetector.hash(story.content);hashes[chapter]=hash
+            return hash
+        }
+        var people:[(RealmManualDialoguePerson,Birth)]=[]
+        for person in realm.objects(RealmManualDialoguePerson.self)
+            .filter("novelID = %@ AND isDeleted = false AND aiReviewState = ''",novelID).sorted(byKeyPath:"id") {
+            guard let birth=validBirth(of:person),
+                  birth.wasRejected || chapters.contains(birth.chapter) && hash(birth.chapter)==birth.hash else{continue}
+            people.append((person,birth))
+        }
+        let personIDs=Set(people.map{$0.0.id})
+        var changes:[Change]=[],surviving=Set<String>(),affected=Set<String>()
+        let all=realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID = %@ AND isDeleted = false",novelID)
+        let scope=personIDs.isEmpty ? all.filter("chapterNumber >= %@ AND chapterNumber <= %@",chapters.lowerBound,chapters.upperBound) : all
+        for row in scope.sorted(byKeyPath:"chapterNumber") {
+            guard let value=try Fixed.read(realm,novelID:novelID,chapter:row.chapterNumber) else{continue}
+            let couldReview=chapters.contains(row.chapterNumber) && value.entries.contains{
+                isPendingAssignment(kind:$0.kind,origin:$0.reviewOrigin) && Fixed.isOrdinary($0)
+            }
+            let current=couldReview && hash(row.chapterNumber)==value.bodyHash
+            var targeted=Set<NSRange>()
+            for entry in value.entries where entry.kind=="person" && Fixed.isOrdinary(entry) {
+                if current,isPendingAssignment(kind:entry.kind,origin:entry.reviewOrigin) {
+                    targeted.insert(entry.range);affected.insert(entry.personID)
+                } else if personIDs.contains(entry.personID) {surviving.insert(entry.personID)}
+            }
+            if !targeted.isEmpty {changes.append(.init(chapter:row.chapterNumber,value:value,targeted:targeted))}
+        }
+        let reviewPeople=people.compactMap{person,birth -> PersonChange? in
+            let hasReferences=surviving.contains(person.id)
+            // Only finish an earlier requested rejection when this action
+            // removes one of that person's references. Unrelated pages leave
+            // the deferred decision alone.
+            guard !birth.wasRejected || affected.contains(person.id) && !hasReferences else{return nil}
+            return .init(id:person.id,origin:birth.encoded,retainOnReject:hasReferences,wasRejected:birth.wasRejected,chapter:birth.chapter)
+        }
+        return .init(novelID:novelID,chapters:chapters,changes:changes,people:reviewPeople)
+    }
+
+    static func resolve(realm: Realm, expected: Preview, accept: Bool) throws {
+        guard realm.isInWriteTransaction,!expected.isEmpty,
+              try preview(realm:realm,novelID:expected.novelID,chapters:expected.chapters)==expected
+        else{throw AIAnalysisError.stale}
+        var confirmedPersonIDs=Set<String>()
+        for page in expected.changes {
+            let entries=page.value.entries.compactMap{ entry -> Fixed.Entry? in
+                guard page.targeted.contains(entry.range) else{return entry}
+                guard accept else{return nil} // Unlike a manual clear, allow fresh inference.
+                var confirmed=entry;confirmed.reviewOrigin=nil;confirmedPersonIDs.insert(entry.personID)
+                return confirmed
+            }
+            try Fixed.put(realm,novelID:expected.novelID,chapter:page.chapter,
+                          .init(bodyHash:page.value.bodyHash,entries:entries))
+        }
+        for item in expected.people where !accept || !item.wasRejected {
+            guard let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:item.id),
+                  !person.isDeleted,let birth=Birth(origin:item.origin) else{throw AIAnalysisError.stale}
+            if accept {
+                confirmPerson(person)
+            } else if item.retainOnReject {
+                person.aiReviewOrigin=birth.rejected.encoded
+            } else {
+                RealmUtil.Delete(realm:realm,model:person)
+            }
+        }
+        // Accepting a line also adopts its character, even when that
+        // character was detected on a different page.
+        for id in confirmedPersonIDs {
+            if let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id),
+               !person.isDeleted,person.novelID==expected.novelID {confirmPerson(person)}
+        }
+    }
+}
+
+enum ManualDialogueStore {
+    static func effectivePersonID(realm:Realm,novel:String,id:String)->String? {
+        guard let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id) else{return id}
+        return person.novelID==novel && !person.isDeleted && person.aiReviewState.isEmpty ? id : nil
+    }
+
+    static func includesAssignment(_ row:ManualDialogueAssignment,realm:Realm)->Bool {
+        row.aiReviewState.isEmpty && !row.aiReviewOrigin.hasPrefix("current-state:")
     }
 
     static func setDialogueRanges(realm: Realm, novelID: String, chapter: Int, hash: String, ranges: [NSRange],
-                                  kind: String, personID: String, speakerID: String,
-                                  isolatedProjection: Bool = false, pending: Bool = false, projectionOwner: String = "") throws {
-        guard realm.isInWriteTransaction else { throw AIAnalysisError.stale }
-        if isolatedProjection || pending || !projectionOwner.isEmpty {
-            #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-            guard isolatedProjection, IsolatedCurrentStateFixture.permits(realm) else { throw AIAnalysisError.stale }
-            #else
-            throw AIAnalysisError.stale
-            #endif
-        }
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        if !isolatedProjection, try AIAnalysisRealmStore.IsolatedAuthoredEnrollment.editIfEnrolled(realm,
-            novel: novelID, chapter: chapter, hash: hash, ranges: ranges, edit: {
-                switch kind {
-                case "person" where speakerID.isEmpty: return .set(.person(personID))
-                case "speaker" where personID.isEmpty: return .set(.voice(speakerID))
-                case "normal" where personID.isEmpty && speakerID.isEmpty: return .set(.narration)
-                default: throw AIAnalysisError.stale
-                }
-            }) { return }
-        #endif
-        if !isolatedProjection,!FixedChapterDialogueAssignments.legacyProjection(realm,novelID:novelID,chapter:chapter) {
-            try FixedChapterDialogueAssignments.edit(realm,novelID:novelID,chapter:chapter,expectedBodyHash:hash,
-                ranges:ranges,kind:kind,personID:personID,speakerID:speakerID)
-            if !RealmUtil.IsUseCloudRealm(){for range in ranges {AIAnalysisRealmStore.protectAutoRange(realm:realm,novelID:novelID,chapter:chapter,hash:hash,range:range)}}
-            return
-        }
-        let rows = Array(realm.objects(RealmManualDialogueAssignment.self).filter(
-            "isDeleted = false AND novelID = %@ AND chapterNumber = %@ AND contentHash = %@", novelID, chapter, hash))
-        let byRange = Dictionary(grouping: rows, by: { NSRange(location: $0.location, length: $0.length) })
-        for range in ranges {
-            if !isolatedProjection && !RealmUtil.IsUseCloudRealm() {
-                AIAnalysisRealmStore.protectAutoRange(realm: realm, novelID: novelID, chapter: chapter, hash: hash, range: range)
-            }
-            let existing = byRange[range] ?? [], id = existing.first?.id
-            for row in existing {
-                if isolatedProjection { RealmUtil.LocalOnlyDelete(realm: realm, model: row) }
-                else { RealmUtil.Delete(realm: realm, model: row) }
-            }
-            let row = RealmManualDialogueAssignment()
-            row.id = id ?? UUID().uuidString; row.novelID = novelID; row.chapterNumber = chapter; row.contentHash = hash
-            row.location = range.location; row.length = range.length; row.kind = kind
-            row.personID = personID; row.speakerID = speakerID; row.updatedDate = Date()
-            row.aiReviewOrigin = projectionOwner
-            if pending { row.aiReviewState = AIAnalysisRealmStore.pendingState }
-            realm.add(row, update: .modified)
-        }
+                                  kind: String, personID: String, speakerID: String) throws {
+        try FixedChapterDialogueAssignments.edit(realm,novelID:novelID,chapter:chapter,expectedBodyHash:hash,
+            ranges:ranges,kind:kind,personID:personID,speakerID:speakerID)
+        if kind=="person",let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:personID),
+           !person.isDeleted,person.novelID==novelID {ManualDialogueAIReview.confirmPerson(person)}
     }
 
-    /// Ordinary dialogue clear. Its caller owns the Realm transaction and
-    /// has resolved selection ranges against the editor's current document.
-    static func clearDialogueRanges(realm:Realm,novelID:String,chapter:Int,hash:String,ranges:[NSRange],
-                                    stageIsolatedIntent:((NSRange)throws->Void)?=nil, isolatedProjection: Bool = false)throws {
-        guard realm.isInWriteTransaction else{throw AIAnalysisError.stale}
-        if stageIsolatedIntent != nil || isolatedProjection {
-            #if DEBUG
-            #if targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW
-            if isolatedProjection && stageIsolatedIntent == nil {
-                guard IsolatedCurrentStateFixture.permits(realm) else { throw AIAnalysisError.stale }
-            } else {
-                guard realm.configuration.inMemoryIdentifier != nil else { throw AIAnalysisError.stale }
-            }
-            #else
-            guard realm.configuration.inMemoryIdentifier != nil else { throw AIAnalysisError.stale }
-            #endif
-            #else
-            throw AIAnalysisError.stale
-            #endif
-        }
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        var requiresAuthoredPath = AIAnalysisRealmStore.IsolatedAuthoredEnrollment.hasMarker(realm, novel: novelID, chapter: chapter)
-        #if IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        requiresAuthoredPath = requiresAuthoredPath || DeveloperAuthoredProfile.hasManagedBook(realm, novel: novelID)
-        #endif
-        if !isolatedProjection, requiresAuthoredPath {
-            guard stageIsolatedIntent == nil,
-                  try AIAnalysisRealmStore.IsolatedAuthoredEnrollment.editIfEnrolled(realm,
-                    novel: novelID, chapter: chapter, hash: hash, ranges: ranges, edit: { .clear })
-            else { throw AIAnalysisError.stale }
-            return
-        }
-        #endif
-        if stageIsolatedIntent==nil,!isolatedProjection,!FixedChapterDialogueAssignments.legacyProjection(realm,novelID:novelID,chapter:chapter) {
-            try FixedChapterDialogueAssignments.edit(realm,novelID:novelID,chapter:chapter,expectedBodyHash:hash,ranges:ranges,kind:nil)
-            if !RealmUtil.IsUseCloudRealm(){for range in ranges {AIAnalysisRealmStore.protectAutoRange(realm:realm,novelID:novelID,chapter:chapter,hash:hash,range:range)}}
-            return
-        }
-        let rows=Array(realm.objects(RealmManualDialogueAssignment.self).filter(
-            "isDeleted = false AND novelID = %@ AND chapterNumber = %@ AND contentHash = %@",novelID,chapter,hash))
-        let byRange=Dictionary(grouping:rows,by:{NSRange(location:$0.location,length:$0.length)})
-        for range in ranges {
-            if !isolatedProjection && !RealmUtil.IsUseCloudRealm(){AIAnalysisRealmStore.protectAutoRange(realm:realm,novelID:novelID,chapter:chapter,hash:hash,range:range)}
-            for row in byRange[range] ?? [] {
-                if isolatedProjection { RealmUtil.LocalOnlyDelete(realm: realm, model: row) }
-                else { RealmUtil.Delete(realm:realm,model:row) }
-            }
-            try stageIsolatedIntent?(range)
-        }
+    static func clearDialogueRanges(realm:Realm,novelID:String,chapter:Int,hash:String,ranges:[NSRange])throws {
+        try FixedChapterDialogueAssignments.edit(realm,novelID:novelID,chapter:chapter,expectedBodyHash:hash,ranges:ranges,kind:nil)
     }
 
-
-    static func pruneDetachedReceipts(_ realm:Realm,novelID:String,chapter:Int?=nil,oldHash:String?=nil,oldRule:String?=nil) {
-        guard realm.schema.objectSchema.contains(where:{$0.className==RealmManualDialogueAIPhaseReceipt.className()}) else{return}
-        let receipts=realm.objects(RealmManualDialogueAIPhaseReceipt.self).filter("novelID == %@",novelID)
-        let removedBook=chapter==nil && oldHash==nil && oldRule==nil
-        let rows=Array(receipts).filter{row in
-            guard !removedBook else{return true}
-            // The direct-run cursor still distinguishes commit from a saved
-            // response after local body/rule edits. Book deletion removes it.
-            guard row.disposition != AIAnalysisRealmStore.directProgress else{return false}
-            guard chapter.map({row.chapter==$0}) ?? true,
-                  oldHash.map({row.contentHash==$0}) ?? true,oldRule.map({row.ruleIdentity==$0}) ?? true else{return false}
-            // Pending review or an admitted origin still attached to any
-            // surviving ordinary assignment/person isn't disposable.
-            guard row.disposition != AIAnalysisRealmStore.pendingState else{return false}
-            let id=row.id,birth=id+":"+row.runID
-            guard realm.objects(RealmManualDialoguePerson.self).filter(
-                "novelID==%@ AND isDeleted==false AND aiReviewState==%@ AND (aiReviewOrigin==%@ OR aiReviewOrigin==%@)",
-                novelID,AIAnalysisRealmStore.pendingState,id,birth).isEmpty else{return false}
-            return !FixedChapterDialogueAssignments.rows(realm,novelID:novelID,chapter:row.chapter)
-                .contains(where:{$0.aiReviewState==AIAnalysisRealmStore.pendingState && ($0.aiReviewOrigin==id || $0.aiReviewOrigin==birth)})
-        }
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        if realm.schema.objectSchema.contains(where:{$0.className==AIReviewBodyAuthorityRecord.className()}) {
-            for row in rows {
-                if let owner=realm.object(ofType:AIReviewBodyAuthorityRecord.self,forPrimaryKey:"receipt-owner-v1:"+row.id){realm.delete(owner)}
-            }
-        }
-        #endif
-        realm.delete(rows)
-    }
     /// Called around the local author's explicit chapter deletion only.
     /// Capture persisted hashes for sparse existing assignment/receipt pages.
     static func trackedHashesBeforeLocalDeletion(_ realm:Realm,novelID:String,from first:Int)->[Int:String] {
@@ -525,8 +746,6 @@ enum ManualDialogueStore {
             pages.formUnion(realm.objects(RealmManualDialogueChapterAssignments.self)
                 .filter("novelID==%@ AND chapterNumber >= %@",novelID,first).map(\.chapterNumber))
         }
-        pages.formUnion(realm.objects(RealmManualDialogueAIPhaseReceipt.self)
-            .filter("novelID==%@ AND chapter >= %@",novelID,first).map(\.chapter))
         return Dictionary(uniqueKeysWithValues:pages.compactMap{ page in
             DialogueRuleStore.persistedStory(realm:realm,novelID:novelID,chapter:page)
                 .map{(page,ManualDialogueDetector.hash($0.content))}
@@ -548,25 +767,22 @@ enum ManualDialogueStore {
                     RealmUtil.Delete(realm:realm,model:row)
                 }
             }
-            pruneDetachedReceipts(realm,novelID:novelID,chapter:page,oldHash:oldHash)
         }
     }
     static func removeNovel(realm: Realm, novelID: String) {
-        pruneDetachedReceipts(realm,novelID:novelID)
-        if FixedChapterDialogueAssignments.available(realm) {
-            for row in Array(realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID == %@",novelID)) {
-                RealmUtil.Delete(realm:realm,model:row)
-            }
-        }
+        if realm.schema.objectSchema.contains(where:{$0.className==RealmManualDialogueDirectCursor.className()}),
+           let cursor=realm.object(ofType:RealmManualDialogueDirectCursor.self,forPrimaryKey:novelID) {realm.delete(cursor)}
+        if realm.schema.objectSchema.contains(where:{$0.className==RealmManualDialogueAliasReview.className()}),
+           let review=realm.object(ofType:RealmManualDialogueAliasReview.self,forPrimaryKey:novelID) {realm.delete(review)}
+        ManualDialoguePeopleCompletion.remove(realm,novelID:novelID)
+        FixedChapterDialogueAssignments.removeNovel(realm,novelID:novelID)
         for p in realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@ AND isDeleted = false", novelID) { RealmUtil.Delete(realm: realm, model: p) }
-        for a in realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@ AND isDeleted = false", novelID) { RealmUtil.Delete(realm: realm, model: a) }
     }
 
     /// Called in the same write transaction as a future speaker rename. Missing/deleted references
     /// are deliberately retained and shown as needing review; they never target another speaker.
     static func renameSpeakerReferences(realm: Realm, from: String, to: String) {
         for p in realm.objects(RealmManualDialoguePerson.self).filter("speakerID = %@", from) { p.speakerID = to; p.updatedDate = Date() }
-        for a in realm.objects(RealmManualDialogueAssignment.self).filter("speakerID = %@", from) { a.speakerID = to; a.updatedDate = Date() }
         if from != to, FixedChapterDialogueAssignments.available(realm) {
             for row in realm.objects(RealmManualDialogueChapterAssignments.self).filter("isDeleted == false") {
                 guard let value=try? FixedChapterDialogueAssignments.read(realm,novelID:row.novelID,chapter:row.chapterNumber),
@@ -582,8 +798,7 @@ enum ManualDialogueStore {
         }
     }
 
-    static let personKeys = ["id", "novelID", "name", "aliasesJSON", "avatarStyleJSON", "speakerID", "isDeleted"]
-    static let assignmentKeys = ["id", "novelID", "chapterNumber", "contentHash", "location", "length", "kind", "personID", "speakerID", "isDeleted"]
+    static let personKeys = ["id", "novelID", "name", "avatarStyleJSON", "speakerID", "aiReviewOrigin", "isDeleted"]
 
     enum BackupGuardFailure: LocalizedError {
         case managed
@@ -594,100 +809,50 @@ enum ManualDialogueStore {
         }
     }
 
-    static func requireLegacyTransferSafe(_ realm: Realm, novelIDs: Set<String>? = nil) throws {
-        if let novelIDs, novelIDs.isEmpty { return }
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.permits(realm),
-           !realm.objects(RealmNovel.self).filter("novelID BEGINSWITH %@", DeveloperAuthoredProfile.bookPrefix)
-                .filter({ novelIDs?.contains($0.novelID) ?? true }).isEmpty { throw BackupGuardFailure.managed }
-        #endif
-        #if DEBUG && (targetEnvironment(simulator) || IRODORI_LOCAL_AUTHORED_PREVIEW)
-        try AIAnalysisRealmStore.IsolatedAuthoredEnrollment.requireNoUnportableMarker(realm, novels: novelIDs)
-        if realm.schema.objectSchema.contains(where: { $0.className == AIReviewCurrentAssignmentRecord.className() }) {
-            for row in realm.objects(AIReviewCurrentAssignmentRecord.self) {
-                guard let stored = try? AIReviewCloudBoundary.CurrentAssignment.StoredAssignment(row) else {
-                    throw BackupGuardFailure.managed
-                }
-                if case .linked = stored, novelIDs?.contains(stored.slot.page.novelID) ?? true {
-                    throw BackupGuardFailure.managed // includes a clear with no ordinary row
-                }
-            }
-        }
-        #endif
-        // Fail closed even if the schema/config needed for managed
-        // metadata is unavailable but an owned row survived.
-        if realm.schema.objectSchema.contains(where: { $0.className == RealmManualDialogueAssignment.className() }) {
-            let rows = realm.objects(RealmManualDialogueAssignment.self).filter("aiReviewOrigin BEGINSWITH %@", "current-state:")
-            if novelIDs.map({ !rows.filter("novelID IN %@", Array($0)).isEmpty }) ?? !rows.isEmpty {
-                throw BackupGuardFailure.managed
-            }
+    static func requireLegacyTransferSafe(_ realm:Realm,novelIDs:Set<String>?=nil)throws {
+        guard FixedChapterDialogueAssignments.available(realm) else{return}
+        for row in realm.objects(RealmManualDialogueChapterAssignments.self) where !row.isDeleted && (novelIDs?.contains(row.novelID) ?? true) {
+            guard try FixedChapterDialogueAssignments.read(realm,novelID:row.novelID,chapter:row.chapterNumber) != nil else{throw BackupGuardFailure.managed}
         }
     }
-
-    static func requireLegacyDialogueRestoreSafe(_ realm: Realm, data: [String: Any]) throws {
-        if (try? requireLegacyTransferSafe(realm)) != nil { return }
-        var novels = Set<String>()
-        let models = Set(realm.schema.objectSchema.map(\.className))
-        for row in data["people"] as? [[String: Any]] ?? [] {
-            if let novel = row["novelID"] as? String { novels.insert(novel) }
-            if models.contains(RealmManualDialoguePerson.className()),
-               let id = row["id"] as? String,
-               let existing = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id) {
-                novels.insert(existing.novelID)
-            }
-        }
-        for row in data["assignments"] as? [[String: Any]] ?? [] {
-            if let novel = row["novelID"] as? String { novels.insert(novel) }
-            if models.contains(RealmManualDialogueAssignment.className()),
-               let id = row["id"] as? String,
-               let existing = realm.object(ofType: RealmManualDialogueAssignment.self, forPrimaryKey: id) {
-                novels.insert(existing.novelID)
-            }
-        }
-        for row in data["chapterAssignments"] as? [[String:Any]] ?? [] {
-            if let novel=row["novelID"] as? String {novels.insert(novel)}
-        }
-        try requireLegacyTransferSafe(realm, novelIDs: novels)
+    static func requireLegacyDialogueRestoreSafe(_ realm:Realm,data:[String:Any])throws {
+        try ManualDialoguePeopleCompletion.validateBackup(data["peopleCompletion"])
+        let novels=Set(["people","chapterAssignments","assignments","peopleCompletion"].flatMap{(data[$0] as? [[String:Any]] ?? []).compactMap{$0["novelID"] as? String}})
+        try requireLegacyTransferSafe(realm,novelIDs:novels)
     }
 
-    static func export(realm: Realm, novelIDs: Set<String>? = nil) throws -> [String:Any] {
-        try requireLegacyTransferSafe(realm, novelIDs: novelIDs)
+    static func export(realm: Realm, novelIDs: Set<String>? = nil, includePeopleCompletion:Bool=true) throws -> [String:Any] {
         func rows<T: Object>(_ objects: Results<T>, keys: [String]) -> [[String:Any]] {
             objects.filter { novelIDs?.contains($0.value(forKey: "novelID") as? String ?? "") ?? true }.map { obj in
                 var row = obj.dictionaryWithValues(forKeys: keys)
-                if let p = obj as? RealmManualDialoguePerson { row["updatedDate"] = NiftyUtility.Date2ISO8601String(date: p.updatedDate) }
-                if let a = obj as? RealmManualDialogueAssignment { row["updatedDate"] = NiftyUtility.Date2ISO8601String(date: a.updatedDate) }
+                if let p = obj as? RealmManualDialoguePerson { row["updatedDate"] = NiftyUtility.Date2ISO8601String(date: p.updatedDate); row["aliasesJSON"] = p.aliasesJSON }
                 return row
             }
         }
         var chapters:[[String:Any]]=[]
-        var canonicalPages=Set<String>()
         if FixedChapterDialogueAssignments.available(realm) {
             for row in realm.objects(RealmManualDialogueChapterAssignments.self) where novelIDs?.contains(row.novelID) ?? true {
-                canonicalPages.insert(FixedChapterDialogueAssignments.key(novelID:row.novelID,chapter:row.chapterNumber))
                 if row.isDeleted {continue}
                 guard let value=try FixedChapterDialogueAssignments.read(realm,novelID:row.novelID,chapter:row.chapterNumber)
                 else{throw BackupGuardFailure.managed}
                 // As before, normal archives carry committed assignments only.
-                let entries=value.entries.filter{($0.reviewState ?? "").isEmpty}
+                let entries=value.entries.filter(FixedChapterDialogueAssignments.isOrdinary)
                 let data=try JSONEncoder().encode(FixedChapterDialogueAssignments.Value(bodyHash:value.bodyHash,entries:entries))
                 chapters.append(["novelID":row.novelID,"chapterNumber":row.chapterNumber,"payload":data.base64EncodedString()])
             }
         }
-        let legacy=rows(realm.objects(RealmManualDialogueAssignment.self).filter("aiReviewState = ''"),keys:assignmentKeys).filter {
-            guard let n=$0["novelID"] as? String,let c=$0["chapterNumber"] as? Int else{return false}
-            return !canonicalPages.contains(FixedChapterDialogueAssignments.key(novelID:n,chapter:c))
-        }
-        return ["people": rows(realm.objects(RealmManualDialoguePerson.self).filter("aiReviewState = ''"), keys: personKeys),
-                "assignments": legacy,"chapterAssignments":chapters]
+        var output:[String:Any] = ["people":rows(realm.objects(RealmManualDialoguePerson.self).filter("aiReviewState = ''"),keys:personKeys),
+                                   "chapterAssignments":chapters]
+        if includePeopleCompletion {output["peopleCompletion"]=try ManualDialoguePeopleCompletion.exportBackup(realm,novelIDs:novelIDs)}
+        return output
     }
 
     static func restore(realm: Realm, data: [String:Any], speakerIDMap: [String:String] = [:]) throws {
-        try requireLegacyDialogueRestoreSafe(realm, data: data)
         func date(_ row: [String:Any]) -> Date {
             (row["updatedDate"] as? String).flatMap { NiftyUtility.ISO8601String2Date(iso8601String: $0) } ?? Date(timeIntervalSince1970: 0)
         }
         typealias Fixed=FixedChapterDialogueAssignments
+        try ManualDialoguePeopleCompletion.validateBackup(data["peopleCompletion"])
         var fixedPages:[(String,Int,Fixed.Value)]=[]
         if let chapters=data["chapterAssignments"] as? [[String:Any]], !chapters.isEmpty {
             guard Fixed.available(realm) else{throw BackupGuardFailure.managed}
@@ -697,10 +862,9 @@ enum ManualDialogueStore {
                       let encoded=row["payload"] as? String,encoded.utf8.count<=700_000,
                       let data=Data(base64Encoded:encoded),data.count<=524_288,
                       let value=try? JSONDecoder().decode(Fixed.Value.self,from:data),value.valid,
-                      !value.entries.contains(where:{$0.reviewState=="pending"}),
                       seen.insert(Fixed.key(novelID:novel,chapter:chapter)).inserted
                 else{throw BackupGuardFailure.managed}
-                let entries=value.entries.map{ entry -> Fixed.Entry in
+                let entries=value.entries.filter(Fixed.isOrdinary).map{ entry -> Fixed.Entry in
                     .init(location:entry.location,length:entry.length,kind:entry.kind,personID:entry.personID,
                         speakerID:entry.kind=="speaker" ? speakerIDMap[entry.speakerID] ?? entry.speakerID : entry.speakerID,
                         writeID:entry.writeID,updated:entry.updated,reviewState:entry.reviewState,reviewOrigin:entry.reviewOrigin)
@@ -720,56 +884,63 @@ enum ManualDialogueStore {
         for row in data["people"] as? [[String:Any]] ?? [] {
             guard let id = row["id"] as? String, UUID(uuidString: id) != nil,
                   let novelID = row["novelID"] as? String, let name = row["name"] as? String,
-                  let speaker = row["speakerID"] as? String else { continue }
+                  let speaker = row["speakerID"] as? String, (row["aiReviewState"] as? String ?? "").isEmpty else { continue }
             let updated = date(row)
             if let old = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id), old.updatedDate > updated { continue }
-            let aliases: String
+            let aliases: [String]
             if let raw = row["aliasesJSON"] {
-                guard let json = raw as? String, let values = try? CharacterAliases.decode(json, canonical: name),
-                      let encoded = try? CharacterAliases.encode(values, canonical: name) else { continue }
-                aliases = encoded
-            } else { aliases = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id)?.aliasesJSON ?? "[]" }
-            let obj = RealmManualDialoguePerson(); obj.aliasesJSON = aliases; obj.id = id; obj.novelID = novelID
+                guard let json = raw as? String, let values = try? CharacterAliases.decode(json, canonical: name) else { continue }
+                aliases = values
+            } else {
+                let prior = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id)
+                guard let values = try? CharacterAliases.normalized(prior.map {Array($0.aliases)} ?? [],canonical:name) else { continue }
+                aliases = values
+            }
+            let obj = RealmManualDialoguePerson(); obj.id = id; obj.novelID = novelID
             let oldAvatar = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id)?.avatarStyleJSON ?? ""
             obj.avatarStyleJSON = (row["avatarStyleJSON"] as? String).flatMap { $0.utf8.count <= 1024 ? $0 : nil } ?? oldAvatar
-            obj.name = name; obj.speakerID = speakerIDMap[speaker] ?? speaker
+            obj.name = name; obj.replaceAliases(aliases); obj.speakerID = speakerIDMap[speaker] ?? speaker
+            obj.aiReviewOrigin=ManualDialogueAIReview.checkedPersonOrigin(row["aiReviewOrigin"] as? String ?? "",person:obj)
             obj.updatedDate = updated; obj.isDeleted = row["isDeleted"] as? Bool ?? false
             realm.add(obj, update: .modified)
         }
+        struct LegacyPage:Hashable {let novel:String;let chapter:Int;let hash:String}
+        var legacy:[LegacyPage:[Fixed.Entry]]=[:]
         for row in data["assignments"] as? [[String:Any]] ?? [] {
-            guard let id = row["id"] as? String, UUID(uuidString: id) != nil,
-                  let novelID = row["novelID"] as? String, let hash = row["contentHash"] as? String,
-                  let page = row["chapterNumber"] as? Int, page > 0,
-                  let person = row["personID"] as? String, let speaker = row["speakerID"] as? String,
-                  let kind = row["kind"] as? String, ["normal", "person", "speaker"].contains(kind),
-                  let location = row["location"] as? Int, location >= 0,
-                  let length = row["length"] as? Int, length > 0, location <= Int.max - length else { continue }
-            let updated = date(row)
-            if let old = realm.object(ofType: RealmManualDialogueAssignment.self, forPrimaryKey: id), old.updatedDate > updated { continue }
-            let obj = RealmManualDialogueAssignment(); obj.id = id; obj.novelID = novelID
-            obj.chapterNumber = page; obj.contentHash = hash; obj.location = location; obj.length = length
-            obj.kind = kind; obj.personID = person; obj.speakerID = speakerIDMap[speaker] ?? speaker
-            obj.updatedDate = updated; obj.isDeleted = row["isDeleted"] as? Bool ?? false
-            realm.add(obj, update: .modified)
+            guard let id=row["id"] as? String,UUID(uuidString:id) != nil,row["isDeleted"] as? Bool != true,
+                  let novel=row["novelID"] as? String,!novel.isEmpty,let chapter=row["chapterNumber"] as? Int,chapter>0,
+                  let hash=row["contentHash"] as? String,let location=row["location"] as? Int,
+                  let length=row["length"] as? Int,let kind=row["kind"] as? String,["normal","person","speaker"].contains(kind),
+                  let person=row["personID"] as? String,let speaker=row["speakerID"] as? String else{continue}
+            let entry=Fixed.Entry(location:location,length:length,kind:kind,personID:person,speakerID:kind=="speaker" ? speakerIDMap[speaker] ?? speaker:speaker,writeID:id,updated:date(row))
+            guard entry.valid else{continue}
+            legacy[.init(novel:novel,chapter:chapter,hash:hash),default:[]].append(entry)
         }
+        for (page,entries) in legacy {
+            guard realm.object(ofType:RealmManualDialogueChapterAssignments.self,forPrimaryKey:Fixed.key(novelID:page.novel,chapter:page.chapter))==nil,
+                  let story=DialogueRuleStore.persistedStory(realm:realm,novelID:page.novel,chapter:page.chapter),
+                  ManualDialogueDetector.hash(story.content)==page.hash else{continue}
+            let detected=Set(ManualDialogueDetector.candidates(story.content,rule:DialogueRuleStore.effective(realm:realm,novelID:page.novel)).map(\.range))
+            var seen=Set<NSRange>()
+            let current=entries.sorted{($0.updated ?? .distantPast,$0.writeID ?? "") > ($1.updated ?? .distantPast,$1.writeID ?? "")}
+                .filter{detected.contains($0.range) && seen.insert($0.range).inserted}
+            guard !current.isEmpty else{continue}
+            try Fixed.put(realm,novelID:page.novel,chapter:page.chapter,.init(bodyHash:page.hash,entries:current))
+        }
+        try ManualDialoguePeopleCompletion.restoreBackup(realm,raw:data["peopleCompletion"])
     }
 
     static func requireNoLocalAIReviewBeforeCopy(_ from:Realm)throws {
-        try requireLegacyTransferSafe(from)
         // Realm mode conversion deletes its source database after success.
         // Never silently discard a local review, including empty results.
         let models=Set(from.schema.objectSchema.map(\.className))
         func has<T:Object>(_ type:T.Type)->Bool{models.contains(type.className())}
         // Narrow legacy/transfer Realm configurations deliberately omit
         // unrelated tables; never query a type outside that configuration.
-        guard (!has(RealmManualDialogueAIPhaseReceipt.self) || from.objects(RealmManualDialogueAIPhaseReceipt.self).filter("disposition != %@",AIAnalysisRealmStore.directProgress).isEmpty),
-              (!has(RealmManualDialogueAIOutboundIntent.self) || from.objects(RealmManualDialogueAIOutboundIntent.self).isEmpty),
-              (!has(RealmManualDialoguePerson.self) || from.objects(RealmManualDialoguePerson.self).filter("aiReviewState != ''").isEmpty),
-              (!has(RealmManualDialogueAssignment.self) || from.objects(RealmManualDialogueAssignment.self).filter("aiReviewState != ''").isEmpty),
-              (!has(RealmManualDialogueChapterAssignments.self) || from.objects(RealmManualDialogueChapterAssignments.self).allSatisfy({ row in
+        guard (!has(RealmManualDialogueChapterAssignments.self) || from.objects(RealmManualDialogueChapterAssignments.self).allSatisfy({ row in
                   if row.isDeleted {return true}
                   guard let value=try? FixedChapterDialogueAssignments.read(from,novelID:row.novelID,chapter:row.chapterNumber) else{return false}
-                  return value.entries.allSatisfy{($0.reviewState ?? "").isEmpty || $0.reviewState=="rejected"}
+                  return value.valid
               })) else {
             throw AIAnalysisError.stale
         }
@@ -777,31 +948,25 @@ enum ManualDialogueStore {
 
     static func copy(from: Realm, to: Realm) throws {
         try requireNoLocalAIReviewBeforeCopy(from)
-        try requireLegacyTransferSafe(to)
         try to.write {
             // This is the same-device Realm mode conversion, not a backup or
             // SyncObject path. Carry the local retry proof with canonical data.
-            let receiptClass = RealmManualDialogueAIPhaseReceipt.className()
-            if from.schema.objectSchema.contains(where: {$0.className == receiptClass}) {
-                let progress = from.objects(RealmManualDialogueAIPhaseReceipt.self)
-                    .filter("disposition == %@",AIAnalysisRealmStore.directProgress)
+            let cursorClass=RealmManualDialogueDirectCursor.className()
+            if from.schema.objectSchema.contains(where:{$0.className==cursorClass}) {
+                let progress=from.objects(RealmManualDialogueDirectCursor.self)
                 if !progress.isEmpty {
-                    guard to.schema.objectSchema.contains(where: {$0.className == receiptClass}) else {throw BackupGuardFailure.managed}
-                    for row in progress {to.add(RealmManualDialogueAIPhaseReceipt(value:row),update:.modified)}
+                    guard to.schema.objectSchema.contains(where:{$0.className==cursorClass}) else{throw BackupGuardFailure.managed}
+                    for row in progress {to.add(RealmManualDialogueDirectCursor(value:row),update:.modified)}
                 }
             }
             for p in from.objects(RealmManualDialoguePerson.self) { to.add(RealmManualDialoguePerson(value: p), update: .modified) }
+            try ManualDialoguePeopleCompletion.copy(from:from,to:to)
             if FixedChapterDialogueAssignments.available(from),FixedChapterDialogueAssignments.available(to) {
                 for row in from.objects(RealmManualDialogueChapterAssignments.self) {
                     to.add(RealmManualDialogueChapterAssignments(value:row),update:.modified)
                 }
             } else if FixedChapterDialogueAssignments.available(from),!from.objects(RealmManualDialogueChapterAssignments.self).isEmpty {
                 throw BackupGuardFailure.managed
-            }
-            for a in from.objects(RealmManualDialogueAssignment.self) {
-                if FixedChapterDialogueAssignments.available(to),to.object(ofType:RealmManualDialogueChapterAssignments.self,
-                    forPrimaryKey:FixedChapterDialogueAssignments.key(novelID:a.novelID,chapter:a.chapterNumber)) != nil {continue}
-                to.add(RealmManualDialogueAssignment(value:a),update:.modified)
             }
         }
     }
@@ -890,9 +1055,6 @@ enum ManualDialoguePlaybackObservation {
             realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@",novelID).observe { event in
                 if case .error = event{return};evaluate()
             },
-            realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@",novelID).observe { event in
-                if case .error = event{return};evaluate()
-            }
         ]
         if FixedChapterDialogueAssignments.available(realm) {
             tokens.append(realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID == %@",novelID).observe {
@@ -945,13 +1107,13 @@ enum DialogueRuleStore {
         if let saved = configured(realm: realm, novelID: novelID) { return saved }
         guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID), !novel.isDeleted else { throw CharacterAliasError.stale }
         // Once uncertainty was saved, never re-infer on another chapter or device.
-        let hasLegacyAssignments = !realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@ AND isDeleted = false", novelID).isEmpty
+        let hasLegacyAssignments = !FixedChapterDialogueAssignments.rows(realm,novelID:novelID).isEmpty
         let inferred = novel.dialogueDetectionRuleRaw.isEmpty && !hasLegacyAssignments ? DialogueRuleInference.initialRule(sample: sample, recognize: recognize) : nil
         func persist() throws {
             guard !novel.isDeleted else { throw CharacterAliasError.stale }
             if DialogueDetectionRule(rawValue: novel.dialogueDetectionRuleRaw) != nil { return }
             guard novel.dialogueDetectionRuleRaw.isEmpty || novel.dialogueDetectionRuleRaw == DialogueRuleInference.pending else { return }
-            if !realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@ AND isDeleted = false", novelID).isEmpty {
+            if !FixedChapterDialogueAssignments.rows(realm,novelID:novelID).isEmpty {
                 novel.dialogueDetectionRuleRaw = DialogueDetectionRule.japanese.rawValue
             } else if novel.dialogueDetectionRuleRaw.isEmpty {
                 novel.dialogueDetectionRuleRaw = inferred?.rawValue ?? DialogueRuleInference.pending
@@ -963,9 +1125,10 @@ enum DialogueRuleStore {
     static func set(realm: Realm, novelID: String, rule: DialogueDetectionRule) throws {
         guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID), !novel.isDeleted else { throw CharacterAliasError.stale }
         let update = {
-            let old=DialogueDetectionRule(rawValue:novel.dialogueDetectionRuleRaw)
+            if effective(realm:realm,novelID:novelID) != rule {
+                ManualDialoguePeopleCompletion.remove(realm,novelID:novelID)
+            }
             novel.dialogueDetectionRuleRaw=rule.rawValue
-            if let old,old != rule {ManualDialogueStore.pruneDetachedReceipts(realm,novelID:novelID,oldRule:old.rawValue)}
         }
         if realm.isInWriteTransaction { update() }
         else { try realm.write(update) }

@@ -71,8 +71,55 @@ enum VoicevoxCacheBlockSource {
             moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
     }
 
-    static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
-        synthesisTargets(blocks: blocks(prepared: prepared))
+    typealias Target=(blockIndex:Int,text:String,styleId:UInt32,key:String,voiceIdentifier:String?)
+    static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech,
+        requiresReadyDialogue:Bool=false,bookmark:(blockIndex:Int,displayOffset:Int)?=nil) -> [Target] {
+        let playbackBlocks=blocks(prepared:prepared)
+        let targets=synthesisTargets(blocks:playbackBlocks)
+        guard requiresReadyDialogue else{return targets}
+        let content=prepared.story.content
+        let ready=Set((prepared.manualSnapshot?.intervals ?? []).map{NSRange($0.range,in:content)})
+        guard let dialogue=ManualDialogueDetector.boundedRanges(content,rule:prepared.settings.manualDialogue.rule,limit:Int.max)
+        else{return []}
+        let usable=readyBlockIndices(content:content,blocks:playbackBlocks,unresolved:dialogue.filter{!ready.contains($0)})
+        let safe=targets.filter { target in
+            guard usable.contains(target.blockIndex) else{return false}
+            let block=playbackBlocks[target.blockIndex]
+            // Invalid VOICEVOX IDs otherwise quietly map to style zero and
+            // create a real WAV under a fallback voice.
+            if block.type=="IRODORI" {return target.voiceIdentifier.flatMap(UUID.init(uuidString:)) != nil}
+            return target.voiceIdentifier.flatMap(UInt32.init).map{$0 != IrodoriConfiguration.styleID} ?? false
+        }
+        // Match playback’s exact first partial block when the bookmark is
+        // inside it. Other targets retain their original, reusable keys.
+        guard let bookmark,bookmark.displayOffset>0 else{return safe}
+        return safe.compactMap { target in
+            guard target.blockIndex==bookmark.blockIndex else{return target}
+            return remainingTarget(target,block:playbackBlocks[target.blockIndex],displayOffset:bookmark.displayOffset)
+        }
+    }
+
+    static func remainingTarget(_ target:Target,block:CombinedSpeechBlock,displayOffset:Int)->Target? {
+        let text=block.GenerateSpeechTextFrom(displayLocation:displayOffset)
+        guard !hasNoSpeakableCharacter(text) else{return nil}
+        return (target.blockIndex,text,target.styleId,
+            VoicevoxDiskCacheStore.key(text:text,styleId:target.styleId,voiceIdentifier:target.voiceIdentifier),
+            target.voiceIdentifier)
+    }
+
+    /// Keep the original playback block/key. Never cut and cache a synthetic
+    /// variant, and never fill a block that includes unresolved dialogue.
+    static func readyBlockIndices(content:String,blocks:[CombinedSpeechBlock],unresolved:[NSRange])->Set<Int> {
+        guard blocks.lazy.map(\.displayText).joined().utf8.elementsEqual(content.utf8) else{return []}
+        let forbidden=unresolved.sorted{$0.location<$1.location}
+        var result=Set<Int>(),start=0,next=0
+        for (index,block) in blocks.enumerated() {
+            let end=start+block.displayText.utf16.count
+            while next<forbidden.count,NSMaxRange(forbidden[next])<=start {next+=1}
+            if next==forbidden.count || forbidden[next].location>=end {result.insert(index)}
+            start=end
+        }
+        return result
     }
 
     static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech,

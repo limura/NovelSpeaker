@@ -770,9 +770,7 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         }
         // A running generator owns an immutable revision. Stop it rather than mutate settings
         // concurrently with synthesis; the next start builds a fresh settings snapshot.
-        if VoicevoxCacheGenerator.shared.runningNovelID == novelID {
-            VoicevoxCacheGenerator.shared.stop(reason: .stoppedAutomatically("人物・セリフの割り当てが変更されたため"))
-        }
+        VoicevoxCacheGenerator.shared.stopForDialogueChange(novelID:novelID)
     }
 
     func observeSpeechConfig(novelID:String) {

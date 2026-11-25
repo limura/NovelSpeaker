@@ -232,8 +232,8 @@ final class ManualPersonMaintenanceTests:XCTestCase {
         try db.write {
             db.add(source);db.add(target)
             for name in [source.speakerID,target.speakerID]{let s=RealmSpeakerSetting();s.name=name;db.add(s)}
-            for chapter in [1,2]{let a=RealmManualDialogueAssignment();a.novelID=source.novelID;a.chapterNumber=chapter;a.kind="person";a.personID=source.id;db.add(a)}
-            let direct=RealmManualDialogueAssignment();direct.id="direct";direct.novelID=source.novelID;direct.kind="speaker";direct.personID=source.id;direct.speakerID="source-voice";db.add(direct)
+            for chapter in [1,2]{var a=ManualDialogueAssignment();a.novelID=source.novelID;a.chapterNumber=chapter;a.length=1;a.kind="person";a.personID=source.id;try FixtureDialogue.insert(a,in:db)}
+            var direct=ManualDialogueAssignment();direct.id="direct";direct.novelID=source.novelID;direct.kind="speaker";direct.chapterNumber=1;direct.location=2;direct.length=1;direct.speakerID="source-voice";try FixtureDialogue.insert(direct,in:db)
         }
         return(db,source,target)
     }
@@ -243,35 +243,35 @@ final class ManualPersonMaintenanceTests:XCTestCase {
         try db.write{try ManualPersonMaintenance.apply(realm:db,expected:preview,speakerID:"source-voice")}
         XCTAssertTrue(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:preview.source.id)?.isDeleted ?? true);XCTAssertFalse(target.isDeleted);XCTAssertEqual(target.name,"花子");XCTAssertEqual(target.speakerID,"source-voice")
         XCTAssertEqual(Set(try CharacterAliases.decode(target.aliasesJSON,canonical:target.name)),["花子さん","花ちゃん"])
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false AND kind = 'person' AND personID = %@",target.id).count,2)
-        XCTAssertEqual(db.object(ofType:RealmManualDialogueAssignment.self,forPrimaryKey:"direct")?.speakerID,"source-voice")
+        XCTAssertEqual(FixtureDialogue.rows(db,"artificial").filter{$0.kind=="person" && $0.personID==target.id}.count,2)
+        XCTAssertEqual(FixedChapterDialogueAssignments.find(db,novelID:"artificial",chapter:1,id:"direct")?.speakerID,"source-voice")
         XCTAssertThrowsError(try db.write{try ManualPersonMaintenance.apply(realm:db,expected:preview,speakerID:"source-voice")})
     }
     func testDeleteUnassignsAcrossChaptersWithoutDeletingTextOrDirectAssignments()throws {
         let(db,source,target)=try fixture(),preview=try ManualPersonMaintenance.preview(realm:db,novelID:source.novelID,sourceID:source.id)
         try db.write{try ManualPersonMaintenance.apply(realm:db,expected:preview)}
         XCTAssertTrue(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:preview.source.id)?.isDeleted ?? true);XCTAssertFalse(target.isDeleted)
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false AND kind = 'person'").count,0)
-        XCTAssertFalse(try XCTUnwrap(db.object(ofType:RealmManualDialogueAssignment.self,forPrimaryKey:"direct")).isDeleted)
+        XCTAssertEqual(FixtureDialogue.rows(db,"artificial").filter{$0.kind=="person"}.count,0)
+        XCTAssertNotNil(FixedChapterDialogueAssignments.find(db,novelID:"artificial",chapter:1,id:"direct"))
         XCTAssertEqual(db.objects(RealmSpeakerSetting.self).count,2)
     }
     func testBulkDeleteRevalidatesEntireSelectionAndKeepsOtherPeopleAndVoices()throws {
         let(db,source,target)=try fixture(),other=RealmManualDialoguePerson(),foreign=RealmManualDialoguePerson()
         other.novelID=source.novelID;other.name="Keep";foreign.novelID="different";foreign.name="Other novel"
-        try db.write{db.add(other);db.add(foreign);let a=RealmManualDialogueAssignment();a.novelID=target.novelID;a.kind="person";a.personID=target.id;db.add(a)}
+        try db.write{db.add(other);db.add(foreign);var a=ManualDialogueAssignment();a.novelID=target.novelID;a.chapterNumber=1;a.location=4;a.length=1;a.kind="person";a.personID=target.id;try FixtureDialogue.insert(a,in:db)}
         let ids:Set<String>=[source.id,target.id]
         XCTAssertThrowsError(try ManualPersonMaintenance.previewDeletes(realm:db,novelID:source.novelID,sourceIDs:[source.id,foreign.id]))
         let old=try ManualPersonMaintenance.previewDeletes(realm:db,novelID:source.novelID,sourceIDs:ids)
         try db.write{target.name="Changed"}
         XCTAssertThrowsError(try db.write{try ManualPersonMaintenance.applyDeletes(realm:db,expected:old)})
         XCTAssertFalse(source.isDeleted);XCTAssertFalse(target.isDeleted)
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false AND kind = 'person'").count,3)
+        XCTAssertEqual(FixtureDialogue.rows(db,"artificial").filter{$0.kind=="person"}.count,3)
         let fresh=try ManualPersonMaintenance.previewDeletes(realm:db,novelID:source.novelID,sourceIDs:ids)
         try db.write{try ManualPersonMaintenance.applyDeletes(realm:db,expected:fresh)}
         for id in ids { XCTAssertTrue(db.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id)?.isDeleted ?? true) }
         XCTAssertFalse(other.isDeleted);XCTAssertFalse(foreign.isDeleted)
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false AND kind = 'person'").count,0)
-        XCTAssertFalse(try XCTUnwrap(db.object(ofType:RealmManualDialogueAssignment.self,forPrimaryKey:"direct")).isDeleted)
+        XCTAssertEqual(FixtureDialogue.rows(db,"artificial").filter{$0.kind=="person"}.count,0)
+        XCTAssertNotNil(FixedChapterDialogueAssignments.find(db,novelID:"artificial",chapter:1,id:"direct"))
         XCTAssertEqual(db.objects(RealmSpeakerSetting.self).filter("isDeleted = false").count,2)
     }
     func testStaleConfirmationAndAliasConflictDoNotPartiallyChangeReferences()throws {
@@ -281,7 +281,7 @@ final class ManualPersonMaintenanceTests:XCTestCase {
         let fresh=try ManualPersonMaintenance.preview(realm:db,novelID:source.novelID,sourceID:source.id,targetID:target.id)
         try db.write{let other=RealmManualDialoguePerson();other.novelID=source.novelID;other.name="花ちゃん";db.add(other)}
         XCTAssertThrowsError(try db.write{try ManualPersonMaintenance.apply(realm:db,expected:fresh,speakerID:"target-voice")})
-        XCTAssertFalse(source.isDeleted);XCTAssertEqual(target.aliasesJSON,"[]");XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false AND kind = 'person' AND personID = %@",preview.source.id).count,2)
+        XCTAssertFalse(source.isDeleted);XCTAssertEqual(target.aliasesJSON,"[]");XCTAssertEqual(FixtureDialogue.rows(db,"artificial").filter{$0.kind=="person" && $0.personID==preview.source.id}.count,2)
     }
 }
 
@@ -296,9 +296,9 @@ extension AIVoiceRecommendationTests {
             for (chapter,content,people) in [(1,chapterOne,[a.id,b.id]),(2,chapterTwo,[a.id])] {
                 RealmStoryBulk.SetStoryWith(realm:db,story:Story(url:"",subtitle:"",content:content,novelID:novelID,chapterNumber:chapter,downloadDate:Date()))
                 for (quote,id) in zip(ManualDialogueDetector.candidates(content),people) {
-                    let assignment=RealmManualDialogueAssignment();assignment.novelID=novelID;assignment.chapterNumber=chapter
+                    var assignment=ManualDialogueAssignment();assignment.novelID=novelID;assignment.chapterNumber=chapter
                     assignment.contentHash=ManualDialogueDetector.hash(content);assignment.kind="person";assignment.personID=id
-                    assignment.location=quote.range.location;assignment.length=quote.range.length;db.add(assignment)
+                    assignment.location=quote.range.location;assignment.length=quote.range.length;try FixtureDialogue.insert(assignment,in:db)
                 }
             }
         }
@@ -315,7 +315,7 @@ extension AIVoiceRecommendationTests {
         XCTAssertThrowsError(try db.write{_ = try AIAnalysisRealmStore.applyQuotes(realm:db,snapshot:loaded.snapshot,proposals:loaded.result.quotes,selected:[proposal.id])})
         XCTAssertEqual(db.objects(RealmManualDialoguePerson.self).filter("isDeleted = false AND novelID = %@",novelID).map(\.id),[keep.id])
         XCTAssertFalse(voice.isDeleted);XCTAssertEqual(keep.speakerID,voice.name)
-        XCTAssertEqual(db.objects(RealmManualDialogueAssignment.self).filter("isDeleted = false AND novelID = %@",novelID).count,0)
+        XCTAssertEqual(FixtureDialogue.rows(db,novelID).count,0)
         XCTAssertEqual(try AIAnalysisRealmStore.snapshot(realm:db,novelID:novelID,chapter:1).content,chapterOne)
         XCTAssertEqual(try AIAnalysisRealmStore.snapshot(realm:db,novelID:novelID,chapter:2).content,chapterTwo)
     }

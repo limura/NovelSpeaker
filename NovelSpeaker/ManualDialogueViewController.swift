@@ -425,6 +425,7 @@ struct ManualDialogueUserImageStore {
     struct SyncEntry:Codable,Equatable {
         let account:String?,digest:String?
         var deleted:Bool
+        var restoredLocalOnly:Bool?=nil
     }
     private struct SyncLedger:Codable {var version=1;var entries:[UUID:SyncEntry]=[:];var lastAccount:String?}
     enum Failure: Error { case invalidImage, tooLarge, storage, inUse, referencesChanged, deletionPending }
@@ -545,6 +546,23 @@ struct ManualDialogueUserImageStore {
         guard commit(.init(image:checked,data:data,ext:ext),id:id,savePerson:permitted) else{throw Failure.storage}
     }
 
+    // Restore carries no account identity. A fresh UUID restored from an
+    // archive is visible locally without becoming an upload/tombstone source.
+    // An existing local destination (including a tombstone) always wins.
+    func installBackup(_ crop:Crop,id:UUID)throws {
+        var entries=try syncEntries()
+        if let old=entries[id],old.deleted || old.restoredLocalOnly != true || old.digest != crop.digest {return}
+        guard !(["jpg","png"].contains{fm.fileExists(atPath:path(id,$0).path)}) else{return}
+        let image=try Self.validatedTransfer(crop.data,ext:crop.ext,pixels:crop.pixels,digest:crop.digest)
+        if entries[id]==nil {
+            entries[id] = .init(account:nil,digest:crop.digest,deleted:false,restoredLocalOnly:true)
+            try saveSyncEntries(entries)
+        }
+        // Keep the local-only reservation on failure or interruption. A
+        // backup retry can complete the same UUID/digest without allowing upload.
+        guard commit(.init(image:image,data:crop.data,ext:crop.ext),id:id,savePerson:{true}) else{throw Failure.storage}
+    }
+
     private func path(_ id: UUID, _ ext: String) -> URL {
         directory.appendingPathComponent(id.uuidString).appendingPathExtension(ext)
     }
@@ -568,7 +586,7 @@ struct ManualDialogueUserImageStore {
     /// offline before the account change; they must never be sent to a new one.
     func prepareAccount(_ account:String)throws {
         var ledger=try syncLedger(),changed=ledger.lastAccount != account
-        for id in ids() where ledger.entries[id]?.account==nil {
+        for id in ids() where ledger.entries[id]?.account==nil && ledger.entries[id]?.restoredLocalOnly != true {
             let prior=ledger.lastAccount ?? account
             let digest=(try? localCrop(id))?.digest
             ledger.entries[id] = .init(account:prior,digest:digest,deleted:false);changed=true
@@ -577,13 +595,13 @@ struct ManualDialogueUserImageStore {
     }
     func bind(_ id:UUID,account:String,digest:String)throws {
         var entries=try syncEntries()
-        if let old=entries[id] {guard !old.deleted,old.account==nil || old.account==account,old.digest==nil || old.digest==digest else{throw Failure.storage}}
+        if let old=entries[id] {guard !old.deleted,old.restoredLocalOnly != true,old.account==nil || old.account==account,old.digest==nil || old.digest==digest else{throw Failure.storage}}
         let entry=SyncEntry(account:account,digest:digest,deleted:false);if entries[id] != entry {entries[id]=entry;try saveSyncEntries(entries)}
     }
     private func rememberDeletion(_ id:UUID,account:String?=nil)throws {
         var entries=try syncEntries();let old=entries[id]
         if let bound=old?.account,let account,bound != account{throw Failure.storage}
-        let tombstone=SyncEntry(account:old?.account ?? account,digest:old?.digest,deleted:true)
+        let tombstone=SyncEntry(account:old?.account ?? account,digest:old?.digest,deleted:true,restoredLocalOnly:old?.restoredLocalOnly)
         if entries[id] != tombstone{entries[id]=tombstone;try saveSyncEntries(entries)}
     }
     func cleanupDeleted(_ id:UUID,reserved:Bool)throws {
@@ -838,6 +856,7 @@ struct ManualDialogueCropCloudHeader:Equatable {
             guard permitted() else{throw CancellationError()}
             do {
                 let entry=try store.syncEntries()[id]
+                if entry?.restoredLocalOnly==true {continue}
                 if let bound=entry?.account,bound != account{continue}
                 if entry?.deleted==true{try? store.cleanupDeleted(id,reserved:reserved(id))}
                 let crop=try store.localCrop(id)
@@ -2029,6 +2048,8 @@ private final class ManualDialogueGutterButton: UIButton {
 }
 
 final class ManualDialogueViewController: UIViewController, RealmObserverResetDelegate, UITextViewDelegate, UIGestureRecognizerDelegate {
+    private var batchPresentationID:UUID?
+
     static func makeForReader(storyID: String, state: ManualDialogueEditorNavigationState) -> ManualDialogueViewController? {
         let novel = RealmStoryBulk.StoryIDToNovelID(storyID: storyID)
         let chapter = RealmStoryBulk.StoryIDToChapterNumber(storyID: storyID)
@@ -2048,99 +2069,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     var novelID = ""
     var chapterNumber = 1
     var navigationState = ManualDialogueEditorNavigationState()
-    #if DEBUG && targetEnvironment(simulator)
-    // Only the separately configured Development fixture can inject this.
-    // The callback owns the synthetic store; never use the ordinary write path.
-    var isolatedDialogueReviewActions:AIReviewCloudBoundary.IsolatedBootstrapGate.DialogueReviewActions?
-    var isolatedDialogueReviewRefresh:(()->Void)?
-    var isolatedOfflineBatchEntry:(()->Void)?
-    struct IsolatedMergeActions {
-        let preview: (String,String) throws -> ManualPersonMaintenance.Preview
-        let commit: (ManualPersonMaintenance.Preview,String) throws -> Void
-        let voiceLabels: () -> [String:String]
-    }
-    var isolatedMergeActions: IsolatedMergeActions?
-    var isolatedTrialAssignment: ((Int, String, [NSRange], String?) throws -> Void)?
-    private struct IsolatedPage {let content:String;let chapter:Int;let last:Int;let rule:DialogueDetectionRule}
-    private struct IsolatedSource {
-        let page:(Int)->IsolatedPage?
-        let metadata:(Int)->([Person],[Assignment])
-    }
-    private var isolatedSource:IsolatedSource?
-
-    /// No route installs this provider in the normal app. The fixture must
-    /// explicitly supply an in-memory store and one scoped synthetic novel.
-    static func makeIsolatedPreview(realm:Realm,novelID:String,chapter:Int=1,
-                                    actions:AIReviewCloudBoundary.IsolatedBootstrapGate.DialogueReviewActions?=nil,
-                                    currentState: AIReviewCloudBoundary.CurrentAssignment.Store? = nil)->ManualDialogueViewController? {
-        guard Thread.isMainThread, !realm.isInWriteTransaction else { return nil }
-        let testSource = realm.configuration.inMemoryIdentifier != nil ||
-            (actions == nil && currentState == nil &&
-             AIAnalysisRealmStore.IsolatedAuthoredEnrollment.visibilityIsAuthorized(realm, novel: novelID, chapter: chapter))
-        guard testSource,
-              currentState?.supportsPreview(realm) ?? true,
-              let book=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID),book.type == .UserCreated,
-              DialogueRuleStore.configured(realm:realm,novelID:novelID) != nil else{return nil}
-        let editor=ManualDialogueViewController(style:.plain)
-        editor.novelID=novelID;editor.chapterNumber=chapter
-        editor.isolatedSource=IsolatedSource(page:{ requested in
-            guard let book=RealmNovel.SearchNovelWith(realm:realm,novelID:novelID),
-                  let rule=DialogueRuleStore.configured(realm:realm,novelID:novelID) else{return nil}
-            let last=max(1,book.lastChapterNumber ?? 1),page=min(max(1,requested),last)
-            guard let story=DialogueRuleStore.persistedStory(realm:realm,novelID:novelID,chapter:page) else{return nil}
-            return .init(content:story.content,chapter:page,last:last,rule:rule)
-        },metadata:{ chapter in
-            let people=realm.objects(RealmManualDialoguePerson.self)
-                .filter("isDeleted = false AND novelID = %@ AND aiReviewState != %@",novelID,AIAnalysisRealmStore.rejectedState)
-                .map{Person(id:$0.id,name:$0.name,speakerID:$0.speakerID,aliasesJSON:$0.aliasesJSON,avatar:nil,pending:$0.aiReviewState==AIAnalysisRealmStore.pendingState)}
-                .sorted{$0.name<$1.name}
-            let assigned=FixedChapterDialogueAssignments.rows(realm,novelID:novelID,chapter:chapter)
-                .sorted{$0.updatedDate>$1.updatedDate}
-                .filter { currentState?.includesEffectiveRow($0) ?? ManualDialogueStore.includesAssignment($0, realm: realm) }
-                .compactMap { row -> Assignment? in
-                    guard let id = row.kind=="person" ? ManualDialogueStore.effectivePersonID(realm:realm,novel:novelID,id:row.personID) : row.personID else{return nil}
-                    return Assignment(id:row.id,range:NSRange(location:row.location,length:row.length),hash:row.contentHash,
-                                      kind:row.kind,personID:id,speakerID:"",pending:row.aiReviewState==AIAnalysisRealmStore.pendingState)
-                }
-            return (people,Array(assigned))
-        })
-        editor.isolatedDialogueReviewActions=actions
-        editor.isolatedDialogueReviewRefresh={[weak editor] in editor?.refreshIsolatedPreview()}
-        return editor
-    }
-    var isolatedPreviewSpokenLabels: [String] {
-        guard isIsolatedPreview, isViewLoaded else { return [] }
-        return quoteElements.compactMap(\.accessibilityLabel)
-    }
-    func refreshIsolatedPreview() {
-        guard isolatedSource != nil,isViewLoaded else{return}
-        savePosition();preparePage()
-    }
-    #endif
-    private var isEditableIsolatedTrial: Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        return isIsolatedPreview && isolatedTrialAssignment != nil
-        #else
-        return false
-        #endif
-    }
-    fileprivate var isIsolatedCastTrial:Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        return isIsolatedPreview && isolatedMergeActions != nil
-        #else
-        return false
-        #endif
-    }
-    private var isIsolatedPreview:Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        return isolatedSource != nil
-        #else
-        return false
-        #endif
-    }
     fileprivate let documentView = ManualDialogueTextView()
-    private struct Person: Equatable { let id: String; let name: String; let speakerID: String; let aliasesJSON: String; let avatar: ManualDialogueAvatarStyle?; var pending = false }
-    private struct Assignment: Equatable { let id: String; let range: NSRange; let hash: String; let kind: String; let personID: String; let speakerID: String; var pending = false }
+    private struct Person: Equatable { let id: String; let name: String; let speakerID: String; let aliases: [String]; let avatar: ManualDialogueAvatarStyle?; let unconfirmedAI: Bool }
+    private struct Assignment: Equatable { let id: String; let range: NSRange; let hash: String; let kind: String; let personID: String; let speakerID: String; let unconfirmedAI: Bool }
     private var document: ManualDialogueEditorDocument?
     private var candidates: [ManualDialogueCandidate] { document?.candidates ?? [] }
     private var contentHash: String { document?.hash ?? "" }
@@ -2161,6 +2092,8 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     private let assignButton = UIButton(type: .system)
     private let nextButton = UIButton(type: .system)
     private let actionBar = UIStackView()
+    private let aiReviewButton = UIButton(type: .system)
+    private var hasPendingAIReview=false
     private let batchBar=UIStackView()
     private let batchResumeButton=UIButton(type:.system)
     private let batchSummaryButton=UIButton(type:.system)
@@ -2224,12 +2157,16 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         reselectButton.accessibilityIdentifier = "ManualDialogueReselectRecent"
         reselectButton.accessibilityHint = NSLocalizedString("IrodoriL10n_Restore_only_the_selection_most_recently_saved_on_this_page_Assignme", value: "Restore the most recently saved selection on this page. Assignments will not change.", comment: "Irodori and AI interface")
         reselectButton.addAction(UIAction { [weak self] _ in self?.reselectRecentTargets() }, for: .touchUpInside)
-        let selectionBar = UIStackView(arrangedSubviews: [clearButton, reselectButton])
+        aiReviewButton.setTitle(reviewTitle,for:.normal)
+        aiReviewButton.setTitleColor(.tertiaryLabel,for:.disabled)
+        aiReviewButton.accessibilityIdentifier="ManualDialogueAIReview"
+        aiReviewButton.addTarget(self,action:#selector(openAIReview),for:.touchUpInside)
+        let selectionBar = UIStackView(arrangedSubviews: [clearButton, reselectButton, aiReviewButton])
         selectionBar.axis = .horizontal
         selectionBar.distribution = .fillEqually
         selectionBar.backgroundColor = .secondarySystemBackground
         selectionBar.translatesAutoresizingMaskIntoConstraints = false
-        for button in [clearButton, reselectButton] {
+        for button in [clearButton, reselectButton, aiReviewButton] {
             button.titleLabel?.adjustsFontSizeToFitWidth = true
             button.titleLabel?.minimumScaleFactor = 0.7
         }
@@ -2275,20 +2212,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let aiItem=UIBarButtonItem(title:"AI",style:.plain,target:self,action:#selector(openAIAttribution))
         aiItem.accessibilityLabel=NSLocalizedString("IrodoriL10n_Ask_AI_to_infer_dialogue_speakers", value: "Ask AI to infer dialogue speakers", comment: "Irodori and AI interface");aiItem.accessibilityIdentifier="ManualDialogueAI"
         peopleItem.accessibilityIdentifier="ManualDialoguePeople"
-        navigationItem.rightBarButtonItems = isIsolatedPreview ? [] : [peopleItem, aiItem]
-        #if DEBUG && targetEnvironment(simulator)
-        if isIsolatedPreview {
-            var items = isIsolatedCastTrial ? [peopleItem] : []
-            if let entry=isolatedOfflineBatchEntry {
-                items.append(UIBarButtonItem(title:"Offline AI",primaryAction:UIAction{_ in entry()}))
-            }
-            navigationItem.rightBarButtonItems=items
-        }
-        #endif
+        navigationItem.rightBarButtonItems = [peopleItem, aiItem]
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapDocument(_:)))
         tap.delegate = self; documentView.addGestureRecognizer(tap)
         documentView.didLayout = { [weak self] in self?.updateGutter() }
-        if isIsolatedPreview {preparePage();return}
         RealmObserverHandler.shared.AddDelegate(delegate: self)
         userImageToken=NotificationCenter.default.addObserver(forName:ManualDialogueUserImageStore.changed,object:nil,queue:.main){[weak self] _ in self?.refreshMetadata(force:true)}
         batchLeaseToken=NotificationCenter.default.addObserver(forName:AIBatchReviewStore.leaseReleased,object:nil,queue:.main){[weak self] note in
@@ -2298,12 +2225,11 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }
         RestartObservers()
     }
-    deinit { if !isIsolatedPreview {RealmObserverHandler.shared.RemoveDelegate(delegate: self)};if let userImageToken{NotificationCenter.default.removeObserver(userImageToken)};if let batchLeaseToken{NotificationCenter.default.removeObserver(batchLeaseToken)} }
+    deinit { RealmObserverHandler.shared.RemoveDelegate(delegate: self);if let userImageToken{NotificationCenter.default.removeObserver(userImageToken)};if let batchLeaseToken{NotificationCenter.default.removeObserver(batchLeaseToken)} }
     func StopObservers() { tokens.removeAll(); preparation = UUID() }
     func RestartObservers() {
         StopObservers()
         preparePage()
-        if isIsolatedPreview{return}
         RealmUtil.RealmBlock { realm in
             tokens = [DialogueRuleStore.observe(realm: realm, novelID: novelID) { [weak self] in
                 // Initial resolution writes during preparation. Its result is
@@ -2311,8 +2237,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 guard let self, !self.loading else { return }
                 self.savePosition(); self.preparePage()
             }, realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID).observe { [weak self] change in
-                if case .update = change { self?.refreshMetadata() }
-            }, realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID).observe { [weak self] change in
                 if case .update = change { self?.refreshMetadata() }
             }, realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID = %@", novelID).observe { [weak self] change in
                 if case .update = change { self?.refreshMetadata() }
@@ -2332,25 +2256,25 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         if !capturedToolbarState { toolbarWasHidden = navigationController?.isToolbarHidden ?? true; capturedToolbarState = true }
         applySemanticBars()
         navigationController?.setToolbarHidden(true, animated: animated)
-        if !isIsolatedPreview,#available(iOS 16,*),refreshOrdinaryBatch() {preparePage()}
+        if #available(iOS 16,*),refreshOrdinaryBatch() {preparePage()}
         else if document != nil { refreshMetadata(); applyDisplayStyle() }
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // A pushed overview can release its draft lease after viewWillAppear.
-        if !isIsolatedPreview,#available(iOS 16,*),refreshOrdinaryBatch(){preparePage()}
+        if #available(iOS 16,*),refreshOrdinaryBatch(){preparePage()}
         guard document != nil else { return }
         let restore = restoreOnAppearance
         restoreOnAppearance = false
         if restore, let position = navigationState.pages[chapterNumber] {
             restorePosition(position)
         }
-        updateGutter(); recordFeedbackGeometry(); if !isIsolatedPreview {offerRuleChoiceIfNeeded()}
+        updateGutter(); recordFeedbackGeometry(); offerRuleChoiceIfNeeded()
     }
     override func viewWillDisappear(_ animated: Bool) {
-        super.viewWillDisappear(animated); savePosition(); restoreOnAppearance = true; if !isIsolatedPreview {preview.stop()}
+        super.viewWillDisappear(animated); savePosition(); restoreOnAppearance = true; preview.stop()
         navigationController?.setToolbarHidden(toolbarWasHidden, animated: animated)
-        if isMovingFromParent || navigationController?.isBeingDismissed == true { if !isIsolatedPreview,#available(iOS 16,*){detachOrdinaryBatch()};restoreBarAppearance?(); restoreBarAppearance = nil }
+        if isMovingFromParent || navigationController?.isBeingDismissed == true { if #available(iOS 16,*){detachOrdinaryBatch()};restoreBarAppearance?(); restoreBarAppearance = nil }
     }
     private func applySemanticBars() {
         let nav = navigationController?.navigationBar, tab = tabBarController?.tabBar
@@ -2425,16 +2349,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         #endif
     }
     private func preparePage() {
-        #if DEBUG && targetEnvironment(simulator)
-        if let isolatedSource {
-            guard let page=isolatedSource.page(chapterNumber) else {
-                loading=true;updateControls();documentView.text=nil
-                title="Isolated preview unavailable";return
-            }
-            showPreparedPage(ManualDialogueEditorDocument(page.content,rule:page.rule),requestedChapter:page.chapter,lastChapter:page.last,rule:page.rule)
-            return
-        }
-        #endif
         if #available(iOS 16,*){_ = refreshOrdinaryBatch()}
         loading = true; updateControls()
         let token = UUID(); preparation = token
@@ -2485,14 +2399,14 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         self.title = String(format: NSLocalizedString("IrodoriL10n_Characters_and_dialogue", value: "Characters and dialogue %@/%@", comment: "Irodori and AI interface"), String(describing: self.chapterNumber), String(describing: self.lastChapter))
         self.restorePosition(saved?.hash == document.selectionIdentity ? saved : nil)
         #if DEBUG && targetEnvironment(simulator)
-        if !self.isIsolatedPreview,ManualDialogueUITestFixture.enabled, ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingBottom"), let last = self.projection?.quotes.last {
+        if ManualDialogueUITestFixture.enabled, ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingBottom"), let last = self.projection?.quotes.last {
             self.documentView.layoutManager.ensureLayout(for: self.documentView.textContainer)
             self.documentView.scrollRangeToVisible(last); self.documentView.layoutIfNeeded()
             let bottom = max(-self.documentView.adjustedContentInset.top, self.documentView.contentSize.height - self.documentView.bounds.height + self.documentView.adjustedContentInset.bottom)
             self.documentView.setContentOffset(CGPoint(x: 0, y: bottom), animated: false)
         }
         #endif
-        self.recordFeedbackGeometry(); if !self.isIsolatedPreview { self.offerRuleChoiceIfNeeded() }
+        self.recordFeedbackGeometry(); do { self.offerRuleChoiceIfNeeded() }
     }
     private func refreshMetadata(force: Bool = false) {
         guard let document else { return }
@@ -2501,17 +2415,11 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let old = activeByRange
         var saved: [Assignment] = []
         var colorKeys = Set<String>()
-        #if DEBUG && targetEnvironment(simulator)
-        if let isolatedSource {
-            (people,saved)=isolatedSource.metadata(chapterNumber)
-            peopleByID=Dictionary(uniqueKeysWithValues:people.map{($0.id,$0)})
-            voices=[];voiceLabels=isolatedMergeActions?.voiceLabels() ?? [:];voiceIDs=Set(voiceLabels.keys)
-            colorKeys=Set(saved.compactMap{colorKey($0)})
-        }
-        #endif
-        if !isIsolatedPreview {RealmUtil.RealmBlock { realm in
-            people = realm.objects(RealmManualDialoguePerson.self).filter("isDeleted = false AND novelID = %@ AND aiReviewState != %@", novelID, AIAnalysisRealmStore.rejectedState)
-                .map { Person(id: $0.id, name: $0.name, speakerID: $0.speakerID, aliasesJSON: $0.aliasesJSON, avatar: ManualDialogueAvatarStyle.decode($0.avatarStyleJSON), pending:$0.aiReviewState==AIAnalysisRealmStore.pendingState) }.sorted { $0.name < $1.name }
+        do {RealmUtil.RealmBlock { realm in
+            let personRows=realm.objects(RealmManualDialoguePerson.self).filter("isDeleted = false AND novelID = %@ AND aiReviewState = ''", novelID)
+            people = personRows.map { Person(id: $0.id, name: $0.name, speakerID: $0.speakerID, aliases: Array($0.aliases), avatar: ManualDialogueAvatarStyle.decode($0.avatarStyleJSON),
+                    unconfirmedAI: ManualDialogueAIReview.isUnconfirmed($0.aiReviewOrigin) &&
+                        !ManualDialogueAIReview.checkedPersonOrigin($0.aiReviewOrigin,person:$0).isEmpty) }.sorted { $0.name < $1.name }
             voiceLabels=RealmSpeakerSetting.selectionLabels(realm:realm)
             voices = realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false")
                 .filter { $0.type != "IRODORI" || UUID(uuidString: $0.voiceIdentifier) != nil }
@@ -2519,6 +2427,8 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             peopleByID = Dictionary(uniqueKeysWithValues: people.map { ($0.id, $0) }); voiceIDs = Set(voices.map { $0.0 })
             let references=FixedChapterDialogueAssignments.rows(realm,novelID:novelID)
                 .filter{ManualDialogueStore.includesAssignment($0,realm:realm)}
+            hasPendingAIReview=ManualDialogueAIReview.hasPending(realm:realm,novelID:novelID,
+                people:personRows,assignments:references)
             colorKeys=Set(references.compactMap{ row -> String? in
                 switch row.kind {
                 case "person" where !row.personID.isEmpty:return "person:"+row.personID
@@ -2528,7 +2438,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             })
             saved=references.filter{$0.chapterNumber==chapterNumber}
                 .sorted{$0.updatedDate>$1.updatedDate}
-                .map { Assignment(id: $0.id, range: NSRange(location: $0.location, length: $0.length), hash: $0.contentHash, kind: $0.kind, personID: $0.personID, speakerID: $0.speakerID, pending:$0.aiReviewState==AIAnalysisRealmStore.pendingState) }
+                .map { Assignment(id: $0.id, range: NSRange(location: $0.location, length: $0.length), hash: $0.contentHash, kind: $0.kind, personID: $0.personID, speakerID: $0.speakerID, unconfirmedAI: ManualDialogueAIReview.isUnconfirmed($0.aiReviewOrigin)) }
         }
         }
         if let active = preview.activeID, active.hasPrefix("person:"), !people.contains(where: { "person:" + $0.id == active }) { preview.stop() }
@@ -2543,10 +2453,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let changedVoices = oldVoiceIDs.symmetricDifference(voiceIDs).union(Set(oldVoiceLabels.keys).union(voiceLabels.keys).filter {oldVoiceLabels[$0] != voiceLabels[$0]})
         // A local, append-only UI ledger. Removing or changing assignments never reallocates an identity.
         let preferenceKey = ManualDialogueVisualStyle.colorPreferenceKey(novelID: novelID)
-        let previousSlots = isIsolatedPreview ? colorSlots : UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:]
+        let previousSlots = UserDefaults.standard.dictionary(forKey: preferenceKey) as? [String: Int] ?? [:]
         let seeded = ManualDialogueVisualStyle.slots(keys: colorKeys, preserving: previousSlots)
         let newSlots = ManualDialogueVisualStyle.slots(keys: Set(people.map { "person:" + $0.id }), preserving: seeded)
-        if !isIsolatedPreview,newSlots != previousSlots { UserDefaults.standard.set(newSlots, forKey: preferenceKey) }
+        if newSlots != previousSlots { UserDefaults.standard.set(newSlots, forKey: preferenceKey) }
         let changedColorKeys = Set(colorSlots.keys).union(newSlots.keys).filter { colorSlots[$0] != newSlots[$0] }
         colorSlots = newSlots
         var changed = Set<Int>()
@@ -2566,7 +2476,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         guard document != nil else { return }
         var font = UIFont.systemFont(ofSize: 18), spacing: CGFloat = 2
         let bg = UIColor.systemBackground, fg = UIColor.label
-        if !isIsolatedPreview {RealmUtil.RealmBlock { realm in
+        do {RealmUtil.RealmBlock { realm in
             if let global = RealmGlobalState.GetInstanceWith(realm: realm) {
                 if let settings = global.defaultDisplaySettingWith(realm: realm) { font = settings.font; spacing = settings.lineSpacingDisplayValue }
                 #if DEBUG && targetEnvironment(simulator)
@@ -2662,7 +2572,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             attributePatchCount += 1
             let element = quoteElements[index]
             let number = String(format: NSLocalizedString("Dialogue_AccessibilityNumber", value: "Dialogue %d", comment: ""), index + 1)
-            let details = String(format: NSLocalizedString("IrodoriL10n_Text_3592cf", value: "%@. %@. %@", comment: "Irodori and AI interface"), String(describing: candidateBadge(index) ?? label(a)), String(describing: candidates[index].text), String(describing: selected.contains(index) ? NSLocalizedString("IrodoriL10n_Selected", value: "Selected", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Not_selected", value: "Not selected", comment: "Irodori and AI interface")))
+            let details = String(format: NSLocalizedString("IrodoriL10n_Text_3592cf", value: "%@. %@. %@", comment: "Irodori and AI interface"), String(describing: reviewBadge(label(a),for:a)), String(describing: candidates[index].text), String(describing: selected.contains(index) ? NSLocalizedString("IrodoriL10n_Selected", value: "Selected", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Not_selected", value: "Not selected", comment: "Irodori and AI interface")))
             element.accessibilityLabel = number + "。 " + details
             element.accessibilityTraits = selected.contains(index) ? [.button, .selected] : .button
             element.accessibilityHint = NSLocalizedString("IrodoriL10n_Double_tap_to_toggle_selection_Use_the_assign_button_to_change_selec", value: "Double-tap to toggle selection. Use the assign button to change selected items together.", comment: "Irodori and AI interface")
@@ -2676,20 +2586,11 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 UIAccessibilityCustomAction(name: NSLocalizedString("Dialogue_AccessibilityAssignSelected", value: "Select this dialogue and assign selected dialogues", comment: "")) { [weak self] _ in
                     guard let self else { return false }; self.selectForAction(index); self.assignSelected(); return true
                 }]
-            if isIsolatedPreview && !isEditableIsolatedTrial {actions.removeLast()}
-            if a != nil && !isIsolatedPreview {
+            if a != nil {
                 actions.append(UIAccessibilityCustomAction(name: NSLocalizedString("IrodoriL10n_Clear_saved_assignment", value: "Clear saved assignment", comment: "Irodori and AI interface")) { [weak self] _ in
                     guard let self else { return false }; self.confirmClearAssignment(index); return true
                 })
             }
-            #if DEBUG && targetEnvironment(simulator)
-            if isolatedReviewTarget(index) != nil {
-                actions.append(UIAccessibilityCustomAction(name:NSLocalizedString("Dialogue_AIReview",value:"Review AI assignment",comment:"")){[weak self] _ in
-                    guard let self else{return false}
-                    return self.openIsolatedDialogueReview(index)
-                })
-            }
-            #endif
             element.accessibilityCustomActions = actions
         }
         documentView.textStorage.endEditing()
@@ -2724,7 +2625,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }
     }
     private func confirmClearAssignment(_ index: Int) {
-        guard !isIsolatedPreview else{return}
         let alert = UIAlertController(title: NSLocalizedString("IrodoriL10n_Clear_saved_assignment", value: "Clear saved assignment", comment: "Irodori and AI interface"), message: NSLocalizedString("IrodoriL10n_Return_this_dialogue_to_unassigned", value: "Return this dialogue to unassigned.", comment: "Irodori and AI interface"), preferredStyle: .alert)
         alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Remove", value: "Remove", comment: "Irodori and AI interface"), style: .destructive) { [weak self] _ in self?.assignRanges([index], kind: nil) })
         alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"), style: .cancel)); showEditor(alert)
@@ -2740,13 +2640,104 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             UIAccessibility.post(notification: .layoutChanged, argument: target as Any? ?? self.reselectButton)
         }
     }
+    private func reviewText(_ key:String,_ fallback:String)->String {
+        NSLocalizedString("Dialogue_AIReview"+key,value:fallback,comment:"Review unconfirmed AI results")
+    }
+    private var reviewTitle:String {reviewText("Title","Review AI results…")}
+    private func reviewBadge(_ label:String,for assignment:Assignment?)->String {
+        guard assignment?.unconfirmedAI==true else{return label}
+        return label+" · "+reviewText("Badge","AI inference")
+    }
+    private func canReviewAIResults()->Bool {
+        do {
+            if try ordinaryBatchStore.loadActive(novelID) != nil {
+                showAIReviewNotice(reviewText("Unfinished","Finish the current analysis or discard unfinished work before reviewing results. Already applied results are kept."))
+                return false
+            }
+            return true
+        }catch {showAIReviewNotice(error.localizedDescription);return false}
+    }
+    @objc private func openAIReview() {
+        guard !loading,canReviewAIResults(),let navigation=navigationController else{return}
+        let result=RealmUtil.RealmBlock { realm in Result {
+            try ManualDialogueAIReview.preview(realm:realm,novelID:self.novelID,chapters:1...max(1,self.lastChapter))
+        }}
+        do {
+            let pending=try result.get().pendingChapters
+            guard let low=pending.first,let high=pending.last else {
+                showAIReviewNotice(reviewText("EmptyNovel","No unconfirmed AI results in this novel."));return
+            }
+            if pending.count==1 {previewAIReview(low...high);return}
+            let page=chapterNumber
+            let form=ManualDialogueAIReviewRangeForm(initial:page,available:low...high,pending:pending,
+                title:reviewText("RangeTitle","Review AI results"),
+                firstLabel:reviewText("FirstPage","First page"),lastLabel:reviewText("LastPage","Last page"),
+                instruction:reviewText("PendingPagesHelp","Only pages with unconfirmed AI results will be affected."),
+                pendingTitle:reviewText("PendingPages","Pages with unconfirmed results"),
+                selectionFormat:reviewText("PendingSelection","Pages to review: %d of %d"),
+                currentTitle:reviewText("CurrentPage","This page"),allTitle:reviewText("AllPending","Select all unconfirmed pages"),
+                invalid:reviewText("InvalidRange","Enter a valid page range."),
+                empty:reviewText("Empty","No unconfirmed AI results in this range."),
+                next:reviewText("Preview","Continue"),done:NSLocalizedString("AIBatch_RangeInputDone",comment:""),
+                stepBack:reviewText("StepBack","Decrease %@ by one page"),stepForward:reviewText("StepForward","Increase %@ by one page")) {[weak self,weak navigation] chapters in
+                guard let self,let navigation,navigation.topViewController is UIHostingController<ManualDialogueAIReviewRangeForm> else{return}
+                navigation.popViewController(animated:false)
+                self.previewAIReview(chapters)
+            }
+            navigation.pushViewController(UIHostingController(rootView:form),animated:true)
+        }catch{showAIReviewNotice(error.localizedDescription)}
+    }
+    private func previewAIReview(_ chapters:ClosedRange<Int>) {
+        guard !loading,canReviewAIResults() else{return}
+        let result=RealmUtil.RealmBlock { realm in Result {
+            try ManualDialogueAIReview.preview(realm:realm,novelID:self.novelID,chapters:chapters)
+        }}
+        do {
+            let expected=try result.get()
+            guard !expected.isEmpty else{showAIReviewNotice(reviewText("Empty","No unconfirmed AI results in this range."));return}
+            let counts=String(format:reviewText("Counts","Pages %d–%d: %d characters and %d dialogue assignments."),
+                chapters.lowerBound,chapters.upperBound,expected.personCount,expected.assignmentCount)
+            var decisions:[String]=[]
+            if expected.assignmentCount>0 {
+                decisions.append(reviewText("DecisionHelp","Confirming removes the “AI inference” mark from dialogue in this range.\nRejecting returns speaker assignments marked “AI inference” in this range to unassigned."))
+            }
+            if expected.personCount>0 {
+                decisions.append(reviewText("PersonDecisionHelp","Confirming removes the mark from AI-suggested characters in this range. Rejecting removes those not used by any remaining assignments."))
+            }
+            let help=decisions.joined(separator:"\n\n")
+            let retained=expected.retainedPersonCount>0
+                ? "\n"+String(format:reviewText("Retained","%d characters will be kept if you reject because other assignments still use them."),expected.retainedPersonCount)
+                : ""
+            let alert=UIAlertController(title:reviewTitle,message:counts+retained+"\n\n"+help,preferredStyle:.alert)
+            for (accept,key,title,style) in [(true,"Accept","Confirm",UIAlertAction.Style.default),(false,"Reject","Reject",.destructive)] {
+                alert.addAction(UIAlertAction(title:reviewText(key,title),style:style){[weak self] _ in
+                    guard let self,self.canReviewAIResults() else{return}
+                    var failure:Error?
+                    let ok=self.write(reportError:{failure=$0}){realm in
+                        try ManualDialogueAIReview.resolve(realm:realm,expected:expected,accept:accept)
+                    }
+                    if !ok {
+                        self.showAIReviewNotice(failure?.localizedDescription ?? self.reviewText("Changed","Results could not be saved. Check the current results and try again."))
+                    }
+                })
+            }
+            alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel",comment:""),style:.cancel))
+            showEditor(alert)
+        }catch{showAIReviewNotice(error.localizedDescription)}
+    }
+    private func showAIReviewNotice(_ message:String,then:(()->Void)?=nil) {
+        let alert=UIAlertController(title:reviewTitle,message:message,preferredStyle:.alert)
+        alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Close",comment:""),style:.cancel){_ in then?()})
+        showEditor(alert)
+    }
     private func updateControls() {
         assignButton.setTitle(String(format: NSLocalizedString("IrodoriL10n_Assign", value: "Assign (%@)", comment: "Irodori and AI interface"), String(describing: selected.count)), for: .normal)
-        assignButton.isEnabled = (!isIsolatedPreview || isEditableIsolatedTrial) && !loading && ruleReady && !selected.isEmpty
+        assignButton.isEnabled = !loading && ruleReady && !selected.isEmpty
         previousButton.isEnabled = !loading && chapterNumber > 1
         nextButton.isEnabled = !loading && chapterNumber < lastChapter
         clearButton.isEnabled = !loading && !selected.isEmpty
         reselectButton.isEnabled = canReselectRecentTargets
+        aiReviewButton.isEnabled = !loading && hasPendingAIReview
         let draft=ordinaryBatchDraft
         batchResumeButton.isHidden = draft==nil
         batchSummaryButton.isHidden = draft==nil
@@ -2885,7 +2876,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             let entries = indices.map { index -> (number: Int, name: String, selected: Bool) in
                 let a = assignment(index)
                 let name = a == nil ? NSLocalizedString("IrodoriL10n_Unassigned_5f68ea", value: "Unassigned", comment: "Irodori and AI interface") : (status(a) == "invalid" ? "⚠ " : "") + shortLabel(a)
-                return (index + 1, candidateBadge(index) ?? name, selected.contains(index))
+                return (index + 1, reviewBadge(name,for:a), selected.contains(index))
             }
             let index = indices[0]
             let colors = dialogueAppearance(index)
@@ -2932,48 +2923,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         selectionOutline.strokeColor = ManualDialogueVisualStyle.ink(on: documentView.backgroundColor ?? .systemBackground, traits: traitCollection).cgColor
         CATransaction.commit()
     }
-    #if DEBUG && targetEnvironment(simulator)
-    private func isolatedReviewTarget(_ index:Int)->AIReviewCloudBoundary.IsolatedBootstrapGate.DialogueReviewTarget? {
-        guard !loading,let bridge=isolatedDialogueReviewActions,isolatedDialogueReviewRefresh != nil,candidates.indices.contains(index),
-              let row=assignment(index),row.pending else{return nil}
-        let target=AIReviewCloudBoundary.IsolatedBootstrapGate.DialogueReviewTarget(
-            novelID:novelID,chapter:chapterNumber,contentHash:contentHash,range:candidates[index].range,rowID:row.id)
-        return bridge.isAvailable(target) ? target:nil
-    }
-
-    @discardableResult
-    private func openIsolatedDialogueReview(_ index:Int)->Bool {
-        guard let target=isolatedReviewTarget(index),let bridge=isolatedDialogueReviewActions else{return false}
-        let alert=UIAlertController(title:NSLocalizedString("Dialogue_AIReview",value:"Review AI assignment",comment:""),
-                                    message:candidates[index].text,preferredStyle:.alert)
-        func action(_ title:String,_ style:UIAlertAction.Style,accept:Bool)->UIAlertAction {
-            let id=UUID()
-            return UIAlertAction(title:title,style:style){[weak self] _ in
-                guard let self,self.isolatedReviewTarget(index)==target else{return}
-                do {
-                    try bridge.perform(target,accept,id)
-                    self.isolatedDialogueReviewRefresh?()
-                } catch {
-                    let errorAlert=UIAlertController(title:NSLocalizedString("Dialogue_AIReviewUnavailable",value:"Could not save the AI review",comment:""),
-                                                     message:nil,preferredStyle:.alert)
-                    errorAlert.addAction(UIAlertAction(title:NSLocalizedString("OK",comment:""),style:.cancel))
-                    self.showEditor(errorAlert)
-                }
-            }
-        }
-        alert.addAction(action(NSLocalizedString("Dialogue_AIReviewConfirm",value:"Confirm assignment",comment:""),.default,accept:true))
-        alert.addAction(action(NSLocalizedString("Dialogue_AIReviewReject",value:"Decline assignment",comment:""),.destructive,accept:false))
-        alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel",value:"Cancel",comment:""),style:.cancel))
-        showEditor(alert)
-        return true
-    }
-    #endif
 
     fileprivate func activateDialogue(_ index: Int) {
         guard candidates.indices.contains(index), !loading else { return }
-        #if DEBUG && targetEnvironment(simulator)
-        if openIsolatedDialogueReview(index) {return}
-        #endif
         toggle(index)
     }
     fileprivate var canReselectRecentTargets: Bool {
@@ -3029,7 +2981,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         offeredRuleChoice = true; openRuleSettings()
     }
     @objc fileprivate func openRuleSettings() {
-        guard !isIsolatedPreview else{return}
         guard let document, !loading else { return }
         var raw = ""
         RealmUtil.RealmBlock { realm in raw = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.dialogueDetectionRuleRaw ?? "" }
@@ -3049,19 +3000,8 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }
         navigationController?.pushViewController(screen, animated: true)
     }
-    private func candidateBadge(_ index:Int) -> String? {
-        guard assignment(index)?.pending == true else{return nil}
-        return NSLocalizedString("AIBatch_LocalPendingBadge",value:"AI pending",comment:"")+" · "+shortLabel(assignment(index))
-    }
     @objc private func openAIAttribution(){openAIAnalysis(mode:.dialogue)}
     fileprivate func openAIAnalysis(mode:AIAnalysisMode) {
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        if DeveloperAuthoredProfile.selectedBundle {
-            NiftyUtility.EasyDialogMessageDialog(viewController: self, message: NSLocalizedString("AuthoredPreview_ManualOnly",
-                value: "This developer preview supports manual editing only. No AI request was sent.", comment: ""))
-            return
-        }
-        #endif
         guard #available(iOS 16,*),!loading else{return}
         _ = refreshOrdinaryBatch()
         preview.stop();savePosition()
@@ -3092,7 +3032,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     @available(iOS 16, *)
     @discardableResult private func refreshOrdinaryBatch()->Bool {
-        guard let active=try? ordinaryBatchStore.loadActive(novelID,allowPending:false) else{detachOrdinaryBatch();updateControls();return false}
+        guard let active=try? ordinaryBatchStore.loadActive(novelID) else{detachOrdinaryBatch();updateControls();return false}
         if !ownsOrdinaryBatch {ownsOrdinaryBatch=ordinaryBatchStore.acquire(novelID,owner:ordinaryBatchOwner)}
         guard ownsOrdinaryBatch else{return false}
         ordinaryBatchDraft=active
@@ -3108,16 +3048,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         guard #available(iOS 16,*) else{return};openBatchAnalysis()
     }
 
-    // Enable only for the isolated simulator fixture until the local mode
-    // transitions and legacy migration path have been verified end-to-end.
-    private var canStartLocalPendingWorkflow:Bool {
-        #if DEBUG && targetEnvironment(simulator)
-        return !RealmUtil.IsUseCloudRealm() && ProcessInfo.processInfo.arguments.contains("-ManualDialogueLocalPendingFixture")
-        #else
-        return false
-        #endif
-    }
-
     @available(iOS 16, *)
     private func openBatchAnalysis(testingStore:AIConnectionStore?=nil,testingCompatible:AICompatibleConnection?=nil,directlyResume:Bool=false) {
         // Overview is part of this editor's flow. Share its lease and keep the
@@ -3130,46 +3060,50 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         #endif
         let environment=AIConnectionEnvironment.shared
         let ruleReady=self.ruleReady
-        let localPending=canStartLocalPendingWorkflow
+        let presentationID=UUID()
+        batchPresentationID=presentationID
+        var audioNotice:PostAnalysisAudioNotice?
             let screen=AIBatchAnalysisView(novelID:self.novelID,initialChapter:self.chapterNumber,lastChapter:self.lastChapter,store:batchStore ?? environment.store,chatGPT:environment.connection,compatible:batchCompatible ?? environment.compatible,load:{[weak self] chapter in
                 guard let self else{throw AIAnalysisError.stale}
                 return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.snapshot(realm:realm,novelID:self.novelID,chapter:chapter,includeVoiceOnly:true)}}.get()
             },rule:{[weak self] in
                 guard let self else{throw AIAnalysisError.stale}
                 return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.batchRule(realm:realm,novelID:self.novelID,allowUnconfigured:true)}}.get()
-            },localLoad:localPending ? {[weak self] chapter,run in
-                guard let self else{throw AIAnalysisError.stale}
-                return try RealmUtil.RealmBlock{realm in Result{try AIAnalysisRealmStore.snapshot(realm:realm,novelID:self.novelID,chapter:chapter,includeVoiceOnly:true,excludingPendingRunID:run)}}.get()
-            }:nil,localReceipt:localPending ? {source,mode in
-                try RealmUtil.RealmBlock{realm in Result {
-                    let rule=try AIAnalysisRealmStore.batchRule(realm:realm,novelID:source.novelID,allowUnconfigured:mode == .people)
-                    return AIAnalysisRealmStore.hasPendingPhase(realm:realm,snapshot:source,rule:rule,mode:mode)
-                }}.get()
-            }:nil,publishLocal:localPending ? {[weak self] draft in
-                guard let self else{throw AIAnalysisError.stale}
-                var failure:Error?
-                guard self.write(reportError:{failure=$0},{try AIAnalysisRealmStore.materializeLocalPending(realm:$0,draft:draft)}) else{throw failure ?? AIConnectionError.storage_failed}
-            }:nil,localReviewChapters:localPending ? {[weak self] in
-                guard let self else{return []}
-                return RealmUtil.RealmBlock{realm in
-                    AIAnalysisRealmStore.pendingReviewChapters(realm: realm, novel: self.novelID)
-                }
-            }:nil,settleLocal:localPending ? {[weak self] chapter,accept in
-                guard let self else{throw AIAnalysisError.stale}
-                var failure:Error?
-                guard self.write(reportError:{failure=$0},{try AIAnalysisRealmStore.settleLocalPending(realm:$0,novelID:self.novelID,chapters:[chapter],accept:accept)}) else{throw failure ?? AIConnectionError.storage_failed}
-                self.refreshMetadata(force:true)
-            }:nil,loadLocalEvidence:localPending ? {[weak self] in
-                guard let self else{return []}
-                return RealmUtil.RealmBlock{AIAnalysisRealmStore.localEvidence(realm:$0,novelID:self.novelID)}
-            }:nil,adoptLocalVoice:localPending ? {[weak self] receipt,person in
-                guard let self else{throw AIAnalysisError.stale}
-                var failure:Error?,changed=false
-                guard self.write(reportError:{failure=$0},{changed=try AIAnalysisRealmStore.adoptLocalVoice(realm:$0,novelID:self.novelID,receiptID:receipt,personID:person)}) else{throw failure ?? AIConnectionError.storage_failed}
-                self.refreshMetadata(force:true)
-                return changed
-            }:nil,hasConfiguredRule:ruleReady,onConfigureRule:{[weak self] in
+            },hasConfiguredRule:ruleReady,onConfigureRule:{[weak self] in
                 guard let self else{return};self.navigationController?.popToViewController(self,animated:false);self.openRuleSettings()
+            },onSuccessfulFinish:{[weak self] summary in
+                guard let self,self.batchPresentationID==presentationID,
+                      let navigation=self.navigationController,
+                      navigation.topViewController is UIHostingController<AIBatchAnalysisView> else{return}
+                self.refreshOrdinaryBatch()
+                let origin=navigation.viewControllers.dropLast().last
+                navigation.popViewController(animated:true)
+                let presentResult={ [weak self,weak origin,weak navigation] in
+                    guard let self,self.batchPresentationID==presentationID,
+                          let origin,navigation?.topViewController===origin else{return}
+                    if let audioNotice {
+                        // Only an actual audio handoff replaces the summary.
+                        // It might already have produced a terminal result.
+                        audioNotice.allowPresentation()
+                    } else if let summary {
+                        let alert=UIAlertController(title:summary.title(),message:summary.detail(),preferredStyle:.alert)
+                        alert.addAction(UIAlertAction(title:"OK",style:.default))
+                        origin.present(alert,animated:true)
+                    }
+                }
+                if let transition=navigation.transitionCoordinator {
+                    transition.animate(alongsideTransition:nil){_ in presentResult()}
+                } else {DispatchQueue.main.async(execute:presentResult)}
+            },onPostAnalysisAudio:{[weak self] through in
+                guard let self,self.batchPresentationID==presentationID,
+                      let navigation=self.navigationController,
+                      let origin=navigation.viewControllers.dropLast().last else{return}
+                let notice=PostAnalysisAudioNotice { [weak self,weak origin,weak navigation] in
+                    guard self?.batchPresentationID==presentationID,navigation?.topViewController===origin else{return nil}
+                    return origin
+                }
+                audioNotice=notice
+                VoicevoxCacheGenerator.shared.startAfterAI(novelID:self.novelID,throughChapter:through) {notice.receive($0)}
             },directlyResume:directlyResume,sharedOwner:ordinaryBatchOwner,beginDirect:{[weak self] draft in
                 guard let self,draft.novelID==self.novelID else{throw AIAnalysisError.stale}
                 try RealmUtil.RealmBlock{realm in Result{try realm.write{
@@ -3219,8 +3153,8 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 guard let current = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: person.id),
                       !current.isDeleted, current.novelID == self.novelID else { return }
                 current.avatarStyleJSON = json
-                if current.aiReviewState == AIAnalysisRealmStore.pendingState {current.aiReviewState=""}
                 current.updatedDate = Date()
+                ManualDialogueAIReview.confirmPerson(current)
                 found = true
             }
             if saved && found { self.refreshMetadata() }
@@ -3236,10 +3170,13 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             style: person.avatar ?? ManualDialogueAvatar.initial(personID: person.id),allowImageManagement:true)
         navigationController?.pushViewController(UIHostingController(rootView: screen), animated: true)
     }
-    fileprivate func peopleRows() -> [(String, String)] { people.map { person in
-        let voice=voiceLabel(person.speakerID)
-        return (person.name,person.pending ? NSLocalizedString("AIBatch_LocalPendingBadge",value:"AI pending",comment:"")+" · "+voice:voice)
-    } }
+    fileprivate func peopleRows() -> [(name:String, subtitle:String, badge:String?)] {
+        people.map { person in
+            let voice=voiceLabel(person.speakerID)
+            let badge=person.unconfirmedAI ? reviewText("Badge","AI inference") : nil
+            return (person.name,badge.map{$0+" · "+voice} ?? voice,badge)
+        }
+    }
     fileprivate func peopleIDs() -> [String] { people.map(\.id) }
     fileprivate func novelDefaultSpeakerLabel() -> String {
         RealmUtil.RealmBlock { realm in RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle ?? "" }
@@ -3269,20 +3206,14 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Remove", value: "Remove", comment: "Irodori and AI interface"), style: .destructive) { [weak self] _ in
             self?.write { realm in
                 guard let self,let row=FixedChapterDialogueAssignments.find(realm,novelID:self.novelID,chapter:self.chapterNumber,id:id) else{return}
-                if row.realm==nil { try FixedChapterDialogueAssignments.replace(realm,row:row,with:nil) }
-                else {RealmUtil.Delete(realm:realm,model:row)}
+                try FixedChapterDialogueAssignments.replace(realm,row:row,with:nil)
             }
         }); alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"), style: .cancel)); showEditor(alert)
     }
     @discardableResult
     private func write(reportError: ((Error) -> Void)? = nil, _ body: (Realm) throws -> Void) -> Bool {
-        guard !isIsolatedPreview else{return false}
                 preview.stop()
-        #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
-        let localPreview = DeveloperAuthoredProfile.selectedBundle
-        #else
         let localPreview = false
-        #endif
         if !localPreview {
             let reader = StorySpeaker.shared
             if RealmStoryBulk.StoryIDToNovelID(storyID: reader.storyID) == novelID {
@@ -3304,7 +3235,14 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         }
         guard succeeded else {
             if let reportError, let failure { reportError(failure); return false }
-            let alert = UIAlertController(title: NSLocalizedString("IrodoriL10n_Could_not_save", value: "Could not save", comment: "Irodori and AI interface"), message: NSLocalizedString("IrodoriL10n_Your_selection_has_been_kept_Try_again", value: "Your selection has been kept. Try again.", comment: "Irodori and AI interface"), preferredStyle: .alert)
+            let reason: String
+            if let storage = failure as? FixedChapterDialogueAssignments.Failure,
+               case .capacityExceeded = storage {
+                reason = storage.localizedDescription
+            } else {
+                reason = NSLocalizedString("IrodoriL10n_Your_selection_has_been_kept_Try_again", value: "Your selection has been kept. Try again.", comment: "Irodori and AI interface")
+            }
+            let alert = UIAlertController(title: NSLocalizedString("IrodoriL10n_Could_not_save", value: "Could not save", comment: "Irodori and AI interface"), message: reason, preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: NSLocalizedString("IrodoriL10n_Close", value: "Close", comment: "Irodori and AI interface"), style: .cancel)); showEditor(alert)
             return false
         }
@@ -3314,24 +3252,70 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         refreshMetadata(); return true
     }
     @objc fileprivate func addPerson() { nameDialog(person: nil) }
-    private func nameDialog(person: Person?) {
-        #if DEBUG && targetEnvironment(simulator)
-        if isIsolatedPreview {
-            guard isIsolatedCastTrial,let person,let aliases=try? CharacterAliases.decode(person.aliasesJSON,canonical:person.name) else{return}
-            let editor=ManualCharacterEditor(name:person.name,aliases:aliases,save:{_,_ in throw AIAnalysisError.stale},
-                merge:{[weak self] in self?.mergePerson(person)},nameEditingEnabled:false)
-            navigationController?.pushViewController(UIHostingController(rootView:editor),animated:true)
-            return
+    fileprivate func aliasReviewRows()->[AIAnalysisRealmStore.AliasReviewEntry] {
+        RealmUtil.RealmBlock{realm in
+            var snapshots:[Int:AIAnalysisSnapshot]=[:],unavailable=Set<Int>()
+            return AIAnalysisRealmStore.aliasReviews(realm:realm,novelID:novelID).filter{entry in
+                if unavailable.contains(entry.chapter){return false}
+                if snapshots[entry.chapter]==nil {
+                    guard let snapshot=try? AIAnalysisRealmStore.snapshot(realm:realm,novelID:novelID,chapter:entry.chapter) else {
+                        unavailable.insert(entry.chapter);return false
+                    }
+                    snapshots[entry.chapter]=snapshot
+                }
+                return snapshots[entry.chapter].map{entry.verifies(in:$0)} ?? false
+            }
         }
-        #endif
+    }
+    fileprivate func reviewAlias(_ entry:AIAnalysisRealmStore.AliasReviewEntry) {
+        let currentReviews=aliasReviewRows()
+        guard currentReviews.contains(entry),let target=people.first(where:{$0.id==entry.suggestion.personID}) else {
+            maintenanceError(CharacterAliasError.stale);return
+        }
+        let matches=people.filter{$0.name==entry.suggestion.name || $0.aliases.contains(entry.suggestion.name)}
+        let title=String(format:NSLocalizedString("AIAlias_Pair",value:"%@ → %@?",comment:"Possible same person"),entry.suggestion.name,target.name)
+        let evidence=String(format:NSLocalizedString("AIAlias_Evidence",value:"Page %d: %@",comment:"Alias evidence"),entry.chapter,entry.suggestion.evidence)
+        let ambiguousAI=currentReviews.contains{$0.chapter==entry.chapter && $0.suggestion.name==entry.suggestion.name && $0.suggestion.personID != entry.suggestion.personID}
+        let instruction=matches.count>1 ? NSLocalizedString("AIAlias_AmbiguousRegistered",value:"Several registered people use this name. Check their entries before merging.",comment:"Alias review") : ambiguousAI ? NSLocalizedString("AIAlias_AmbiguousAI",value:"The AI suggested several people for this name. Check the quote and other suggestions before deciding.",comment:"Alias review") : NSLocalizedString("AIAlias_Uncertain",value:"The AI found a possible match. The quotation does not prove these are the same person.",comment:"Alias review")
+        let alert=UIAlertController(title:title,message:evidence+"\n\n"+instruction,preferredStyle:.alert)
+        if matches.isEmpty {
+            alert.addAction(UIAlertAction(title:NSLocalizedString("AIAlias_Edit",value:"Review alias in name editor",comment:"Alias review"),style:.default){[weak self] _ in
+                self?.nameDialog(person:target,proposedAlias:entry)
+            })
+        } else if matches.count==1,let source=matches.first,source.id != target.id {
+            alert.addAction(UIAlertAction(title:NSLocalizedString("AIAlias_ReviewMerge",value:"Review merge",comment:"Alias review"),style:.default){[weak self] _ in
+                guard let self,self.aliasReviewRows().contains(entry) else{return}
+                self.mergePerson(source,targetID:target.id,proposedAlias:entry)
+            })
+        }
+        alert.addAction(UIAlertAction(title:NSLocalizedString("AIAlias_Dismiss",value:"Dismiss suggestion",comment:"Alias review"),style:.destructive){[weak self] _ in
+            guard let self else{return}
+            _=self.write(reportError:{[weak self] in self?.maintenanceError($0)}){realm in
+                let entries=AIAnalysisRealmStore.aliasReviews(realm:realm,novelID:self.novelID).filter{$0 != entry}
+                try AIAnalysisRealmStore.writeAliasReviews(realm:realm,novelID:self.novelID,entries:entries)
+            }
+            self.refreshMetadata(force:true)
+        })
+        alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel",value:"Cancel",comment:""),style:.cancel))
+        showEditor(alert)
+    }
+    private func nameDialog(person: Person?, proposedAlias:AIAnalysisRealmStore.AliasReviewEntry?=nil) {
         if let person {
             do {
-                let aliases=try CharacterAliases.decode(person.aliasesJSON,canonical:person.name)
+                let aliases=person.aliases + (proposedAlias.map{[$0.suggestion.name]} ?? [])
                 let editor=ManualCharacterEditor(name:person.name,aliases:aliases,save:{[weak self] name,aliases in
                     guard let self else{throw CharacterAliasError.stale}
                     var error:Error?
                     let saved=self.write {realm in
-                        do{try CharacterAliases.update(realm:realm,id:person.id,expectedName:person.name,expectedAliases:person.aliasesJSON,name:name,aliases:aliases)}catch let caught{error=caught}
+                        do{
+                            if let proposedAlias, aliases.contains(proposedAlias.suggestion.name) || (try? CharacterAliases.name(name))==proposedAlias.suggestion.name {
+                                let fresh=try AIAnalysisRealmStore.snapshot(realm:realm,novelID:self.novelID,chapter:proposedAlias.chapter)
+                                let acceptedElsewhere=AIPersonMatching.exact(proposedAlias.suggestion.name,in:fresh.people).contains{$0.id != person.id}
+                                guard AIAnalysisRealmStore.aliasReviews(realm:realm,novelID:self.novelID).contains(proposedAlias),
+                                      proposedAlias.verifies(in:fresh),!acceptedElsewhere else{throw CharacterAliasError.stale}
+                            }
+                            try CharacterAliases.update(realm:realm,id:person.id,expectedName:person.name,expectedAliases:person.aliases,name:name,aliases:aliases)
+                        } catch let caught{error=caught}
                     }
                     if let error{throw error};guard saved else{throw AIConnectionError.storage_failed}
                     self.navigationController?.popViewController(animated:true)
@@ -3383,65 +3367,46 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             showEditor(alert)
         } catch { maintenanceError(error) }
     }
-    private func mergePerson(_ source:Person) {
+    private func mergePerson(_ source:Person, targetID:String?=nil, proposedAlias:AIAnalysisRealmStore.AliasReviewEntry?=nil) {
         let choices=people.filter{$0.id != source.id}.map{($0.id,$0.name)}
-        let picker=ManualPersonMergeTargetPicker(rows:choices){[weak self] target in
+        let choose:(String)->Void={ [weak self] target in
             guard let self else{return}
             do {
                 let expected: ManualPersonMaintenance.Preview
-                #if DEBUG && targetEnvironment(simulator)
-                if self.isIsolatedPreview {
-                    guard let actions=self.isolatedMergeActions else{return}
-                    expected=try actions.preview(source.id,target)
-                } else {
-                    expected=try self.standardMergePreview(source:source.id,target:target)
-                }
-                #else
                 expected=try self.standardMergePreview(source:source.id,target:target)
-                #endif
                 if expected.voiceChoices.count>1 {
                     let alert=UIAlertController(title:NSLocalizedString("IrodoriL10n_Voice_to_use_after_merging", value: "Voice to use after merging", comment: "Irodori and AI interface"),message:NSLocalizedString("IrodoriL10n_Both_characters_have_voices_Choose_which_voice_to_keep", value: "Both characters have voices. Choose which voice to keep.", comment: "Irodori and AI interface"),preferredStyle:.alert)
                     for id in expected.voiceChoices {
-                        let title = self.isIsolatedPreview ? self.voiceLabel(id) :
-                            RealmUtil.RealmBlock{RealmSpeakerSetting.SearchFromWith(realm:$0,name:id)?.displayTitle ?? id}
-                        alert.addAction(UIAlertAction(title:title,style:.default){[weak self] _ in self?.confirmMerge(expected,speakerID:id)})
+                        let title = RealmUtil.RealmBlock{RealmSpeakerSetting.SearchFromWith(realm:$0,name:id)?.displayTitle ?? id}
+                        alert.addAction(UIAlertAction(title:title,style:.default){[weak self] _ in self?.confirmMerge(expected,speakerID:id,proposedAlias:proposedAlias)})
                     };alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),style:.cancel));showEditor(alert)
-                }else{confirmMerge(expected,speakerID:expected.voiceChoices.first ?? "")}
+                }else{confirmMerge(expected,speakerID:expected.voiceChoices.first ?? "",proposedAlias:proposedAlias)}
             }catch{maintenanceError(error)}
         }
-        navigationController?.pushViewController(picker,animated:true)
+        if let targetID {choose(targetID)}
+        else {navigationController?.pushViewController(ManualPersonMergeTargetPicker(rows:choices, choose:choose),animated:true)}
     }
     private func standardMergePreview(source:String,target:String)throws->ManualPersonMaintenance.Preview {
         try RealmUtil.RealmBlock{realm -> Result<ManualPersonMaintenance.Preview,Error> in
             Result{try ManualPersonMaintenance.preview(realm:realm,novelID:self.novelID,sourceID:source,targetID:target)}
         }.get()
     }
-    private func confirmMerge(_ expected:ManualPersonMaintenance.Preview,speakerID:String) {
+    private func confirmMerge(_ expected:ManualPersonMaintenance.Preview,speakerID:String,proposedAlias:AIAnalysisRealmStore.AliasReviewEntry?=nil) {
         let alert=UIAlertController(title:NSLocalizedString("IrodoriL10n_Merge_characters", value: "Merge characters?", comment: "Irodori and AI interface"),message:String(format: NSLocalizedString("IrodoriL10n_Merge_into_Dialogue_assignments_across_all_chapters_names_and_aliase", value: "Merge %@ into %@. Dialogue assignments across all chapters (%@), names, and aliases will be transferred. The text will not change. This cannot be undone.", comment: "Irodori and AI interface"), String(describing: expected.source.name), String(describing: expected.target?.name ?? ""), String(describing: expected.assignments.count)),preferredStyle:.alert)
-        alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),style:.cancel));alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Merge", value: "Merge", comment: "Irodori and AI interface"),style:.default){[weak self] _ in self?.applyMaintenance(expected,speakerID:speakerID)});showEditor(alert)
+        alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),style:.cancel));alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Merge", value: "Merge", comment: "Irodori and AI interface"),style:.default){[weak self] _ in self?.applyMaintenance(expected,speakerID:speakerID,proposedAlias:proposedAlias)});showEditor(alert)
     }
-    private func applyMaintenance(_ expected:ManualPersonMaintenance.Preview,speakerID:String?) {
-        #if DEBUG && targetEnvironment(simulator)
-        if isIsolatedPreview {
-            guard let actions=isolatedMergeActions,let speakerID,expected.novelID==novelID else{return}
-            do {
-                try actions.commit(expected,speakerID)
-                refreshMetadata(force:true)
-                if let screen=navigationController?.viewControllers.last(where:{$0 is ManualDialoguePeopleViewController}) {
-                    navigationController?.popToViewController(screen,animated:true)
-                }
-            } catch {
-                let alert=UIAlertController(title:"統合できませんでした",
-                    message:"人物の情報が変更されたか、先に別の統合が確定しました。変更は加えていません。最新の情報を受信してから、もう一度選び直してください。",preferredStyle:.alert)
-                alert.addAction(UIAlertAction(title:"OK",style:.default))
-                showEditor(alert)
+    private func applyMaintenance(_ expected:ManualPersonMaintenance.Preview,speakerID:String?,proposedAlias:AIAnalysisRealmStore.AliasReviewEntry?=nil) {
+        let saved=write(reportError:{[weak self] in self?.maintenanceError($0)}){realm in
+            if let proposedAlias {
+                let fresh=try AIAnalysisRealmStore.snapshot(realm:realm,novelID:self.novelID,chapter:proposedAlias.chapter)
+                let matching=AIPersonMatching.exact(proposedAlias.suggestion.name,in:fresh.people)
+                guard AIAnalysisRealmStore.aliasReviews(realm:realm,novelID:self.novelID).contains(proposedAlias),
+                      proposedAlias.verifies(in:fresh),matching.count==1,matching.first?.id==expected.source.id
+                else{throw CharacterAliasError.stale}
             }
-            return
+            try ManualPersonMaintenance.apply(realm:realm,expected:expected,speakerID:speakerID)
         }
-        #endif
-        var error:Error?
-        let saved=write{realm in do{try ManualPersonMaintenance.apply(realm:realm,expected:expected,speakerID:speakerID)}catch let caught{error=caught}}
-        if let error{maintenanceError(error);return};guard saved else{return}
+        guard saved else{return}
         selected=[]
         if let peopleScreen=navigationController?.viewControllers.first(where:{$0 is ManualDialoguePeopleViewController}) {navigationController?.popToViewController(peopleScreen,animated:true)}
     }
@@ -3474,9 +3439,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         picker.onSelect = { [weak self] id in
             guard let self else {return}
             let saved = self.write { realm in
-                if let stored = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: person.id), !stored.isDeleted,stored.aiReviewState != AIAnalysisRealmStore.rejectedState {
+                if let stored = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: person.id), !stored.isDeleted,stored.aiReviewState.isEmpty {
                     stored.speakerID = id; stored.updatedDate = Date()
-                    if stored.aiReviewState == AIAnalysisRealmStore.pendingState {stored.aiReviewState=""}
+                    ManualDialogueAIReview.confirmPerson(stored)
                 }
             }
             if saved,assignAfterSelection,self.chapterNumber == page,self.contentHash == hash {
@@ -3505,20 +3470,6 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     @objc private func assignSelected() {
         guard !selected.isEmpty else { return }
         let title = String(format: NSLocalizedString("IrodoriL10n_Assign_to_selected_dialogue", value: "Assign to selected dialogue (%@)", comment: "Irodori and AI interface"), String(describing: selected.count))
-        #if DEBUG && targetEnvironment(simulator)
-        if isEditableIsolatedTrial {
-            let rows = people.map { person in
-                DialogueAssignmentPicker.Row(title: person.name, image: nil) { [weak self] in self?.assign(kind: "person", personID: person.id) }
-            }
-            let clear = DialogueAssignmentPicker.Row(title: NSLocalizedString("IrodoriL10n_Clear_return_to_unassigned", value: "Clear (return to unassigned)", comment: ""), image: nil) { [weak self] in self?.assign(kind: nil) }
-            let picker = DialogueAssignmentPicker(title: title, groups: [rows, [clear]]) { [weak self] action in
-                self?.dismiss(animated: true) { action?() }
-            }
-            let host = UIHostingController(rootView: picker); host.modalPresentationStyle = .pageSheet
-            present(host, animated: true)
-            return
-        }
-        #endif
         let defaultRow = DialogueAssignmentPicker.Row(title: NSLocalizedString("IrodoriL10n_Default_dialogue_voice_explicit", value: "Default dialogue voice (explicit)", comment: "Irodori and AI interface"), image: nil) { [weak self] in self?.assign(kind: "normal") }
         let recentKey = "ManualDialogue.recentPeople." + AIAnalysisSnapshot.digest(novelID)
         func personRow(_ person: Person, recent: Bool) -> DialogueAssignmentPicker.Row {
@@ -3578,24 +3529,11 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let validIndices = indices.filter { candidates.indices.contains($0) }
         guard !validIndices.isEmpty else { return }
         let ranges = validIndices.map { candidates[$0].range }
-        #if DEBUG && targetEnvironment(simulator)
-        if isIsolatedPreview {
-            guard let callback = isolatedTrialAssignment, kind == nil || kind == "person" else { return }
-            do {
-                try callback(chapterNumber, contentHash, ranges, kind == nil ? nil : personID)
-                navigationState.rememberTargets(chapter: chapterNumber, document: document, indices: validIndices)
-                clearSelectedDialogues(announce: false); refreshIsolatedPreview()
-                restoreAccessibilityFocus(to: validIndices)
-            } catch { maintenanceError(error) }
-            return
-        }
-        #endif
         var actuallyApplied=false
         let succeeded = write { realm in
             guard DialogueRuleStore.configured(realm: realm, novelID: novelID) == document.rule else { return }
             if kind == "person" {
-                guard let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:personID),!person.isDeleted,person.aiReviewState != AIAnalysisRealmStore.rejectedState,person.novelID==self.novelID else{return}
-                if person.aiReviewState == AIAnalysisRealmStore.pendingState {person.aiReviewState="";person.updatedDate=Date()}
+                guard let person=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:personID),!person.isDeleted,person.aiReviewState.isEmpty,person.novelID==self.novelID else{return}
             }
             if kind==nil {
                 try ManualDialogueStore.clearDialogueRanges(realm:realm,novelID:novelID,chapter:chapterNumber,hash:contentHash,ranges:ranges)
@@ -3693,6 +3631,7 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
     var avatarFocusIndex: Int?
     private var selectingForDeletion = false
     private var deletionIDs = Set<String>()
+    private var aliasReviewEntries:[AIAnalysisRealmStore.AliasReviewEntry]=[]
     private var deleteItem: UIBarButtonItem?
     private var backgroundToken: NSObjectProtocol?
     deinit { if let backgroundToken { NotificationCenter.default.removeObserver(backgroundToken) } }
@@ -3728,10 +3667,6 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
         if selectingForDeletion && isMovingFromParent { selectingForDeletion=false; deletionIDs.removeAll(); navigationController?.setToolbarHidden(true,animated:animated) }
     }
     private func updateNavigation() {
-        if editor?.isIsolatedCastTrial == true {
-            navigationItem.rightBarButtonItems=[];toolbarItems=nil
-            return
-        }
         if selectingForDeletion {
             let done = UIBarButtonItem(title:NSLocalizedString("IrodoriVoice_DoneEditing",value:"Done",comment:""),style:.plain,target:self,action:#selector(toggleDeletionMode))
             done.accessibilityIdentifier="ManualPeopleEdit"
@@ -3767,6 +3702,7 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
     }
     fileprivate func refreshPeopleRows() {
         deletionIDs.formIntersection(Set(editor?.peopleIDs() ?? []))
+        aliasReviewEntries=editor?.aliasReviewRows() ?? []
         tableView.reloadData(); updateDeleteItem()
     }
     @objc private func toggleDeletionMode() {
@@ -3781,11 +3717,12 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             self.selectingForDeletion=false;self.deletionIDs.removeAll();self.updateNavigation();self.refreshPeopleRows()
         }
     }
-    override func numberOfSections(in tableView: UITableView) -> Int { editor?.isIsolatedCastTrial == true ? 1:3 }
+    override func numberOfSections(in tableView: UITableView) -> Int { aliasReviewEntries.isEmpty ? 3 : 4 }
     override func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        section == 0 ? editor?.peopleRows().count ?? 0 : section == 1 ? 3 : editor?.staleRows().count ?? 0
+        section == 0 ? editor?.peopleRows().count ?? 0 : section == 1 ? 3 : section == 2 ? editor?.staleRows().count ?? 0 : aliasReviewEntries.count
     }
     override func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        if section==3 {return NSLocalizedString("AIAlias_Section",value:"Possible matches (AI suggestions)",comment:"Alias review")}
         return section == 0 ? NSLocalizedString("IrodoriL10n_Characters_names_voices_previews", value: "Characters (names, voices, previews)", comment: "Irodori and AI interface") : section == 1 ? NSLocalizedString("IrodoriL10n_Voice_settings", value: "Voice settings", comment: "Irodori and AI interface") : (editor?.staleRows().isEmpty == false ? NSLocalizedString("DialogueRule_Inactive", value: "Inactive assignments — review required", comment: "") : nil)
     }
     override func tableView(_ tableView: UITableView, titleForFooterInSection section: Int) -> String? {
@@ -3795,7 +3732,16 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
         let cell = UITableViewCell(style: .subtitle, reuseIdentifier: nil)
         cell.textLabel?.numberOfLines = 0; cell.detailTextLabel?.numberOfLines = 0; cell.accessoryType = .disclosureIndicator
         if path.section == 0, let row = editor?.peopleRows()[path.row] {
-            cell.textLabel?.text = row.0; cell.detailTextLabel?.text = row.1
+            cell.textLabel?.text = row.name; cell.detailTextLabel?.text = row.subtitle
+            if let badge=row.badge,let subtitle=cell.detailTextLabel {
+                let accented=NSMutableAttributedString(string:row.subtitle)
+                let font=subtitle.font ?? UIFont.preferredFont(forTextStyle:.subheadline)
+                let badgeFont=font.fontDescriptor.withSymbolicTraits(.traitBold)
+                    .map{UIFont(descriptor:$0,size:font.pointSize)} ?? font
+                accented.addAttributes([.font:badgeFont,.foregroundColor:UIColor.label],
+                    range:NSRange(location:0,length:(badge as NSString).length))
+                subtitle.attributedText=accented
+            }
             cell.imageView?.image = editor?.peopleAvatar(path.row)?.withRenderingMode(.alwaysOriginal)
             cell.imageView?.backgroundColor = editor?.hasCustomAvatar(path.row) == true ? .clear : .white
             cell.imageView?.layer.cornerRadius = editor?.hasCustomAvatar(path.row) == true ? 0 : 5
@@ -3810,10 +3756,6 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
                 cell.accessibilityIdentifier="ManualPersonSelect-\(id)"
                 cell.accessibilityLabel=[row.0,row.1].filter{!$0.isEmpty}.joined(separator:", ")
                 cell.accessibilityTraits = selected ? [.button,.selected] : [.button]
-                return cell
-            }
-            if editor?.isIsolatedCastTrial == true {
-                cell.accessoryType = .disclosureIndicator
                 return cell
             }
             let actions=personControls(index:path.row,name:row.0)
@@ -3831,6 +3773,12 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
                 cell.accessoryView = previewButton(identifier: "ManualNarrationPreview", label: NSLocalizedString("SpeakerPicker_Narration", comment: "")) { [weak self] in self?.editor?.auditionNarration() }
                 if let button = cell.accessoryView as? UIButton { editor?.configurePeoplePreview(button, index: nil, label: NSLocalizedString("SpeakerPicker_Narration", comment: "")) }
             }
+        }
+        else if path.section == 3 {
+            let entry=aliasReviewEntries[path.row]
+            cell.textLabel?.text=String(format:NSLocalizedString("AIAlias_Pair",value:"%@ → %@?",comment:"Possible same person"),entry.suggestion.name,entry.targetName)
+            cell.detailTextLabel?.text=String(format:NSLocalizedString("AIAlias_Evidence",value:"Page %d: %@",comment:"Alias evidence"),entry.chapter,entry.suggestion.evidence)
+            cell.accessibilityIdentifier="ManualPeopleAliasSuggestion-\(path.row)"
         }
         else { cell.textLabel?.text = editor?.staleRows()[path.row]; cell.detailTextLabel?.text = NSLocalizedString("DialogueRule_InactiveHelp", value: "The text or detection rule no longer matches this assignment. It is kept but not applied. Restoring the matching text and rule reactivates it. Tap to delete the record.", comment: "") }
         if selectingForDeletion && path.section != 0 {
@@ -3881,9 +3829,10 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             }
             updateDeleteItem();return
         }
-        if path.section == 0 { if editor?.isIsolatedCastTrial == true {editor?.renamePerson(path.row)}else{editor?.peopleAction(path.row)} }
+        if path.section == 0 { editor?.peopleAction(path.row) }
         else if path.section == 1 { if path.row == 0 { editor?.chooseNovelDefaultSpeaker() } else if path.row == 1 { editor?.openSpeakerSettings() } else { editor?.openRuleSettings() } }
         else if path.section==2 { editor?.removeStale(path.row) }
+        else if path.section==3,aliasReviewEntries.indices.contains(path.row) {editor?.reviewAlias(aliasReviewEntries[path.row])}
     }
     override func tableView(_ tableView:UITableView,willSelectRowAt indexPath:IndexPath)->IndexPath? {
         return selectingForDeletion && indexPath.section != 0 ? nil : indexPath
@@ -3904,10 +3853,13 @@ enum ManualDialogueUITestFixture {
         RealmUtil.SetIsUseCloudRealm(isUse: false)
         let novelID = "manual-dialogue-ui-test"
         if ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingReset") {try? AIBatchReviewStore().discard(novelID)}
+        if ProcessInfo.processInfo.arguments.contains("-ManualDialoguePostAIAudioFixture"),
+           ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingReset") {
+            VoicevoxDiskCacheStore.shared.remove(novelID:novelID)
+        }
         RealmUtil.RealmBlock { realm in
             if ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingReset") {
                 RealmUtil.WriteWith(realm:realm){realm in
-                    realm.delete(realm.objects(RealmManualDialogueAIPhaseReceipt.self).filter("novelID = %@",novelID))
                 }
             }
             _ = try? NovelSpeakerUtility.repairRequiredSettings(realm: realm)
@@ -3918,7 +3870,8 @@ enum ManualDialogueUITestFixture {
                 UserDefaults.standard.removeObject(forKey: ManualDialogueVisualStyle.colorPreferenceKey(novelID: novelID))
                 RealmUtil.WriteWith(realm: realm) { realm in
                     realm.delete(realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID))
-                    realm.delete(realm.objects(RealmManualDialogueAssignment.self).filter("novelID = %@", novelID))
+                    realm.delete(realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID = %@",novelID))
+                    ManualDialoguePeopleCompletion.remove(realm,novelID:novelID)
                     realm.delete(realm.objects(RealmStoryBulk.self).filter("novelID = %@", novelID))
                     if let novel = realm.object(ofType: RealmNovel.self, forPrimaryKey: novelID) { realm.delete(novel) }
                 }
@@ -3936,16 +3889,20 @@ enum ManualDialogueUITestFixture {
                     if mergeFixture || ProcessInfo.processInfo.arguments.contains("-ManualDialogueOnePagePeopleFixture") {voice.voiceIdentifier="";voice.aiVoiceCandidate=true;voice.aiVoiceFeatures="合成テストの落ち着いた声";voice.aiVoiceBinding=SpeakerAIProfile.binding(voice)}
                     realm.add(voice, update: .modified)
                     let buffered = RealmSpeakerSetting(); buffered.name = "検証用VOICEVOX"; buffered.type = "VOICEVOX"; buffered.voiceIdentifier = "2"
+                    if ProcessInfo.processInfo.arguments.contains("-ManualDialoguePostAIMissingModelFixture") {
+                        buffered.voiceIdentifier="4294967200"
+                    }
                     realm.add(buffered, update: .modified)
                     let hidden = RealmSpeakerSetting(); hidden.name = "検証用Irodori非対応"; hidden.type = "IRODORI"
                     realm.add(hidden, update: .modified)
                     let prefix = ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingLong") ? String(repeating: "😀検証用の地の文と「長文のセリフを折り返して、人物のアイコンと本文が重ならないことを確認します。二行目以降は本文の幅をすべて使います」です。\n", count: 1200) : ""
                     let completeAI = ProcessInfo.processInfo.arguments.contains("-ManualDialogueAICompletion")
-                    let scrollText = ProcessInfo.processInfo.arguments.contains("-ManualDialogueOnePagePeopleFixture") ? "Synthetic Aは答えた。" : ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchFixture") ? "次郎が登場。" : completeAI ? String(repeating: "合成の地の文。「スクロールを確認するための長い合成セリフです」\n", count: 60) : prefix
+                    let scrollText = ProcessInfo.processInfo.arguments.contains("-ManualDialogueAliasSuggestionFixture") ? "Synthetic Aはエーさんと呼ばれていた。" : ProcessInfo.processInfo.arguments.contains("-ManualDialogueOnePagePeopleFixture") ? "Synthetic Aは答えた。" : ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchFixture") ? "次郎が登場。" : completeAI ? String(repeating: "合成の地の文。「スクロールを確認するための長い合成セリフです」\n", count: 60) : prefix
                     if completeAI && !ProcessInfo.processInfo.arguments.contains("-ManualDialogueNoCastFixture") {
                         for (id, name) in [("p-a", "Synthetic A"), ("p-b", "Synthetic B")] {
                             let person = RealmManualDialoguePerson()
                             person.id = id; person.name = name; person.novelID = novelID
+                            if ProcessInfo.processInfo.arguments.contains("-ManualDialoguePostAIAudioFixture") {person.speakerID=buffered.name}
                             realm.add(person, update: .modified)
                         }
                     }
@@ -3958,6 +3915,12 @@ enum ManualDialogueUITestFixture {
                     }
                     RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "検証ページ", content: scrollText + "😀地の文。「最初のセリフです」 前後の文脈。『二つ目のセリフです』\n「外側『内側』終わり」", novelID: novelID, chapterNumber: 1, downloadDate: Date()))
                     RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "次のページ", content: (mergeFixture ? "次郎太が登場。" : "")+"別のページ。\n「ページを切り替えました」", novelID: novelID, chapterNumber: 2, downloadDate: Date()))
+                    if ProcessInfo.processInfo.arguments.contains("-ManualDialogueAIReviewFixture"),
+                       let story=DialogueRuleStore.persistedStory(realm:realm,novelID:novelID,chapter:1),
+                       let last=ManualDialogueDetector.candidates(story.content).last {
+                        try! FixedChapterDialogueAssignments.edit(realm,novelID:novelID,chapter:1,
+                            expectedBodyHash:ManualDialogueDetector.hash(story.content),ranges:[last.range],kind:"normal")
+                    }
                     if mergeFixture {RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:"",subtitle:"第三ページ",content:"太次郎が登場。\n「三番目のページ」",novelID:novelID,chapterNumber:3,downloadDate:Date()))}
                     if largeRangeFixture {for chapter in 3...102 {
                         RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:"",subtitle:"合成",content:"検証ページ \(chapter)。「合成セリフ」",novelID:novelID,chapterNumber:chapter,downloadDate:Date()))
@@ -3974,9 +3937,9 @@ enum ManualDialogueUITestFixture {
                         }
                         for (chapter,content,ids) in [(1,scrollText+"😀地の文。「最初のセリフです」 前後の文脈。『二つ目のセリフです』\n「外側『内側』終わり」",["male","female","neutral"]),(2,"別のページ。\n「ページを切り替えました」",["male"])] {
                             for (quote,id) in zip(ManualDialogueDetector.candidates(content),ids) {
-                                let a=RealmManualDialogueAssignment();a.novelID=novelID;a.chapterNumber=chapter;a.contentHash=ManualDialogueDetector.hash(content)
+                                var a=ManualDialogueAssignment();a.novelID=novelID;a.chapterNumber=chapter;a.contentHash=ManualDialogueDetector.hash(content)
                                 a.location=quote.range.location;a.length=quote.range.length;a.kind="person";a.personID="people-fixture-"+id
-                                realm.add(a,update:.modified)
+                                try! FixedChapterDialogueAssignments.append(realm,[a])
                             }
                         }
                     }
@@ -3992,13 +3955,13 @@ enum ManualDialogueUITestFixture {
                         for i in 1...3 { let v = RealmSpeakerSetting(); v.name = "検証用直接話者\(i)"; v.type = "AVSpeechSynthesizer"; realm.add(v, update: .modified) }
                         let ranges = ManualDialogueDetector.candidates(text), hash = ManualDialogueDetector.hash(text)
                         for i in [0,1,2,3,4,5,6,8,9,10,11] {
-                            let a = RealmManualDialogueAssignment(); a.novelID = novelID; a.chapterNumber = 1; a.contentHash = hash; a.location = ranges[i].range.location; a.length = ranges[i].range.length
+                            var a = ManualDialogueAssignment(); a.novelID = novelID; a.chapterNumber = 1; a.contentHash = hash; a.location = ranges[i].range.location; a.length = ranges[i].range.length
                             if i < 3 { a.kind = "person"; a.personID = ids[i] }
                             else if i < 6 { a.kind = "speaker"; a.speakerID = "検証用直接話者\(i - 2)" }
                             else if i == 6 { a.kind = "normal" }
                             else if i == 8 { a.kind = "person"; a.personID = invalid.id }
                             else { a.kind = "person"; a.personID = ids[i - 6] }
-                            realm.add(a, update: .modified)
+                            try! FixedChapterDialogueAssignments.append(realm,[a])
                         }
                     }
 
@@ -4305,6 +4268,114 @@ final class ManualDialogueRuleViewController: UITableViewController {
         catch {
             let alert = UIAlertController(title: NSLocalizedString("DialogueRule_SaveFailed", value: "Could not save the rule", comment: ""), message: NSLocalizedString("DialogueRule_SaveHelp", value: "The novel or its settings may have changed. Return to the previous screen and try again.", comment: ""), preferredStyle: .alert)
             alert.addAction(UIAlertAction(title: "OK", style: .default)); present(alert, animated: true)
+        }
+    }
+}
+
+@MainActor private struct ManualDialogueAIReviewRangeForm: View {
+    let initial:Int,available:ClosedRange<Int>,pending:[Int]
+    let title:String,firstLabel:String,lastLabel:String,instruction:String,pendingTitle:String,selectionFormat:String
+    let currentTitle:String,allTitle:String,invalid:String,empty:String,next:String,done:String
+    let stepBack:String,stepForward:String
+    let proceed:(ClosedRange<Int>)->Void
+    @State private var first=""
+    @State private var last=""
+    @State private var all=false
+    @FocusState private var editing:Field?
+    private enum Field:Hashable {case first,last}
+    private var range:ClosedRange<Int>? {
+        if all {return available}
+        guard let a=number(.first),let b=number(.last),a<=b else{return nil}
+        return a...b
+    }
+    private func number(_ field:Field)->Int? {
+        AIBatchDraft.chapterNumber(field == .first ? first : last,in:available)
+    }
+    private func change(_ field:Field,to value:Int) {
+        switch field {
+        case .first:
+            first=String(value)
+            if value>(number(.last) ?? value) {last=first}
+        case .last:
+            last=String(value)
+            if value<(number(.first) ?? value) {first=last}
+        }
+    }
+    private var pendingSummary:String {
+        var groups:[String]=[]
+        var start:Int?,end:Int?
+        func add(_ first:Int,_ last:Int) {
+            groups.append(first==last ? String(first) : "\(first)–\(last)")
+        }
+        for page in pending {
+            if let first=start,let last=end,page-last>1 {add(first,last);start=page}
+            else if start==nil {start=page}
+            end=page
+        }
+        if let first=start,let last=end {add(first,last)}
+        return groups.joined(separator:", ")
+    }
+    private func endpoint(_ field:Field,label:String,id:String)->some View {
+        let text=field == .first ? $first : $last
+        let value=number(field) ?? (field == .first ? available.lowerBound : available.upperBound)
+        return VStack(alignment:.leading) {
+            Text(label).accessibilityHidden(true)
+            HStack {
+                TextField(label,text:text).textFieldStyle(.roundedBorder).keyboardType(.numberPad)
+                    .multilineTextAlignment(.trailing).focused($editing,equals:field)
+                    .accessibilityIdentifier(id)
+                Button {
+                    editing=nil;change(field,to:number(field)==nil ? value : value-1)
+                } label: {Image(systemName:"minus").frame(minWidth:28,minHeight:30)}
+                .buttonStyle(.bordered).disabled(number(field) != nil && value<=available.lowerBound)
+                .accessibilityLabel(Text(String(format:stepBack,label))).accessibilityIdentifier(id+"Minus")
+                Button {
+                    editing=nil;change(field,to:number(field)==nil ? value : value+1)
+                } label: {Image(systemName:"plus").frame(minWidth:28,minHeight:30)}
+                .buttonStyle(.bordered).disabled(number(field) != nil && value>=available.upperBound)
+                .accessibilityLabel(Text(String(format:stepForward,label))).accessibilityIdentifier(id+"Plus")
+            }
+            Slider(value:Binding(get:{Double(value)},set:{change(field,to:Int($0.rounded()))}),
+                   in:Double(available.lowerBound)...Double(available.upperBound),step:1,
+                   onEditingChanged:{if $0 {editing=nil}})
+                .accessibilityLabel(label).accessibilityValue(String(value)).accessibilityIdentifier(id+"Slider")
+        }
+    }
+    var body:some View {
+        let count=range.map{ bounds in pending.filter{ bounds.contains($0) }.count } ?? 0
+        Form {
+            Section {
+                Text(pendingSummary).accessibilityIdentifier("ManualDialogueAIReviewPendingPages")
+                Text(instruction).font(.footnote)
+            } header: {Text(pendingTitle)}
+            Toggle(allTitle,isOn:$all).accessibilityIdentifier("ManualDialogueAIReviewAll")
+                .onChange(of:all){_ in editing=nil}
+            if !all {
+                if pending.contains(initial) {
+                    Button(currentTitle){first=String(initial);last=String(initial);editing=nil}
+                }
+                endpoint(.first,label:firstLabel,id:"ManualDialogueAIReviewFirst")
+                endpoint(.last,label:lastLabel,id:"ManualDialogueAIReviewLast")
+            }
+            if range==nil {Text(invalid).font(.footnote)}
+            else if count==0 {Text(empty).font(.footnote)}
+            else {Text(String(format:selectionFormat,count,pending.count)).accessibilityIdentifier("ManualDialogueAIReviewPageCount")}
+            Button(next) {
+                guard let range,count>0 else{return}
+                editing=nil;proceed(range)
+            }
+            .buttonStyle(.borderedProminent).disabled(count==0).accessibilityIdentifier("ManualDialogueAIReviewContinue")
+        }
+        .navigationTitle(title)
+        .toolbar {
+            ToolbarItemGroup(placement:.keyboard) {
+                if editing != nil {Spacer();Button(done){editing=nil}}
+            }
+        }
+        .onAppear {
+            guard first.isEmpty,last.isEmpty else{return}
+            let page=pending.contains(initial) ? initial : available.lowerBound
+            first=String(page);last=String(page)
         }
     }
 }

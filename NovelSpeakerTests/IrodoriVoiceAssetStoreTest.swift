@@ -19,7 +19,7 @@ final class IrodoriVoiceAssetStoreTest: XCTestCase {
     private var creamFiles: [URL] = []
     private let codec = "67cb1a241c3b75d7c5f46c966fca711e7962422da98f7f32ee2863d39dbe794d"
     private func realm() throws -> Realm {
-        try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, objectTypes: [RealmIrodoriVoiceAsset.self, CreamAsset.self, RealmSpeakerSetting.self, RealmManualDialoguePerson.self, RealmManualDialogueAssignment.self]))
+        try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, objectTypes: [RealmIrodoriVoiceAsset.self, CreamAsset.self, RealmSpeakerSetting.self, RealmManualDialoguePerson.self, RealmManualDialogueChapterAssignments.self]))
     }
     override func setUpWithError() throws {
         root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -162,9 +162,9 @@ final class IrodoriVoiceAssetStoreTest: XCTestCase {
     func testLibraryTrashRejectsEveryActiveSpeakerReferenceAndLeavesDialogueUntouched() throws {
         let id=try add()
         let speaker=RealmSpeakerSetting();speaker.name="another-speaker"
-        let person=RealmManualDialoguePerson();person.speakerID=speaker.name
-        let assignment=RealmManualDialogueAssignment();assignment.speakerID=speaker.name;assignment.personID=person.id
-        try db.write {db.add(speaker);db.add(person);db.add(assignment)}
+        let person=RealmManualDialoguePerson();person.novelID="trash-fixture";person.speakerID=speaker.name
+        var assignment=ManualDialogueAssignment();assignment.novelID=person.novelID;assignment.chapterNumber=1;assignment.length=1;assignment.kind="person";assignment.personID=person.id
+        try db.write {db.add(speaker);db.add(person);try FixtureDialogue.insert(assignment,in:db)}
         try store.assign(realm:db,speakerID:speaker.name,assetID:id)
         XCTAssertThrowsError(try store.setLibraryTrashed(realm:db,id:id,trashed:true))
         XCTAssertTrue(try store.libraryTrashIDs().isEmpty)
@@ -241,9 +241,9 @@ final class IrodoriVoiceAssetStoreTest: XCTestCase {
     @MainActor func testManualPersonAssignmentReachesSynthesisRequest() async throws {
         let id = try add(); let speaker = RealmSpeakerSetting(); speaker.name = "voice"
         let person = RealmManualDialoguePerson(); person.novelID = "synthetic"; person.speakerID = speaker.name
-        let text = "「台詞」"; let assignment = RealmManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber=1
+        let text = "「台詞」"; var assignment=ManualDialogueAssignment(); assignment.novelID = person.novelID; assignment.chapterNumber=1
         assignment.kind="person"; assignment.personID=person.id; assignment.contentHash=ManualDialogueDetector.hash(text); assignment.location=0; assignment.length=(text as NSString).length
-        try db.write { db.add(speaker);db.add(person);db.add(assignment) }
+        try db.write { db.add(speaker);db.add(person);try FixtureDialogue.insert(assignment,in:db) }
         try store.assign(realm:db,speakerID:speaker.name,assetID:id)
         let settings = ManualDialogueSettings.load(realm:db,novelID:person.novelID,cache:StoryTextClassifier.SpeakerSettingCache())
         let snapshot = settings.prepare(content:text,page:1,sections:[],fallback:SpeakerSetting(voiceIdentifier:"narrator"))
@@ -308,7 +308,7 @@ extension IrodoriVoiceAssetStoreTest {
 extension IrodoriVoiceAssetStoreTest {
     func testSchema23To24MigrationPreservesLegacySettingWithoutAutoAssets() throws {
         let url=root.appendingPathComponent("schema23.realm")
-        let oldTypes: [Object.Type]=[RealmSpeakerSetting.self,CreamAsset.self,RealmManualDialoguePerson.self,RealmManualDialogueAssignment.self]
+        let oldTypes: [Object.Type]=[RealmSpeakerSetting.self,CreamAsset.self,RealmManualDialoguePerson.self,RealmManualDialogueChapterAssignments.self]
         try autoreleasepool {
             let old = try Realm(configuration:.init(fileURL:url,schemaVersion:23,objectTypes:oldTypes))
             let speaker=RealmSpeakerSetting();speaker.name="legacy";speaker.type="IRODORI";speaker.voiceIdentifier="irodori"
@@ -361,9 +361,9 @@ extension IrodoriVoiceAssetStoreTest {
                 RealmStoryBulk.SetStoryWith(realm: db, story: Story(url: "", subtitle: "", content: text, novelID: novelID, chapterNumber: 1, downloadDate: Date()))
                 let person = RealmManualDialoguePerson(); person.novelID = novelID; person.name = "架空人物"; person.speakerID = name; db.add(person)
                 let range = ManualDialogueDetector.candidates(text)[0].range
-                let assignment = RealmManualDialogueAssignment(); assignment.novelID = novelID; assignment.chapterNumber = 1
+                var assignment=ManualDialogueAssignment(); assignment.novelID = novelID; assignment.chapterNumber = 1
                 assignment.contentHash = ManualDialogueDetector.hash(text); assignment.location = range.location; assignment.length = range.length
-                assignment.kind = "person"; assignment.personID = person.id; db.add(assignment)
+                assignment.kind = "person"; assignment.personID = person.id; try FixtureDialogue.insert(assignment,in:db)
             }
         }
         for bulk in db.objects(RealmStoryBulk.self) { if let url = bulk.storyListAsset?.filePath { creamFiles.append(url) } }
@@ -389,7 +389,7 @@ extension IrodoriVoiceAssetStoreTest {
     }
     private func checkReferences(_ realm: Realm, fixture: (id: String, speaker: String, novels: [String], text: String), classify: Bool = true) throws {
         XCTAssertEqual(realm.objects(RealmManualDialoguePerson.self).count, 2)
-        XCTAssertEqual(realm.objects(RealmManualDialogueAssignment.self).count, 2)
+        XCTAssertEqual(fixture.novels.flatMap{FixtureDialogue.rows(realm,$0)}.count, 2)
         XCTAssertEqual(realm.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: fixture.speaker)?.voiceIdentifier, fixture.id)
         XCTAssertEqual(realm.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: fixture.speaker)?.irodoriFallbackVoiceIdentifier, "fixture-system-fallback")
         for novel in fixture.novels where classify {
@@ -407,7 +407,7 @@ extension IrodoriVoiceAssetStoreTest {
             standard.displayName="改名済みの標準"
             db.object(ofType:RealmNovel.self,forPrimaryKey:fixture.novels[0])!.defaultSpeakerID=savedStandard
             db.objects(RealmManualDialoguePerson.self).first!.speakerID=savedStandard
-            let assignment=db.objects(RealmManualDialogueAssignment.self).first!;assignment.kind="speaker";assignment.personID="";assignment.speakerID=savedStandard
+            var assignment=try XCTUnwrap(FixtureDialogue.rows(db,fixture.novels[0]).first);assignment.kind="speaker";assignment.personID="";assignment.speakerID=savedStandard;try FixtureDialogue.insert(assignment,in:db)
             let section=RealmSpeechSectionConfig();section.name="標準話者の会話設定";section.speakerID=savedStandard;section.targetNovelIDArray.append(RealmSpeechSectionConfig.anyTarget);db.add(section)
         }
         let zip=try backupZip(full:false);defer {try? FileManager.default.removeItem(at:zip)}
@@ -432,7 +432,7 @@ extension IrodoriVoiceAssetStoreTest {
             XCTAssertEqual(target.object(ofType:RealmNovel.self,forPrimaryKey:fixture.novels[1])?.defaultSpeakerID,fixture.speaker)
             XCTAssertEqual(target.objects(RealmSpeechSectionConfig.self).first?.speakerID,current.name)
             XCTAssertTrue(target.objects(RealmManualDialoguePerson.self).contains {$0.speakerID == current.name})
-            XCTAssertTrue(target.objects(RealmManualDialogueAssignment.self).contains {$0.kind == "speaker" && $0.speakerID == current.name})
+            XCTAssertTrue(fixture.novels.flatMap{FixtureDialogue.rows(target,$0)}.contains {$0.kind == "speaker" && $0.speakerID == current.name})
             let restored=try XCTUnwrap(target.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:fixture.speaker))
             XCTAssertEqual(restored.voiceIdentifier,fixture.id)
             XCTAssertEqual(restored.displayTitle,legacy ? fixture.speaker : "改名した発話設定")
@@ -482,7 +482,7 @@ extension IrodoriVoiceAssetStoreTest {
         XCTAssertFalse(FileManager.default.fileExists(atPath: assetFolder.appendingPathComponent(fixture.id + ".original").path))
         let manual = try XCTUnwrap(json["manual_dialogue"] as? [String: Any])
         XCTAssertEqual((manual["people"] as? [[String: Any]])?.count, 2)
-        XCTAssertEqual((manual["assignments"] as? [[String: Any]])?.count, 2)
+        XCTAssertEqual((manual["chapterAssignments"] as? [[String: Any]])?.count, 2)
         let books = try XCTUnwrap(json["bookshelf"] as? [[String: Any]])
         XCTAssertNotNil(books.first { $0["novelID"] as? String == fixture.novels[0] }?["storys"])
         XCTAssertNil(books.first { $0["novelID"] as? String == fixture.novels[1] }?["storys"])
@@ -1634,5 +1634,127 @@ extension IrodoriVoiceAssetStoreTest {
         try sync.apply(record: earlier)
         db.refresh()
         XCTAssertNil(db.object(ofType: RealmIrodoriVoiceAsset.self, forPrimaryKey: id))
+    }
+}
+
+extension IrodoriVoiceAssetStoreTest {
+    private func portraitFixture(transparent:Bool, detailed:Bool=false)throws->ManualDialogueUserImageStore.Finished {
+        var seed:UInt32=56
+        var pixels=[UInt8](repeating:0,count:512*512*4)
+        for y in 0..<512 {
+            for x in 0..<512 {
+                let i=4*(y*512+x)
+                seed=seed &* 1664525 &+ 1013904223
+                let alpha = transparent && (x-256)*(x-256)+(y-256)*(y-256)>220*220 ? 0 : 255
+                let grain=detailed ? Int((seed>>24)&0x3f) : 0
+                pixels[i]=UInt8((x/3+y/7+grain)&255)
+                pixels[i+1]=UInt8((y/3+x/9+grain*2)&255)
+                pixels[i+2]=UInt8(((x+y)/4+grain*3)&255)
+                pixels[i+3]=UInt8(alpha)
+                if alpha==0 {pixels[i]=0;pixels[i+1]=0;pixels[i+2]=0}
+            }
+        }
+        let provider=try XCTUnwrap(CGDataProvider(data:Data(pixels) as CFData))
+        let image=try XCTUnwrap(CGImage(width:512,height:512,bitsPerComponent:8,bitsPerPixel:32,bytesPerRow:512*4,
+                    space:CGColorSpaceCreateDeviceRGB(),bitmapInfo:CGBitmapInfo(rawValue:CGImageAlphaInfo.premultipliedLast.rawValue),
+                    provider:provider,decode:nil,shouldInterpolate:false,intent:.defaultIntent))
+        let source=UIImage(cgImage:image)
+        return try ManualDialogueUserImageStore.finish(XCTUnwrap(ManualDialogueUserImageStore.crop(source,zoom:1,x:0,y:0)))
+    }
+
+    func testPortraitCropsCompleteOnlyAndPeopleMarkersBoth() throws {
+        let fixture=try backupFixture(original:false)
+        let source=ManualDialogueUserImageStore(directory:root.appendingPathComponent("synthetic-crops-source"))
+        let targetCrops=ManualDialogueUserImageStore(directory:root.appendingPathComponent("synthetic-crops-restored"))
+        let jpeg=try portraitFixture(transparent:false,detailed:true), png=try portraitFixture(transparent:true)
+        let noisy=try portraitFixture(transparent:true,detailed:true)
+        print("Synthetic normalized crop bytes: detailed JPEG \(jpeg.data.count), smooth transparent PNG \(png.data.count), textured transparent PNG \(noisy.data.count)")
+        XCTAssertEqual(jpeg.ext,"jpg");XCTAssertEqual(png.ext,"png")
+        let jpegID=UUID(),pngID=UUID()
+        XCTAssertTrue(source.commit(jpeg,id:jpegID,savePerson:{true}))
+        XCTAssertTrue(source.commit(png,id:pngID,savePerson:{true}))
+        try source.bind(jpegID,account:"synthetic-old-account-do-not-export",digest:XCTUnwrap(source.localCrop(jpegID)).digest)
+        let rule=DialogueDetectionRule.japanese.rawValue,hash=ManualDialogueDetector.hash(fixture.text)
+        try db.write {
+            for novel in fixture.novels {ManualDialoguePeopleCompletion.mark(db,novelID:novel,chapter:1,hash:hash,rule:rule)}
+        }
+        for full in [false,true] {
+            let archive=try withBackupRealm(db){try XCTUnwrap(NovelSpeakerUtility.CreateBackupData(withAllStoryContent:full,portraitStore:source,progress:nil))}
+            let (folder,json)=try unpack(archive)
+            let markers=try XCTUnwrap((json["manual_dialogue"] as? [String:Any])?["peopleCompletion"] as? [[String:Any]])
+            XCTAssertEqual(markers.count,2)
+            print("Synthetic completion marker JSON bytes (2 pages): \(try JSONSerialization.data(withJSONObject:markers).count)")
+            let files=folder.appendingPathComponent(ManualDialoguePortraitBackup.key)
+            XCTAssertEqual(FileManager.default.fileExists(atPath:files.path),full)
+            if full {
+                let rows=try XCTUnwrap(json[ManualDialoguePortraitBackup.key] as? [[String:Any]])
+                XCTAssertEqual(Set(rows.compactMap{$0["id"] as? String}),[jpegID.uuidString,pngID.uuidString])
+                let raw=String(decoding:try JSONSerialization.data(withJSONObject:rows),as:UTF8.self)
+                XCTAssertFalse(raw.contains("synthetic-old-account"));XCTAssertFalse(raw.contains("ledger"))
+            } else {XCTAssertNil(json[ManualDialoguePortraitBackup.key])}
+            let peer=try fullRealm();try NovelSpeakerUtility.repairRequiredSettings(realm:peer)
+            XCTAssertTrue(withBackupRealm(peer){NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url:archive,progressUpdate:{_ in},portraitStore:targetCrops)})
+            for novel in fixture.novels {XCTAssertTrue(ManualDialoguePeopleCompletion.matches(peer,novelID:novel,chapter:1,hash:hash,rule:rule))}
+            if full {
+                XCTAssertEqual(try targetCrops.localCrop(jpegID)?.data,jpeg.data)
+                XCTAssertEqual(try targetCrops.localCrop(pngID)?.data,png.data)
+                try targetCrops.prepareAccount("synthetic-other-account")
+                XCTAssertNil(try targetCrops.syncEntries()[jpegID]?.account)
+                XCTAssertThrowsError(try targetCrops.bind(jpegID,account:"synthetic-other-account",digest:XCTUnwrap(targetCrops.localCrop(jpegID)).digest))
+                let entries=try XCTUnwrap(json["manual_dialogue"] as? [String:Any])
+                try peer.write {
+                    let changed=NovelSpeaker.Story(url:"",subtitle:"",content:"違う本文。",novelID:fixture.novels[0],chapterNumber:1,downloadDate:Date())
+                    try FixedChapterDialogueAssignments.saveLocallyEditedStory(peer,story:changed)
+                    try ManualDialoguePeopleCompletion.restoreBackup(peer,raw:entries["peopleCompletion"])
+                }
+                XCTAssertFalse(ManualDialoguePeopleCompletion.matches(peer,novelID:fixture.novels[0],chapter:1,hash:hash,rule:rule))
+            } else {XCTAssertTrue(targetCrops.ids().isEmpty)}
+            try? FileManager.default.removeItem(at:archive)
+        }
+        let support=try withBackupRealm(db){try XCTUnwrap(NovelSpeakerUtility.CreateBackupData(forNovelIDArray:fixture.novels,forStorySaveNovelIDArray:fixture.novels,portraitStore:source,progress:nil))}
+        let (_, supportJSON)=try unpack(support)
+        XCTAssertNil(supportJSON[ManualDialoguePortraitBackup.key])
+        XCTAssertNil((supportJSON["manual_dialogue"] as? [String:Any])?["peopleCompletion"])
+        try? FileManager.default.removeItem(at:support)
+    }
+
+    func testPortraitCropArchiveRejectsOversizedMemberAndPreservesLocalTombstones() throws {
+        let crop=try portraitFixture(transparent:false)
+        let id=UUID(), target=ManualDialogueUserImageStore(directory:root.appendingPathComponent("synthetic-crops-tombstone"))
+        XCTAssertTrue(target.commit(crop,id:id,savePerson:{true}))
+        let exact=try XCTUnwrap(target.localCrop(id))
+        try target.removeUnused(id,usage:{0},reserved:{false})
+        try target.installBackup(exact,id:id)
+        XCTAssertNil(try target.localCrop(id))
+        XCTAssertTrue(try target.syncEntries()[id]?.deleted==true)
+        let staging=root.appendingPathComponent("oversized-portrait")
+        let folder=staging.appendingPathComponent(ManualDialoguePortraitBackup.key)
+        try FileManager.default.createDirectory(at:folder,withIntermediateDirectories:true)
+        try Data(count:ManualDialogueUserImageStore.maximumTransferBytes+1).write(to:folder.appendingPathComponent(id.uuidString+".jpg"))
+        let zip=root.appendingPathComponent("oversized.zip")
+        XCTAssertTrue(SSZipArchive.createZipFile(atPath:zip.path,withContentsOfDirectory:staging.path))
+        XCTAssertFalse(KotoCheckPortraitCropMembers(zip.path))
+        XCTAssertFalse(NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url:zip,progressUpdate:{_ in},portraitStore:target))
+
+        // A normal small ZIP becomes invalid if the advertised decoded size
+        // is forged. Guard actual stream output, not only directory metadata.
+        let honest=root.appendingPathComponent("honest.zip")
+        try Data(repeating:0x41,count:2048).write(to:folder.appendingPathComponent(id.uuidString+".jpg"))
+        XCTAssertTrue(SSZipArchive.createZipFile(atPath:honest.path,withContentsOfDirectory:staging.path))
+        XCTAssertTrue(KotoCheckPortraitCropMembers(honest.path))
+        var forged=try Data(contentsOf:honest)
+        var edited=0
+        for i in 0..<(forged.count-46) where forged[i]==0x50 && forged[i+1]==0x4b && forged[i+2]==0x01 && forged[i+3]==0x02 {
+            let length=Int(forged[i+28])+Int(forged[i+29])*256
+            if i+46+length<=forged.count,
+               String(decoding:forged[(i+46)..<(i+46+length)],as:UTF8.self).hasSuffix(".jpg") {
+                forged.replaceSubrange((i+24)..<(i+28),with:[1,0,0,0])
+                edited+=1
+            }
+        }
+        XCTAssertEqual(edited,1)
+        let lying=root.appendingPathComponent("lying.zip")
+        try forged.write(to:lying)
+        XCTAssertFalse(KotoCheckPortraitCropMembers(lying.path))
     }
 }

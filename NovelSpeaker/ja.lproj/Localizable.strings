@@ -3926,7 +3926,7 @@ Version 2.6.3
 "IrodoriL10n_Assign_0" = "割り当て（0）";
 "IrodoriL10n_Next_page" = "次ページ";
 "IrodoriL10n_Characters_and_voices" = "人物・声";
-"IrodoriL10n_Ask_AI_to_infer_dialogue_speakers" = "AIにセリフ話者を推測してもらう";
+"IrodoriL10n_Ask_AI_to_infer_dialogue_speakers" = "AIでセリフ割り当て";
 "IrodoriL10n_Preparing_text" = "本文を準備中…";
 "IrodoriL10n_Characters_and_dialogue" = "人物・セリフ %@/%@";
 "IrodoriL10n_Unassigned_use_existing_settings" = "未割り当て（既存設定を使用）";
@@ -3948,7 +3948,7 @@ Version 2.6.3
 "IrodoriL10n_Clear_saved_assignment" = "保存済みの割り当てを解除";
 "IrodoriL10n_Return_this_dialogue_to_unassigned" = "このセリフを未割り当てに戻します。";
 "IrodoriL10n_Assign" = "割り当て（%@）";
-"IrodoriL10n_Unassigned_5f68ea" = "未割当";
+"IrodoriL10n_Unassigned_5f68ea" = "未割り当て";
 "IrodoriL10n_Text_cf7af0" = "#%@ %@%@";
 "IrodoriL10n_nContext" = "\n前後：";
 "IrodoriL10n_Clear_expired_records" = "失効した記録を解除";
@@ -3979,7 +3979,7 @@ Version 2.6.3
 "IrodoriL10n_Selected" = "。選択中";
 "IrodoriL10n_Not_selected_e7925e" = "。未選択";
 "IrodoriL10n_Select_and_locate_in_text" = "選択して本文で確認";
-"IrodoriL10n_Ask_AI_for_character_dictionary_suggestions" = "AIで人物辞書の候補を推測する";
+"IrodoriL10n_Ask_AI_for_character_dictionary_suggestions" = "AIで人物抽出";
 "IrodoriL10n_Characters_names_voices_previews" = "人物（名前・声・試聴）";
 "IrodoriL10n_Voice_settings" = "声の設定";
 "IrodoriL10n_Expired_after_text_changed_review_required" = "本文変更により失効・要確認";
@@ -4337,7 +4337,9 @@ Version 2.6.3
 "AIBatch_Progress" = "完了ページ: %d / %d";
 "AIBatch_First" = "開始ページ: %d";
 "AIBatch_Last" = "終了ページ: %d";
-"AIBatch_Connection" = "接続";
+"AIBatch_Connection" = "使用するAI";
+"AIBatch_Introduction" = "小説の本文をAIに送り、人物抽出やセリフ割り当てを行います。新しく見つけた人物や未割り当てのセリフだけに結果を反映し、登録済みの人物や割り当ては変更しません。通信エラーや待ち時間が生じたり、利用枠を消費したり、料金が発生したりすることがあります。";
+"AIBatch_FailureLog" = "このリクエストの診断ログを開く";
 "AIBatch_None" = "未選択";
 "AIBatch_Settings" = "AIの接続設定";
 "AIBatch_Stop" = "停止";
@@ -4358,7 +4360,7 @@ Version 2.6.3
 "AIBatch_KeepOpen" = "この画面を開いたままにしてください。バックグラウンドにすると推測を中断します。完了した結果は保存され、続きから再開できます。";
 "AIBatch_Stopping" = "現在のリクエストの停止を待っています…";
 "AIBatch_People" = "人物抽出";
-"AIBatch_Dialogue" = "話者推測";
+"AIBatch_Dialogue" = "セリフ割り当て";
 "AIBatch_Ready" = "候補を確認してから確定してください。";
 "AIBatch_Saved" = "人物%d件、セリフの割り当て%d件を保存しました。";
 "AIBatch_CleanupFailed" = "結果は登録されましたが、下書きを削除できませんでした。再度確定せず、保存した下書きを破棄してください。";
@@ -4428,14 +4430,14 @@ Version 2.6.3
 "AIPeople_ExampleEvidence" = "ミナは答えた。";
 "AIPeople_VoiceOnlyException" = "既存人物は、名前が辞書の1人と一意に一致し、その人物の ID が voice_only_person_ids にある場合だけ推薦対象です。この一覧は有効な発話設定がない人物です。一覧がなければ既存人物は推薦対象外です。";
 "AIBatch_Phases" = "分析する内容";
-"AIBatch_PhasesBoth" = "人物抽出と話者割り当て";
+"AIBatch_PhasesBoth" = "人物抽出とセリフ割り当て";
 "AIBatch_PhasesPeople" = "人物抽出だけ";
-"AIBatch_PhasesDialogue" = "話者割り当てだけ";
+"AIBatch_PhasesDialogue" = "セリフ割り当てだけ";
 "AIBatch_ApplyCompleted" = "完了分を採用…";
 "AIBatch_StartRemaining" = "%dページ目から再開できます。";
 "AIBatch_UnfinishedReference" = "完了ページが未完了ページの仮人物を参照しています。採用する前に、その割り当てまたは統合を変更してください。";
 "AIBatch_OrdinaryAdopt" = "完了分を採用";
-"AIBatch_OrdinaryResume" = "一括分析を再開";
+"AIBatch_OrdinaryResume" = "AI推測を再開";
 "AIBatch_OrdinarySummary" = "概要";
 "AIBatch_CandidateActions" = "AI候補の操作";
 "AIBatch_PlanSend" = "送信する処理（%d件）：%@";
@@ -4455,8 +4457,8 @@ Version 2.6.3
 "AIBatch_DropUnfinishedSinglePhaseNotice" = "未完了の処理だけ取り消します。完了済みの結果と編集内容は残ります。";
 "AIBatch_ExistingVoices" = "登録済みの人物への声の候補";
 
-"AIBatch_DialogueOnlyNoCharacters" = "話者割り当てだけを行うには、「人物・声」で人物を追加するか、人物抽出を含む項目を選んでください。";
-"AIBatch_RuleRequired" = "話者を割り当てるにはセリフ検出ルールを設定してください。人物抽出だけなら実行できます。保存済みの結果はそのまま残ります。";
+"AIBatch_DialogueOnlyNoCharacters" = "セリフ割り当てだけを行うには、「人物・声」で人物を追加するか、人物抽出を含む項目を選んでください。";
+"AIBatch_RuleRequired" = "セリフ割り当てにはセリフ検出ルールの設定が必要です。人物抽出だけなら実行できます。保存済みの結果はそのまま残ります。";
 "AIBatch_ConfigureRule" = "セリフ検出ルールを設定…";
 "AIBatch_OpenLegacy" = "保存済みの単ページ結果を開く（%dページ・%@）…";
 
@@ -4494,3 +4496,116 @@ Version 2.6.3
 
 "AuthoredPreview_EditText" = "本文を編集";
 "AuthoredPreview_EditDialogue" = "人物・セリフ";
+
+"Dialogue_ChapterCapacityExceeded" = "このページで保存できるセリフの割り当ての上限に達しました。保存済みの割り当ては変更していません。";
+
+"Dialogue_AIReviewTitle" = "AI結果を確認…";
+"Dialogue_AIReviewCurrentPage" = "このページ";
+"Dialogue_AIReviewFirstPage" = "開始ページ";
+"Dialogue_AIReviewLastPage" = "終了ページ";
+"Dialogue_AIReviewPreview" = "次へ";
+"Dialogue_AIReviewInvalidRange" = "有効なページ範囲を入力してください。";
+"Dialogue_AIReviewEmpty" = "この範囲には未確定のAI結果がありません。";
+"Dialogue_AIReviewCounts" = "%d〜%dページ：人物%d人、セリフの割り当て%d件。";
+"Dialogue_AIReviewDecisionHelp" = "確定すると、上記の範囲のセリフについた「AIによる推測」マークが消えます。\n却下すると、上記の範囲で「AIによる推測」がついたセリフの人物割り当てが未設定に戻ります。";
+"Dialogue_AIReviewPersonDecisionHelp" = "AIが追加した人物は、確定するとマークが消えます。却下すると、残る割り当てで使われていない人物は削除されます。";
+"Dialogue_AIReviewAccept" = "確定";
+"Dialogue_AIReviewReject" = "却下";
+"Dialogue_AIReviewChanged" = "保存できませんでした。現在の結果を確認してから、もう一度お試しください。";
+"Dialogue_AIReviewBadge" = "AIによる推測";
+"Dialogue_AIReviewUnfinished" = "結果を見直す前に、進行中の推測を完了するか、「未完了の作業を破棄」を選んでください。反映済みの結果は残ります。";
+"Dialogue_AIReviewRetained" = "ほかの割り当てで使われている人物%d人は、却下しても残ります。";
+
+"AIPeople_PossibleAliases" = "alias_suggestions には、本文の引用がつながりを示す場合に限り、辞書に登録された人物IDと、本文で実際に使われた別名らしき表記を提案してください。evidence にはその表記を含む短い連続した文字列を本文から一字一句そのまま引用してください。単に似ている、一般的な役職名で呼ばれた、あるいは矛盾する描写があるだけなら提案しないでください。本文が明示的に結びつける特徴的な異名なら提案できます。複数の人物が妥当な場合は異なるIDを候補として別々に挙げ、確定とは扱わないでください。人物として独立に識別できるものは従来どおり people に含めてください。該当がなければ alias_suggestions は空配列としてください。";
+"AIAlias_Pair" = "「%@」は%@と同一人物？";
+"AIAlias_Evidence" = "%dページ: %@";
+"AIAlias_AmbiguousRegistered" = "この名前を使う登録済み人物が複数います。統合する前に人物一覧で確認してください。";
+"AIAlias_Uncertain" = "AIが同一人物の可能性を見つけました。引用を確認して判断してください。";
+"AIAlias_Edit" = "名前・別名の編集で確認";
+"AIAlias_ReviewMerge" = "統合内容を確認";
+"AIAlias_Dismiss" = "候補を取り下げる";
+"AIAlias_Section" = "同一人物かもしれない候補";
+
+"AIAlias_AmbiguousAI" = "AIはこの呼び名に対して複数の人物を候補に挙げています。断定せず、引用と他の候補を確認してください。";
+
+"AIBatch_ConsentTitleV2" = "AIによる推測を開始しますか？";
+"AIBatch_ConsentExtractPagesV2" = "人物抽出：%dページ分";
+"AIBatch_ConsentDialoguePagesV2" = "セリフ割り当て：%dページ分";
+"AIBatch_ConsentNothingV2" = "選んだページには送信する処理がありません。";
+"AIBatch_ConsentPrivacyV2" = "対象の本文・セリフ情報・人物辞書をAIに送信します。人物抽出では、許可した声の設定情報や組み込みアイコンの情報も送信します（画像は送りません）。AIに開示できない情報が含まれる場合は送信しないでください。利用枠を消費したり、料金がかかったりする場合があります。";
+
+"Dialogue_AIReviewEmptyNovel" = "この小説に未確定のAI結果はありません。";
+"Dialogue_AIReviewRangeTitle" = "AI結果を確認";
+"Dialogue_AIReviewPendingPagesHelp" = "未確定のAI結果があるページだけが対象になります。";
+"Dialogue_AIReviewPendingPages" = "未確定のAI結果があるページ";
+"Dialogue_AIReviewPendingSelection" = "確認するページ：%d / %dページ";
+"Dialogue_AIReviewAllPending" = "未確定の全ページを選択";
+
+"Dialogue_AIReviewStepBack" = "%@を1ページ戻す";
+"Dialogue_AIReviewStepForward" = "%@を1ページ進める";
+
+"AIBatch_ConsentSentPagesHeading" = "AI推測に使われるページ";
+
+"AIBatch_ConsentNoDialogueHeading" = "省略されるページ（割り当て対象のセリフがないページ）";
+"AIBatch_ConsentCompletedHeading" = "省略される処理（完了済み）";
+
+"AIBatch_LongRangeWarningHeading" = "ご注意";
+
+"AIBatch_PreparingConsent" = "対象ページを確認中…";
+
+"BugReport_AIDiagnosticsSwitch" = "AIリクエストの診断ログを添付する";
+"BugReport_AIDiagnosticsWarningTitle" = "AIリクエストの診断ログを添付しますか？";
+"BugReport_AIDiagnosticsWarning" = "保存された成功・失敗のログには、小説の本文などAIに送信した情報やAIからの返信が含まれる場合があります。別の小説や接続先のログも含まれます。開発者に開示できない情報がある場合は、OFFのままにしてください。";
+"BugReport_AIDiagnosticsAllow" = "添付する";
+"BugReport_AIDiagnosticsUnavailableTitle" = "AIの診断ログは添付されませんでした";
+"BugReport_AIDiagnosticsEmpty" = "この端末にAIの診断ログが保存されていません。ログを添付せずに、メールを作成し直せます。";
+"BugReport_AIDiagnosticsReadFailed" = "保存されたAIの診断ログを読み込めませんでした。ログを添付せずに、メールを作成し直せます。";
+
+"BugReport_AIDiagnosticsRecordingHelp" = "AIリクエストの診断ログを添付するには、端末にログが保存されている必要があります。本文や返信を記録するには、「設定」→「AIの接続設定」から接続先を選び、「AIの応答を端末に保存」をONにしてください。成功時の応答を保存するには「成功した応答も保存」もONにしてください。";
+"BugReport_AIDiagnosticsOldTitle" = "古いAIの診断ログを添付しますか？";
+"BugReport_AIDiagnosticsOldMessage" = "直近1週間のAIリクエストのログはありません。最新のログは%@です。それでも添付しますか？";
+
+"AIBatch_PrepareAudio" = "推測完了後に事前生成音声を作る";
+
+"AIBatch_SkipEarlierPeopleExtraction" = "人物抽出済みのページを省略";
+"AIBatch_CompletedPeopleRange" = "人物抽出済み：%@";
+"AIBatch_CompletedPeopleRangeSeparator" = "〜";
+"AIBatch_CompletedPeopleListSeparator" = "、";
+
+"AIBatch_CannotStart" = "AI推測を開始できませんでした";
+
+"AIBatch_ConsentCompletedPeopleHeading" = "省略される処理(AIによる人物推測を行った事があるページ)";
+"AIBatch_ResultCompleted" = "AIによる推測が終わりました";
+"AIBatch_ResultFailed" = "AIによる推測がエラーで停止しました";
+"AIBatch_ResultUsedPages" = "AI推測に使われたページ";
+"AIBatch_ResultElapsed" = "経過時間：%d分%02d秒";
+
+"AfterAI_AudioCounts" = "新規作成：%lld件、作成済み：%lld件、失敗：%lld件";
+"AfterAI_AudioPartial" = "事前生成音声を一部作成できませんでした";
+"AfterAI_AudioCached" = "対象の音声はすべて作成済みでした。";
+"AfterAI_AudioNoEligible" = "事前生成の対象になる音声はありませんでした。";
+"AfterAI_AudioNoWork" = "新しく作成する音声はありません";
+"AfterAI_AudioFinished" = "事前生成音声の作成が完了しました";
+"AfterAI_AudioStopped" = "事前生成音声の作成を停止しました";
+"AfterAI_AudioNoPage" = "今回セリフ割り当てを実行したページはありませんでした。";
+"AfterAI_AudioInactive" = "アプリが前面に表示されていませんでした。";
+"AfterAI_AudioNotStarted" = "事前生成音声の作成を開始できませんでした";
+"AfterAI_AudioBusy" = "別の音声を作成中です。";
+"AfterAI_AudioMissingBook" = "小説を開けませんでした。";
+"AfterAI_AudioPastEnd" = "現在の読み上げ位置（%lldページ目）が、今回セリフ割り当てをした最後のページ（%lldページ目）より後にあります。";
+"AfterAI_AudioUnavailable" = "音声エンジンが新しい生成を受け付けていません。";
+"AfterAI_AudioSuperseded" = "別の音声の作成に切り替わりました。";
+"AfterAI_AudioWorking" = "事前生成音声を作成中……";
+"AfterAI_AudioPageProgress" = "%lld/%lldページ目 %lld%%";
+"AfterAI_AudioOK" = "OK";
+
+"AIBatch_ResultNoAudioTarget" = "事前生成音声の対象になるセリフ割り当てがありませんでした。";
+"AfterAI_AudioMissingPages" = "読み込めなかったページ：%lld件";
+"AfterAI_AudioThroughPage" = "%lldページ目まで、対象の音声を作成しました。";
+"AfterAI_AudioFailed" = "事前生成音声を作成できませんでした";
+"AfterAI_AudioMissingVoiceModel" = "割り当てられた声の一部は、対応するVOICEVOX音声モデルが入っていないため作成できませんでした。";
+
+"AIBatch_ProgressDuration" = "%d分%02d秒";
+"AIBatch_ProgressElapsed" = "経過時間：%@";
+"AIBatch_ProgressHistoryTitle" = "完了した処理（新しい順）";
+"AIBatch_ProgressHistoryEntry" = "%dページ · %@ · %@";

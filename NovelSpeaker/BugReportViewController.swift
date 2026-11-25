@@ -39,10 +39,156 @@ struct BugReportViewInputData {
     var IsNeedAppLog = false
 }
 
+/// One table row keeps the toggle and its explanatory text together.
+final class BugReportAIDiagnosticsCell:Cell<Bool>,CellType {
+    let optionLabel=UILabel()
+    let recordingHelpLabel=UILabel()
+    let toggle=UISwitch()
+
+    override func setup() {
+        super.setup()
+        selectionStyle = .none
+        optionLabel.numberOfLines=0
+        optionLabel.font=UIFont.preferredFont(forTextStyle:.body)
+        optionLabel.adjustsFontForContentSizeCategory=true
+        optionLabel.isAccessibilityElement=false
+        recordingHelpLabel.numberOfLines=0
+        recordingHelpLabel.font=UIFont.preferredFont(forTextStyle:.footnote)
+        recordingHelpLabel.adjustsFontForContentSizeCategory=true
+        recordingHelpLabel.textColor = .label
+        recordingHelpLabel.text=NSLocalizedString("BugReport_AIDiagnosticsRecordingHelp",
+            value:"To attach AI diagnostic logs, there must be logs saved on this device. To record request text and replies, go to Settings → AI Connections, choose a connection, and turn on Save AI responses on this device. Successful responses have a separate recording option.",comment:"")
+        recordingHelpLabel.isAccessibilityElement=true
+        recordingHelpLabel.accessibilityIdentifier="BugReportAIDiagnosticsHelp"
+        toggle.accessibilityIdentifier="BugReportAIDiagnostics"
+        toggle.setContentHuggingPriority(.required,for:.horizontal)
+        toggle.setContentCompressionResistancePriority(.required,for:.horizontal)
+        toggle.addTarget(self,action:#selector(toggleChanged),for:.valueChanged)
+        let header=UIStackView(arrangedSubviews:[optionLabel,toggle])
+        header.alignment = .center
+        header.spacing=12
+        let fields=UIStackView(arrangedSubviews:[header,recordingHelpLabel])
+        fields.axis = .vertical
+        fields.spacing=8
+        fields.translatesAutoresizingMaskIntoConstraints=false
+        contentView.addSubview(fields)
+        let margins=contentView.layoutMarginsGuide
+        NSLayoutConstraint.activate([
+            fields.leadingAnchor.constraint(equalTo:margins.leadingAnchor),
+            fields.trailingAnchor.constraint(equalTo:margins.trailingAnchor),
+            fields.topAnchor.constraint(equalTo:contentView.topAnchor,constant:12),
+            fields.bottomAnchor.constraint(equalTo:contentView.bottomAnchor,constant:-12)
+        ])
+        accessibilityElements=[toggle,recordingHelpLabel]
+    }
+
+    override func update() {
+        optionLabel.text=row.title
+        optionLabel.textColor=row.isDisabled ? .secondaryLabel : .label
+        toggle.accessibilityLabel=row.title
+        toggle.isOn=row.value ?? false
+        toggle.isEnabled = !row.isDisabled
+    }
+
+    @objc private func toggleChanged() {row.value=toggle.isOn}
+}
+
+final class BugReportAIDiagnosticsRow:Row<BugReportAIDiagnosticsCell>,RowType {}
+
 class BugReportViewController: FormViewController, MFMailComposeViewControllerDelegate, MultipleNovelIDSelectorDelegate {
     var additionalHintString:String? = nil
     
     static var value = BugReportViewInputData();
+    // Consent belongs to this report screen, never to the retained form
+    // input, device preferences, or the AI recording settings.
+    private var includeAIDiagnostics = false
+
+    enum AIDiagnosticLogAvailability:Equatable {
+        case none, recent, outdated(Date)
+
+        init(_ logs:[AIResponseLog],now:Date=Date(),calendar:Calendar = .autoupdatingCurrent) {
+            guard let latest=logs.map(\.date).max() else {self = .none;return}
+            let cutoff=calendar.date(byAdding:.day,value:-7,to:now) ?? now.addingTimeInterval(-7*24*60*60)
+            self=latest<cutoff ? .outdated(latest) : .recent
+        }
+    }
+
+    private func refreshAIDiagnosticAttachmentAvailability()->AIDiagnosticLogAvailability {
+        let availability=AIDiagnosticLogAvailability((try? AIResponseLogStore.shared.load()) ?? [])
+        setAIDiagnosticAttachmentAvailability(availability)
+        return availability
+    }
+
+    func setAIDiagnosticAttachmentAvailability(_ availability:AIDiagnosticLogAvailability) {
+        guard let row=form.rowBy(tag:"BugReportAIDiagnostics") as? BugReportAIDiagnosticsRow else{return}
+        if availability == .none {resetAIDiagnosticAttachment()}
+        row.disabled=availability == .none ? true : false
+        row.evaluateDisabled()
+        row.updateCell()
+    }
+
+    private func acceptAIDiagnosticAttachment(_ row:BugReportAIDiagnosticsRow) {
+        includeAIDiagnostics=true
+        row.value=true
+        row.updateCell()
+    }
+
+    private func confirmAIDiagnosticAttachment(_ row:BugReportAIDiagnosticsRow) {
+        guard row.value == true else {includeAIDiagnostics=false;return}
+        guard !includeAIDiagnostics else{return}
+        row.value=false
+        row.updateCell()
+        guard presentedViewController==nil,refreshAIDiagnosticAttachmentAvailability() != .none else{return}
+        let alert=UIAlertController(
+            title:NSLocalizedString("BugReport_AIDiagnosticsWarningTitle",value:"Attach AI diagnostic logs?",comment:""),
+            message:NSLocalizedString("BugReport_AIDiagnosticsWarning",value:"Saved logs of successful and failed requests may contain novel text, data sent to the AI, and its replies. Logs may include other novels and connections. Leave this off if you cannot share that information with the developer.",comment:""),
+            preferredStyle:.alert)
+        alert.addAction(UIAlertAction(title:NSLocalizedString("Cancel_button",comment:"Cancel"),style:.cancel))
+        alert.addAction(UIAlertAction(title:NSLocalizedString("BugReport_AIDiagnosticsAllow",value:"Attach logs",comment:""),style:.default){[weak self,weak row,weak alert] _ in
+            guard let self,let row else{return}
+            switch self.refreshAIDiagnosticAttachmentAvailability() {
+            case .none:
+                return
+            case .recent:
+                self.acceptAIDiagnosticAttachment(row)
+            case .outdated(let latest):
+                let show={[weak self,weak row] in
+                    guard let self,let row else{return}
+                    self.confirmOutdatedAIDiagnosticAttachment(row,latest:latest)
+                }
+                if let alert,alert.presentingViewController != nil {
+                    alert.dismiss(animated:true,completion:show)
+                } else {show()}
+            }
+        })
+        present(alert,animated:true)
+    }
+
+    private func confirmOutdatedAIDiagnosticAttachment(_ row:BugReportAIDiagnosticsRow,latest:Date) {
+        let formatter=DateFormatter()
+        if let language=Bundle.main.preferredLocalizations.first {formatter.locale=Locale(identifier:language)}
+        formatter.dateStyle = .long
+        let message=String(format:NSLocalizedString("BugReport_AIDiagnosticsOldMessage",
+            value:"No AI request logs were saved in the past week. The latest log is from %@. Attach the older logs anyway?",comment:""),
+            formatter.string(from:latest))
+        let alert=UIAlertController(
+            title:NSLocalizedString("BugReport_AIDiagnosticsOldTitle",value:"Attach older AI logs?",comment:""),
+            message:message,preferredStyle:.alert)
+        alert.addAction(UIAlertAction(title:NSLocalizedString("Cancel_button",comment:"Cancel"),style:.cancel))
+        alert.addAction(UIAlertAction(title:NSLocalizedString("BugReport_AIDiagnosticsAllow",value:"Attach logs",comment:""),style:.default){[weak self,weak row] _ in
+            guard let self,let row,self.refreshAIDiagnosticAttachmentAvailability() != .none else{return}
+            self.acceptAIDiagnosticAttachment(row)
+        })
+        present(alert,animated:true)
+    }
+
+    private func resetAIDiagnosticAttachment() {
+        includeAIDiagnostics=false
+        if let row=form.rowBy(tag:"BugReportAIDiagnostics") as? BugReportAIDiagnosticsRow {
+            row.value=false
+            row.updateCell()
+        }
+    }
 
     private func createStringSelectorRow(tag: String? = nil, title: String, selectorTitle: String, options: [String], value: String, onChange: @escaping (RowOf<String>) -> Void) -> BaseRow {
         #if targetEnvironment(macCatalyst)
@@ -110,6 +256,7 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
     
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        _ = refreshAIDiagnosticAttachmentAvailability()
         CheckAndDisplayPrivacyPolicy()
     }
     
@@ -135,7 +282,6 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
     
     override func viewDidLoad() {
         super.viewDidLoad()
-        let isUserSupportDisabled = false
         checkCanSendEmailWithMFMailComposeViewController()
         BehaviorLogger.AddLog(description: "BugReportViewController viewDidLoad", data: [:])
 
@@ -146,7 +292,12 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
             BugReportViewController.value.TimeOfOccurence = Date.init(timeIntervalSinceNow: 0) // 今
         }
 
-        // Do any additional setup after loading the view.
+        configureReportForm()
+        checkSupportNotices()
+    }
+
+    func configureReportForm() {
+        let isUserSupportDisabled = false
         form
             +++ Section({ (section) in
                 section.tag = "Section_BugReportDisabled"
@@ -193,6 +344,7 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
                             newFeatureSection?.hidden = true
                             newFeatureSection?.evaluateHidden()
                         }else if value == NSLocalizedString("BugReportViewController_TypeSelect_NewFeature", comment: "新機能等のご提案") {
+                            self.resetAIDiagnosticAttachment()
                             let bugReportSection = self.form.sectionBy(tag: "Section_BugReport")
                             let newFeatureSection = self.form.sectionBy(tag: "Section_NewFeature")
                             bugReportSection?.hidden = true
@@ -407,6 +559,14 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
                         BugReportViewController.value.IsNeedAppLog = isEnable
                     }
                 })
+            <<< BugReportAIDiagnosticsRow("BugReportAIDiagnostics") {
+                $0.title=NSLocalizedString("BugReport_AIDiagnosticsSwitch",value:"Attach AI diagnostic logs",comment:"")
+                $0.value=false
+                $0.disabled=true
+            }.onChange({[weak self] row in
+                guard let row=row as? BugReportAIDiagnosticsRow else{return}
+                self?.confirmAIDiagnosticAttachment(row)
+            })
             <<< createStringSelectorRow(
                 title: NSLocalizedString("BugReportViewController_IsNeedResponse", comment: "報告への返事"),
                 selectorTitle: NSLocalizedString("BugReportViewController_IsNeedResponse", comment: "報告への返事"),
@@ -476,7 +636,9 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
                     }
                 }
             })
+    }
 
+    private func checkSupportNotices() {
         if let url = URL(string: "https://limura.github.io/NovelSpeaker/ImportantInformation.txt") {
             NiftyUtility.cashedHTTPGet(url: url, delay: 60*60,
                 successAction: { (data, encoding) in
@@ -634,15 +796,34 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
 
     }
 
-    @discardableResult
     /// The ordinary report attachment includes debug metadata, but never reads
     /// the separate opt-in response store.
     static func applicationLogAttachmentData() -> Data? {
         AppInformationLogger.LoadLogString(isIncludeDebugLog: true).data(using: .utf8)
     }
+
+    static func aiDiagnosticAttachmentData(enabled:Bool,load:()throws->[AIResponseLog])throws->Data? {
+        guard enabled else{return nil}
+        let records=try load()
+        guard !records.isEmpty else{return nil}
+        return try JSONEncoder().encode(records)
+    }
+
+    @discardableResult
     func sendBugReportMail(log:String?, description:String, procedure:String, date:Date, needResponse:String, targetNovelSet:Set<NovelTitle2ID>, isNeedBackupFile:Bool, isAppendTargetNovelStoryText:Bool, isNeedAppLog:Bool, completion:(() -> Void)? = nil) -> Bool {
         if !MFMailComposeViewController.canSendMail() {
             return false;
+        }
+        let aiDiagnosticAttachment:Data?
+        do {
+            aiDiagnosticAttachment=try Self.aiDiagnosticAttachmentData(enabled:includeAIDiagnostics){try AIResponseLogStore.shared.load()}
+        } catch {
+            showAIDiagnosticAttachmentUnavailable(empty:false)
+            return false
+        }
+        if includeAIDiagnostics && aiDiagnosticAttachment==nil {
+            showAIDiagnosticAttachmentUnavailable(empty:true)
+            return false
         }
         var appVersionString = "*"
         if let infoDictionary = Bundle.main.infoDictionary, let bundleVersion = infoDictionary["CFBundleVersion"] as? String, let shortVersion = infoDictionary["CFBundleShortVersionString"] as? String {
@@ -699,6 +880,9 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
         if isNeedAppLog, let log = Self.applicationLogAttachmentData() {
             picker.addAttachmentData(log, mimeType: "text/plain", fileName: "application_log.txt")
         }
+        if let aiDiagnosticAttachment {
+            picker.addAttachmentData(aiDiagnosticAttachment,mimeType:"application/json",fileName:"ai_diagnostic_logs.json")
+        }
         if isNeedBackupFile == true {
             DispatchQueue.main.async {
                 let labelTag = 100
@@ -749,8 +933,22 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
         }
         return true;
     }
+    private func showAIDiagnosticAttachmentUnavailable(empty:Bool) {
+        resetAIDiagnosticAttachment()
+        let title=NSLocalizedString("BugReport_AIDiagnosticsUnavailableTitle",value:"AI logs were not attached",comment:"")
+        let message=empty
+            ? NSLocalizedString("BugReport_AIDiagnosticsEmpty",value:"No AI diagnostic logs have been saved on this device. You can create the email again without them.",comment:"")
+            : NSLocalizedString("BugReport_AIDiagnosticsReadFailed",value:"Saved AI diagnostic logs could not be read. You can create the email again without them.",comment:"")
+        let alert=UIAlertController(title:title,message:message,preferredStyle:.alert)
+        alert.addAction(UIAlertAction(title:NSLocalizedString("OK_button",comment:"OK"),style:.default))
+        if let presentedViewController {
+            presentedViewController.dismiss(animated:true){[weak self] in self?.present(alert,animated:true)}
+        }else{present(alert,animated:true)}
+    }
+
     // MFMailComposeViewController でmailアプリ終了時に呼び出されるのでこのタイミングで viewController を取り戻します
     func mailComposeController(_ controller: MFMailComposeViewController, didFinishWith result: MFMailComposeResult, error: Error?) {
+        resetAIDiagnosticAttachment()
         dismiss(animated: true, completion: nil)
     }
     

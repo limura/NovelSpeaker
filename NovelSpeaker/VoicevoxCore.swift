@@ -1368,7 +1368,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     /// (以前はここが見えておらず、合成のちょうど半分が二度手間になっていた)。
     nonisolated func synthesizeForBackgroundFill(text: String, styleId: UInt32, voiceIdentifier: String? = nil,
                                                  novelID: String, chapterNumber: Int,
-                                                 isPermanent: Bool, session: VoicevoxSynthesisSession? = nil, blockIndex: Int? = nil) async throws {
+                                                 isPermanent: Bool, session: VoicevoxSynthesisSession? = nil, blockIndex: Int? = nil, requiresDiskCommit:Bool=false) async throws {
         let session = session ?? newSynthesisSession()
         try scheduler.checkSession(session)
         let key = Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
@@ -1380,7 +1380,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         _ = try await scheduler.resultForBackgroundFill(
             request: request,
             destination: VoicevoxSynthesisScheduler.FillDestination(
-                novelID: novelID, chapterNumber: chapterNumber, isPermanent: isPermanent))
+                novelID: novelID, chapterNumber: chapterNumber, isPermanent: isPermanent), requiresCommit:requiresDiskCommit)
     }
 
     /// 待機中の先行合成を全て破棄する。
@@ -1475,7 +1475,7 @@ final class VoicevoxCore {
 
     func synthesizeForBackgroundFill(text: String, styleId: UInt32, voiceIdentifier: String? = nil,
                                      novelID: String, chapterNumber: Int,
-                                     isPermanent: Bool, session: VoicevoxSynthesisSession? = nil, blockIndex: Int? = nil) async throws {
+                                     isPermanent: Bool, session: VoicevoxSynthesisSession? = nil, blockIndex: Int? = nil, requiresDiskCommit:Bool=false) async throws {
         throw VoicevoxCoreError.notSetUp
     }
 

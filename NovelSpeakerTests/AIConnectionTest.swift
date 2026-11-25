@@ -105,6 +105,33 @@ import XCTest
         }
         _ = try await connection.complete(id,prompt:.init(system:"synthetic",user:"{}",outputBudget:12345))
     }
+    func testStreamingServerFailureReportsOnlyItsOwnSavedDiagnostic()async throws {
+        try await connection.connect(id);try await connection.loadModels(id)
+        var row=try store.record(id);row.selectModel("model-a");try store.update(row)
+        let dir=FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {try? FileManager.default.removeItem(at:dir)}
+        let log=AIResponseLogStore(file:dir.appendingPathComponent("records.json"),responseRecording:{_ in false})
+        let unrelated=try XCTUnwrap(log.record(model:"model-a",reason:"unrelated",response:"",connectionID:id.uuidString))
+        http.answer={_ in(Data("data: {\"type\":\"error\"}\n\n".utf8),200)}
+        var recordedIDs:[String]=[]
+        do {
+            _ = try await connection.complete(id,prompt:.init(system:"synthetic",user:"{}",outputBudget:512),
+                                              onDiagnostic:{recordedIDs.append($0)},diagnostics:log)
+            XCTFail("Expected server stream error")
+        } catch {
+            XCTAssertEqual(error as? AIConnectionError,.sse_server_error)
+        }
+        let exact=try XCTUnwrap(recordedIDs.first)
+        XCTAssertEqual(recordedIDs.count,1)
+        XCTAssertNotEqual(exact,unrelated)
+        let records=try log.load()
+        XCTAssertEqual(records.count,2)
+        let failure=AIAnalysisFailure.make(AIAnalysisFailureContext(underlying:AIConnectionError.sse_server_error,
+                                                                   diagnosticLogID:exact),
+                                           mode:.dialogue,connectionID:id.uuidString)
+        XCTAssertEqual(failure.savedLog(in:records)?.reason,"sse_server_error")
+    }
+
     func testExpiredCredentialsRefreshWithIssuedID()async throws {
         try await connection.connect(id);var t=try XCTUnwrap(store.tokens(id));t.expiry=Date.distantPast;try store.saveTokens(t,id:id)
         http.requests=[];try await connection.loadModels(id)

@@ -177,7 +177,8 @@ struct AIChatGPTDiscovery {
             };throw error
         }
     }
-    func complete(_ id:UUID,prompt:AIAnalysisPrompt,timeout:TimeInterval?=nil)async throws->String {
+    func complete(_ id:UUID,prompt:AIAnalysisPrompt,timeout:TimeInterval?=nil,
+                  onDiagnostic:((String)->Void)?=nil, diagnostics:AIResponseLogStore?=nil)async throws->String {
         let ticket=try start(id);defer{finish(ticket)}
         let row=try store.record(id)
         guard row.provider == .chatGPT,!row.modelID.isEmpty,let model=row.models.first(where:{$0.id==row.modelID}) else{throw AIAnalysisError.noModel}
@@ -192,28 +193,36 @@ struct AIChatGPTDiscovery {
         request.httpMethod="POST";request.setValue("Bearer "+tokens.access,forHTTPHeaderField:"Authorization")
         request.setValue("application/json",forHTTPHeaderField:"Content-Type");request.setValue("text/event-stream",forHTTPHeaderField:"Accept")
         request.httpBody=try JSONSerialization.data(withJSONObject:body)
-        let previousLogAttempts=AIResponseLogStore.shared.recordAttempts(connectionID:row.id.uuidString)
+        let logStore=diagnostics ?? AIResponseLogStore.shared
+        var attemptedDiagnostic=false
+        // Track only this request, not the most recent log of a connection.
+        func record(_ reason:String,_ response:String,sourceHash:String="",details:[String:String]?=nil) {
+            attemptedDiagnostic=true
+            if let id=logStore.record(model:row.modelID,reason:reason,response:response,sourceHash:sourceHash,connectionID:row.id.uuidString,details:details) {
+                onDiagnostic?(id)
+            }
+        }
         var receivedResponse="",receivedBytes=0
         do {
         let (data,status)=try await http.send(request);receivedBytes=data.count;receivedResponse=(200..<300).contains(status) ? "" : AIResponseLogStore.visibleReply(data);try check(ticket)
         try AICompatibleConnection.checkHTTP(data,status:status)
         var stream=AISSEBytes()
         do{for byte in data{try stream.push(byte)}}catch {
-            AIResponseLogStore.shared.record(model:row.modelID,reason:stream.failureCode ?? AISafeError.code(error),response:stream.outputText,sourceHash:AIAnalysisSnapshot.digest(prompt.user),connectionID:row.id.uuidString)
+            record(stream.failureCode ?? AISafeError.code(error),stream.outputText,sourceHash:AIAnalysisSnapshot.digest(prompt.user))
             if ["context_length_exceeded","context_window_exceeded"].contains(stream.failureCode ?? ""){throw AIAnalysisError.contextLimit}
             if stream.failureCode=="max_output_tokens"{throw AIAnalysisError.outputLimit}
             throw error
         }
         let text:String
         do {text=try stream.finish()}catch {
-            AIResponseLogStore.shared.record(model:row.modelID,reason:stream.refusalText.isEmpty ? AISafeError.code(error) : "refusal",response:stream.refusalText.isEmpty ? stream.outputText : stream.refusalText,sourceHash:AIAnalysisSnapshot.digest(prompt.user),connectionID:row.id.uuidString)
+            record(stream.refusalText.isEmpty ? AISafeError.code(error) : "refusal",stream.refusalText.isEmpty ? stream.outputText : stream.refusalText,sourceHash:AIAnalysisSnapshot.digest(prompt.user))
             if !stream.refusalText.isEmpty{throw AIAnalysisError.refusal};throw error
         }
         receivedResponse=text
         guard stream.model==row.modelID else{throw AIAnalysisError.modelMismatch};guard try store.record(id).analysisIdentity==row.analysisIdentity else{throw AIAnalysisError.stale};return text
         } catch {
-            if !(error is CancellationError), AIResponseLogStore.shared.recordAttempts(connectionID:row.id.uuidString)==previousLogAttempts {
-                AIResponseLogStore.shared.record(model:row.modelID,reason:AIResponseLogStore.failureReason(error),response:receivedResponse,connectionID:row.id.uuidString,details:["receivedBytes":String(receivedBytes)])
+            if !(error is CancellationError), !attemptedDiagnostic {
+                record(AIResponseLogStore.failureReason(error),receivedResponse,details:["receivedBytes":String(receivedBytes)])
             }
             throw error
         }
@@ -236,6 +245,8 @@ struct AIChatGPTDiscovery {
         if let error=error as? AIPCCError{return error.localizedDescription}
         if let error=error as? URLError,error.code == .timedOut{return NSLocalizedString("IrodoriL10n_Communication_with_AI_timed_out_Check_the_connection_s_wait_time_and", value: "Communication with AI timed out. Check the connection's wait time and network status.", comment: "Irodori and AI interface")}
         if let error=error as? CharacterAliasError{return error.localizedDescription}
+        if let storage = error as? FixedChapterDialogueAssignments.Failure,
+           case .capacityExceeded = storage {return storage.localizedDescription}
         if error is CancellationError{return NSLocalizedString("IrodoriL10n_Connection_operation_cancelled", value: "Connection operation cancelled.", comment: "Irodori and AI interface")}
         switch error as? AIConnectionError {
         case .sse_server_incomplete,.sse_missing_completed,.incomplete_stream:return NSLocalizedString("IrodoriL10n_The_AI_stream_did_not_complete_Unprocessed_dialogue_was_not_applied", value: "The AI stream did not complete. Unprocessed dialogue was not applied as unknown speakers. Review the received response in the AI validation failure log.", comment: "Irodori and AI interface")
