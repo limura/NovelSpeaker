@@ -14,10 +14,6 @@ struct IrodoriSettingsView: View {
     private func reloadSleepSetting() {
         avoidSleep = RealmUtil.RealmBlock { RealmGlobalState.GetInstanceWith(realm: $0)?.isNeedDisableIdleTimerWhenSpeechTime ?? false }
     }
-    private static func license(_ name: String) -> String {
-        guard let url = Bundle.main.url(forResource: name, withExtension: "txt") else { return NSLocalizedString("IrodoriL10n_License_file_not_found", value: "License file not found.", comment: "Irodori and AI interface") }
-        return (try? String(contentsOf: url)) ?? ""
-    }
     var body: some View {
         Form {
             Section { Text("IrodoriUI_Introduction") }
@@ -53,14 +49,6 @@ struct IrodoriSettingsView: View {
             Section("PreGeneratedAudio_Title") {
                 TabSafeNavigationLink(LocalizedStringKey("PreGeneratedAudio_Settings")) { PreGeneratedAudioSettingsScreen().navigationTitle("PreGeneratedAudio_Settings") }
                 Text("PreGeneratedAudio_Scope").font(.caption)
-            }
-            Section("IrodoriSettings_Licenses") {
-                Text("IrodoriSettings_ModelLicense").font(.caption)
-                ForEach(["speech.cpp", "ggml"], id: \.self) { name in
-                    TabSafeNavigationLink(name + " " + NSLocalizedString("IrodoriSettings_License", comment: "ライセンス")) {
-                        ScrollView { Text(Self.license(name)).padding() }
-                    }
-                }
             }
         }
         .navigationTitle("IrodoriSettings_Entry")

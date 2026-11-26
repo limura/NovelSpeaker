@@ -389,7 +389,7 @@
         <!--クレジット-->
         <scene sceneID="g6V-SU-Uql">
             <objects>
-                <viewController id="NmR-c8-ccH" sceneMemberID="viewController">
+                <viewController id="NmR-c8-ccH" customClass="CreditPageViewController" customModule="NovelSpeaker" customModuleProvider="target" sceneMemberID="viewController">
                     <view key="view" contentMode="scaleToFill" id="HG2-YY-ylY">
                         <rect key="frame" x="0.0" y="0.0" width="320" height="568"/>
                         <autoresizingMask key="autoresizingMask" flexibleMaxX="YES" flexibleMaxY="YES"/>
@@ -407,6 +407,8 @@ SHARED BY: MOHAMED IBRAHIM 04-05-2008 (http://www.clker.com/profile-9.html)
 
 
 
+
+[[IRODORI_CREDITS]]
 
 ------- SZTextView -------
 Copyright (c) 2013 glaszig &lt;glaszig@gmail.com&gt;
@@ -1491,6 +1493,9 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
                         </constraints>
                     </view>
                     <navigationItem key="navigationItem" title="クレジット" id="dcE-Gm-Rdn"/>
+                    <connections>
+                        <outlet property="creditsTextView" destination="em1-qg-D62" id="iRD-Cr-001"/>
+                    </connections>
                 </viewController>
                 <placeholder placeholderIdentifier="IBFirstResponder" id="bLn-TN-oKG" userLabel="First Responder" sceneMemberID="firstResponder"/>
             </objects>

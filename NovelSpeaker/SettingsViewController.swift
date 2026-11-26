@@ -14,6 +14,35 @@ import UniformTypeIdentifiers
 import AVFAudio
 import SwiftUI
 
+final class CreditPageViewController: UIViewController {
+    @IBOutlet private weak var creditsTextView: UITextView!
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        let originalCredits = creditsTextView.text ?? ""
+        let models = NSLocalizedString("Credits_IrodoriModelTerms", comment: "Model license instructions on the rights screen")
+        let speechCredits = [
+            NSLocalizedString("Credits_IrodoriHeading", comment: "Irodori-TTS credits heading"),
+            "Irodori-TTS (Aratako)\nhttps://github.com/Aratako/Irodori-TTS",
+            "speech.cpp\nhttps://github.com/nyosegawa/speech.cpp",
+            "ggml\nhttps://github.com/ggml-org/ggml",
+            models
+        ]
+        let licenseTexts = ["speech.cpp", "ggml"].compactMap { name -> String? in
+            guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
+                  let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else { return nil }
+            return "------- \(name) -------\n" + text
+        }
+        let irodoriCredits = (speechCredits + licenseTexts).joined(separator: "\n\n")
+        let insertionPoint = "[[IRODORI_CREDITS]]"
+        creditsTextView.text = originalCredits.contains(insertionPoint)
+            ? originalCredits.replacingOccurrences(of: insertionPoint, with: irodoriCredits)
+            : originalCredits + "\n\n" + irodoriCredits
+        creditsTextView.dataDetectorTypes = .link
+        creditsTextView.accessibilityIdentifier = "RightsNotationText"
+    }
+}
+
 class SettingsViewController: FormViewController, MFMailComposeViewControllerDelegate, RealmObserverResetDelegate, AppInformationAliveDelegate, UIDocumentBrowserViewControllerDelegate, UIDocumentPickerDelegate {
     #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
     private func showAuthoredPreviewResult(_ message: String) {

@@ -2865,11 +2865,10 @@ First release.
 
 "IrodoriSettings_LegacyHelp" = "This switch applies only to legacy voices without an individual fallback choice, not registered voices. Fallback tries the default setting once, then a system voice.";
 
-"IrodoriSettings_Licenses" = "Terms and licenses";
+"Credits_IrodoriHeading" = "------- Speech synthesis with Irodori-TTS -------";
+"Credits_IrodoriModelTerms" = "For each model’s terms, see the model download screen and the model publisher.";
 
-"IrodoriSettings_ModelLicense" = "Review model terms on the download screen and at the distributor. Irodori-TTS runs on-device through speech.cpp.";
 
-"IrodoriSettings_License" = "license";
 
 
 "IrodoriSettings_Imported" = "Main model imported. Audition a voice in Speech settings.";

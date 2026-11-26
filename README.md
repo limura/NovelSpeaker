@@ -29,4 +29,4 @@ iOS 16以降かつApple GPU Family 7以降（A14・M1以降）が必要です。
   bash scripts/prepare_speechcpp_vendor.sh /path/to/SpeechCppIOSLab
   ```
 
-- speech.cppとggmlのライセンスは「設定」→「Irodori-TTSの設定」で確認できます。モデルの利用条件はモデルの取得画面と配布元を参照してください。
+- speech.cppとggmlのライセンスは「設定」→「権利表記」で確認できます。モデルの利用条件はモデルの取得画面と配布元を参照してください。

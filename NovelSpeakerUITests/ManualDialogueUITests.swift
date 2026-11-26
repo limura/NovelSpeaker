@@ -3824,9 +3824,24 @@ final class TabSafeProductNavigationUITests:XCTestCase {
         let audio=app.buttons["事前生成音声の管理"].firstMatch
         for _ in 0..<8 {if audio.isHittable {break};app.swipeUp()}
         XCTAssertTrue(audio.isHittable);audio.tap();checkTabs(app);back(app)
-        let license=app.buttons["speech.cpp ライセンス"].firstMatch
-        for _ in 0..<8 {if license.isHittable {break};app.swipeUp()}
-        XCTAssertTrue(license.isHittable);license.tap();checkTabs(app);back(app);license.tap();checkTabs(app)
+        XCTAssertFalse(app.buttons["speech.cpp ライセンス"].exists)
+    }
+
+    func testRightsNotationIncludesIrodoriAndBundledRuntimeLicenses() {
+        let app = launch()
+        app.buttons["設定"].firstMatch.tap()
+        let rights = app.staticTexts["権利表記"].firstMatch
+        for _ in 0..<25 {if rights.isHittable {break};app.swipeUp()}
+        XCTAssertTrue(rights.isHittable)
+        rights.tap()
+        let text = app.textViews["RightsNotationText"]
+        XCTAssertTrue(text.waitForExistence(timeout: 8))
+        let contents = text.value as? String ?? ""
+        XCTAssertTrue(contents.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("------ NovelSpeaker アイコン ------"))
+        XCTAssertFalse(contents.contains("[[IRODORI_CREDITS]]"))
+        for expected in ["Irodori-TTS (Aratako)", "https://github.com/nyosegawa/speech.cpp", "------- ggml -------", "The ggml authors", "NovelSpeaker アイコン"] {
+            XCTAssertTrue(contents.contains(expected), expected)
+        }
     }
 }
 

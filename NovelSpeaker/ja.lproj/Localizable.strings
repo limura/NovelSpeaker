@@ -2906,11 +2906,10 @@ Version 2.6.3
 
 "IrodoriSettings_LegacyHelp" = "このスイッチは個別の代替音声を指定していない旧形式の声だけに適用されます。登録済みの声には適用されません。代替は標準の発話設定を一度試し、使えなければシステム音声を使います。";
 
-"IrodoriSettings_Licenses" = "利用条件・ライセンス";
+"Credits_IrodoriHeading" = "------- Irodori-TTSによる音声合成 -------";
+"Credits_IrodoriModelTerms" = "モデルごとの利用条件はモデルの取得画面と配布元で確認してください。";
 
-"IrodoriSettings_ModelLicense" = "モデルの利用条件は取得画面と配布元で確認してください。Irodori-TTSはspeech.cppを通じて端末内で動作します。";
 
-"IrodoriSettings_License" = "ライセンス";
 
 
 "IrodoriSettings_Imported" = "主モデルを取り込みました。発話設定で声を試聴してください。";
