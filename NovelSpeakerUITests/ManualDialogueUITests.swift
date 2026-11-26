@@ -3276,6 +3276,20 @@ extension IrodoriRemoteCatalogUITests {
 }
 
 extension IrodoriRemoteCatalogUITests {
+    func testCatalogBatchFailureShowsOKAndKeepsRetry() {
+        let app = open(settings: true, missing: true)
+        app.buttons["IrodoriCatalogBatchSelect"].tap()
+        app.buttons["未追加を全選択"].tap()
+        app.buttons["IrodoriCatalogBatchImport"].tap()
+        let confirm = app.alerts["選択した声を取得しますか？"]
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.buttons["取得する"].tap()
+        let result = app.alerts["取得できた声はありません"]
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
+        XCTAssertEqual(result.buttons.count, 1)
+        result.buttons["OK"].tap()
+        XCTAssertTrue(app.buttons["IrodoriCatalogBatchRetry"].waitForExistence(timeout: 5))
+    }
     func testCompactCatalogTrailingActionsDetailsAndBatchCancel() {
         let app=open(settings:true,missing:true),id="missing-voice"
         let preview=app.buttons["IrodoriCatalogPreview-"+id],get=app.buttons["IrodoriCatalogImport-"+id],details=app.buttons["IrodoriCatalogDetails-"+id]

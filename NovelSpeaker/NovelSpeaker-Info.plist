@@ -170,8 +170,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
-	<key>IrodoriDevelopmentCatalogURL</key>
-	<string>http://172.21.139.109:8877/catalog.json</string>
+	<key>IrodoriVoiceCatalogURL</key>
+	<string>https://limura.github.io/NovelSpeaker-VoiceCatalog/catalog.json</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>

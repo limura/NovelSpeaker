@@ -64,9 +64,9 @@ enum IrodoriCatalogError: LocalizedError {
 }
 
 struct IrodoriRemoteCatalogEntry: Identifiable, Sendable {
-    let id: String, name: String, description: String, emoji: String
+    let id: String, name: String, description: String
     let attributes: [String: String], provenance: String, terms: String, termsStatus: String, hasLicense: Bool
-    let image: String?, referenceWav: String, referenceBytes: Int, referenceSHA256: String
+    let referenceWav: String, referenceBytes: Int, referenceSHA256: String
     let archive: String, archiveBytes: Int, archiveSHA256: String, internalVoiceID: String
     let voiceSHA256: String, compatibilityPath: String, rawJSON: String
     /// Matches the registered-voice list's Swift String comparison (not localizedStandardCompare).
@@ -116,11 +116,10 @@ struct IrodoriRemoteCatalogEntry: Identifiable, Sendable {
         guard status == (archive["rightsStatus"] as? String) else { throw IrodoriCatalogError.invalid }
         let description = raw["description"] as? String ?? ""
         guard description.utf8.count <= 4096 else { throw IrodoriCatalogError.invalid }
-        let emoji = (raw["simpleIcon"] as? [String:Any])?["value"] as? String ?? ""
-        return .init(id:id,name:name,description:description,emoji:String(emoji.prefix(8)),attributes:attrs,
+        return .init(id:id,name:name,description:description,attributes:attrs,
             provenance:String(data:try JSONSerialization.data(withJSONObject:prov,options:[.sortedKeys]),encoding:.utf8)!,
             terms:String(data:try JSONSerialization.data(withJSONObject:terms,options:[.sortedKeys]),encoding:.utf8)!,termsStatus:status,hasLicense:((terms["license"] as? String)?.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty == false),
-            image:image,referenceWav:try path(raw,"referenceWav"),referenceBytes:try positive(audio,"bytes",max:16*1024*1024),referenceSHA256:try hash(audio,"sha256"),
+            referenceWav:try path(raw,"referenceWav"),referenceBytes:try positive(audio,"bytes",max:16*1024*1024),referenceSHA256:try hash(audio,"sha256"),
             archive:try path(archive,"url"),archiveBytes:try positive(archive,"bytes",max:32*1024*1024),archiveSHA256:try hash(archive,"sha256"),internalVoiceID:internalID,
             voiceSHA256:try hash(engine,"sha256"),compatibilityPath:try path(engine,"compatibility"),rawJSON:String(data:json,encoding:.utf8)!)
     }
@@ -130,11 +129,13 @@ struct IrodoriRemoteCatalogEntry: Identifiable, Sendable {
 }
 
 struct IrodoriRemoteCatalog: Sendable {
+    static let maximumEntries = 1_000
+    static let maximumManifestBytes = 4 * 1024 * 1024
     let entries: [IrodoriRemoteCatalogEntry]
     static func parse(_ data: Data, configuration: IrodoriRemoteCatalogConfiguration) throws -> Self {
-        guard data.count <= 1024*1024, let raw = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+        guard data.count <= maximumManifestBytes, let raw = try JSONSerialization.jsonObject(with:data) as? [String:Any],
               let version = raw["schemaVersion"] as? NSNumber, CFGetTypeID(version) != CFBooleanGetTypeID(), version.intValue == 1, version.doubleValue == 1,
-              let list = raw["voices"] as? [[String:Any]], list.count <= 100 else { throw IrodoriCatalogError.invalid }
+              let list = raw["voices"] as? [[String:Any]], list.count <= maximumEntries else { throw IrodoriCatalogError.invalid }
         if !configuration.development { guard raw["publicationStatus"] as? String == "published", !(raw["license"] is NSNull), raw["license"] != nil else { throw IrodoriCatalogError.terms } }
         let entries = try list.map { try IrodoriRemoteCatalogEntry.parse($0, configuration:configuration) }
         guard Set(entries.map(\.id)).count == entries.count else { throw IrodoriCatalogError.invalid }
@@ -188,6 +189,11 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     @Published var auditionID: String?
     @Published var addedIDs = Set<String>()
     @Published var progress: Double = 0
+    struct BatchCompletion: Equatable {
+        let acquired: Int
+        let failed: Int
+    }
+    @Published private(set) var batchCompletion: BatchCompletion?
     @Published var batchLabel=""
     @Published var batchResults:[String:String]=[:]
     @Published var completedImports=Set<String>()
@@ -219,7 +225,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         job=Task { [weak self] in
             guard let self else{return}
             defer {if generation==token {busyID=nil;job=nil}}
-            do { let data=try await client.data(maximum:1024*1024);let value=try IrodoriRemoteCatalog.parse(data,configuration:client.configuration)
+            do { let data=try await client.data(maximum:IrodoriRemoteCatalog.maximumManifestBytes);let value=try IrodoriRemoteCatalog.parse(data,configuration:client.configuration)
                 try Task.checkCancellation();guard active,generation==token else{return};entries=value.entries
                 let available=Dictionary(uniqueKeysWithValues:entries.map{($0.id,$0)})
                 lastBatch=lastBatch.compactMap{available[$0.id]}
@@ -238,7 +244,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         return error.localizedDescription + "\n" + NSLocalizedString("IrodoriCatalog_NetworkHelp",comment:"")
     }
     func cancel() {generation += 1;job?.cancel();job=nil;player?.stop();player=nil;auditionID=nil;if !committingImport{busyID=nil};progress=0;if ownsAudioSession {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation);ownsAudioSession=false}}
-    func close() {active=false;cancel()}
+    func close() {active=false;dismissBatchCompletion();cancel()}
     func audition(_ entry:IrodoriRemoteCatalogEntry) {
         if auditionID==entry.id {cancel();return};cancel()
         guard let client else{return};busyID=entry.id;auditionID=entry.id;let token=generation
@@ -258,24 +264,31 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         }
     }
     func canImport(_ entry:IrodoriRemoteCatalogEntry) -> Bool {(configuration?.development == true && entry.termsStatus == "pending") || (entry.termsStatus == "approved" && entry.hasLicense)}
-    func importEntry(_ entry:IrodoriRemoteCatalogEntry) {importEntries([entry])}
+    func dismissBatchCompletion() {batchCompletion=nil}
+    func importEntry(_ entry:IrodoriRemoteCatalogEntry) {runImports([entry], reportCompletion:false)}
+    func importEntries(_ targets:[IrodoriRemoteCatalogEntry]) {runImports(targets, reportCompletion:true)}
     func cancelImports(){cancel();reloadAdded();batchLabel=NSLocalizedString("IrodoriL10n_Download_stopped_Completed_items_are_registered_Incomplete_items_can", value: "Download stopped. Completed items are registered. Incomplete items can be retried.", comment: "Irodori and AI interface")}
-    func importEntries(_ targets:[IrodoriRemoteCatalogEntry]) {
+    private func runImports(_ targets:[IrodoriRemoteCatalogEntry], reportCompletion:Bool) {
         guard !committingImport else{return}
-        cancel()
+        dismissBatchCompletion();cancel()
         guard let client,!targets.isEmpty,Set(targets.map(\.id)).count==targets.count,targets.allSatisfy(canImport) else{status=IrodoriCatalogError.terms.localizedDescription;return}
         lastBatch=targets;for entry in targets{completedImports.remove(entry.id);batchResults.removeValue(forKey:entry.id)}
         let token=generation;busyID=targets[0].id;batchLabel="0 / \(targets.count)"
         job=Task { [weak self] in
             guard let self else{return}
             defer{if generation==token{busyID=nil;job=nil}}
+            var interrupted = false
             for (index,entry) in targets.enumerated() {
-                guard active,generation==token,!Task.isCancelled else{break}
+                guard active,generation==token,!Task.isCancelled else{return}
                 busyID=entry.id;progress=0;batchLabel=String(format: NSLocalizedString("IrodoriL10n_Text_bc03b3", value: "%@ / %@ · %@", comment: "Irodori and AI interface"), String(describing: index+1), String(describing: targets.count), String(describing: entry.name))
                 do{try await importOne(entry,client:client,token:token);guard generation==token else{break};completedImports.insert(entry.id);batchResults[entry.id]=NSLocalizedString("IrodoriL10n_Downloaded", value: "Downloaded", comment: "Irodori and AI interface")}
-                catch {guard generation==token else{break};batchResults[entry.id]=message(error);if case IrodoriCatalogError.http(let code) = error, code == 404 || code == 410 {status=message(error)};if error is CancellationError || (error as? URLError)?.code == .cancelled {break}}
+                catch {guard generation==token else{break};batchResults[entry.id]=message(error);if case IrodoriCatalogError.http(let code) = error, code == 404 || code == 410 {status=message(error)};if error is CancellationError || (error as? URLError)?.code == .cancelled {interrupted=true;break}}
             }
-            if generation==token{batchLabel=String(format: NSLocalizedString("IrodoriL10n_Downloaded_Incomplete_items_can_be_retried_0f1a66", value: "Downloaded: %@ / %@. Incomplete items can be retried.", comment: "Irodori and AI interface"), String(describing: targets.filter{completedImports.contains($0.id)}.count), String(describing: targets.count))}
+            if active,generation==token,!Task.isCancelled {
+                let acquired = targets.filter{completedImports.contains($0.id)}.count
+                batchLabel=String(format: NSLocalizedString("IrodoriL10n_Downloaded_Incomplete_items_can_be_retried_0f1a66", value: "Downloaded: %@ / %@. Incomplete items can be retried.", comment: "Irodori and AI interface"), String(describing: acquired), String(describing: targets.count))
+                if reportCompletion && !interrupted {batchCompletion = .init(acquired: acquired, failed: targets.count - acquired)}
+            }
         }
     }
     private func importOne(_ entry:IrodoriRemoteCatalogEntry,client:IrodoriCatalogClient,token:Int)async throws {
@@ -310,6 +323,8 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     @State private var selecting=false
     @State private var selected=Set<String>()
     @State private var confirmBatch=false
+    @State private var showBatchCompletion=false
+    @State private var batchCompletion: IrodoriRemoteCatalogModel.BatchCompletion?
     @State private var confirming:IrodoriRemoteCatalogEntry?
     @State private var detail:IrodoriRemoteCatalogEntry?
     // Keep small enabled actions legible on both light and dark catalog backgrounds.
@@ -381,11 +396,28 @@ final class IrodoriCatalogClient: @unchecked Sendable {
                 if model.busyID != nil {Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){model.cancelImports()}}
                 else {
                     if selecting{Button(String(format: NSLocalizedString("IrodoriL10n_Download_selected", value: "Download selected (%@)…", comment: "Irodori and AI interface"), String(describing: selected.count))){confirmBatch=true}.disabled(selected.isEmpty).foregroundStyle(selected.isEmpty ? Color.secondary:actionTint).accessibilityIdentifier("IrodoriCatalogBatchImport")}
-                    if !model.retryEntries.isEmpty{Button(String(format: NSLocalizedString("IrodoriL10n_Retry_incomplete", value: "Retry incomplete (%@)…", comment: "Irodori and AI interface"), String(describing: model.retryEntries.count))){selected=Set(model.retryEntries.map(\.id));selecting=true;confirmBatch=true}}
+                    if !model.retryEntries.isEmpty{Button(String(format: NSLocalizedString("IrodoriL10n_Retry_incomplete", value: "Retry incomplete (%@)…", comment: "Irodori and AI interface"), String(describing: model.retryEntries.count))){selected=Set(model.retryEntries.map(\.id));selecting=true;confirmBatch=true}.accessibilityIdentifier("IrodoriCatalogBatchRetry")}
                 }
             }
         }.padding(8).frame(maxWidth:.infinity,alignment:.leading).background(Color(uiColor:.systemBackground)).tint(actionTint)}}
         .alert(NSLocalizedString("IrodoriL10n_Download_selected_voices", value: "Download selected voices?", comment: "Irodori and AI interface"),isPresented:$confirmBatch){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),role:.cancel){};Button(NSLocalizedString("IrodoriL10n_Download", value: "Download", comment: "Irodori and AI interface")){model.importEntries(model.entries.filter{selected.contains($0.id)})}}message:{Text(String(format: NSLocalizedString("IrodoriL10n_Download_sequentially_Already_downloaded_voices_to_add_again_Review", value: "Download %@ sequentially. Already downloaded voices to add again: %@. Review the source and usage terms for each voice.\n", comment: "Irodori and AI interface"), String(describing: selected.count), String(describing: selected.intersection(model.addedIDs).count))+model.entries.filter{selected.contains($0.id)}.map{$0.name+": "+($0.termsStatus == "pending" ? NSLocalizedString("IrodoriCatalog_PendingNotice",comment:""):$0.termsDescription)}.joined(separator:"\n")+NSLocalizedString("IrodoriL10n_nRegistered_voices_are_not_applied_automatically_Completed_items_are_kept_even_if_interrupted", value: "\nRegistered voices are not applied automatically. Completed items are kept even if interrupted.", comment: "Irodori and AI interface"))}
+        .alert(
+            batchCompletion.map { result in
+                result.acquired == 0 ? NSLocalizedString("IrodoriCatalog_BatchNoneAcquired", comment: "") :
+                    String(format: NSLocalizedString("IrodoriCatalog_BatchAcquiredCount", comment: ""), String(result.acquired))
+            } ?? "",
+            isPresented: $showBatchCompletion, presenting: batchCompletion
+        ) {
+            _ in Button("OK", role: .cancel) {}
+        } message: { result in
+            if result.failed > 0 {
+                Text(String(format: NSLocalizedString("IrodoriCatalog_BatchFailedCount", comment: ""), String(result.failed)))
+            }
+        }
+        .onChange(of: model.batchCompletion) { result in
+            batchCompletion = result
+            showBatchCompletion = result != nil
+        }
         // Status belongs outside List content: inserting/removing a section above a
         // scrolled row changed both content geometry and estimated scroll position.
         .overlay(alignment:.top) {

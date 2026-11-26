@@ -3217,6 +3217,9 @@ First release.
 "IrodoriCatalog_Close" = "Close";
 "IrodoriCatalog_ConfirmTitle" = "Import this voice?";
 "IrodoriCatalog_DuplicateNotice" = "This voice is already added. A separate entry will be created; the existing voice will not be replaced.";
+"IrodoriCatalog_BatchAcquiredCount" = "Voices downloaded: %@";
+"IrodoriCatalog_BatchNoneAcquired" = "No voices were downloaded";
+"IrodoriCatalog_BatchFailedCount" = "Could not download %@ selected. You can retry the incomplete downloads.";
 "IrodoriCatalog_PendingNotice" = "Usage terms are pending. Import from this development catalog is for local evaluation, not permission to publish or redistribute.";
 "IrodoriCatalog_NoAdoption" = "The current speaker and novel assignments will not change.";
 "IrodoriCatalog_Attributes" = "Voice characteristics and impressions";

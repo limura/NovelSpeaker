@@ -3256,6 +3256,9 @@ Version 2.6.3
 "IrodoriCatalog_Close" = "閉じる";
 "IrodoriCatalog_ConfirmTitle" = "声を取り込みますか？";
 "IrodoriCatalog_DuplicateNotice" = "この声は追加済みです。別の登録として追加します。既存の声は上書きしません。";
+"IrodoriCatalog_BatchAcquiredCount" = "%@件の声を取得しました";
+"IrodoriCatalog_BatchNoneAcquired" = "取得できた声はありません";
+"IrodoriCatalog_BatchFailedCount" = "%@件を取得できませんでした。未完了分は再試行できます。";
 "IrodoriCatalog_PendingNotice" = "利用条件は未確定です。開発カタログからローカル検証用に取り込みます。公開・再配布の許可ではありません。";
 "IrodoriCatalog_NoAdoption" = "現在の話者や小説の割り当ては変更しません。";
 "IrodoriCatalog_Attributes" = "声の特徴・印象";

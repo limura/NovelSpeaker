@@ -2181,6 +2181,35 @@ extension IrodoriVoiceRegistrationTest {
          "engines":["irodori-tts":["sha256":String(repeating:"b",count:64),"compatibility":"engines/irodori-tts/test.compatibility.json",
             "archive":["catalogID":id,"internalVoiceID":"11111111-1111-4111-8111-111111111111","url":"engines/irodori-tts/test.novelspeaker-voice+zip","bytes":100,"sha256":String(repeating:"c",count:64),"rightsStatus":"pending"]]]]
     }
+    func testRemoteCatalogAcceptsUpTo1000EntriesAndFourMiB() throws {
+        let config = try IrodoriRemoteCatalogConfiguration(url: URL(string: "https://example.invalid/catalog.json")!)
+        let rows = try (0...1_000).map { i -> [String: Any] in
+            var entry = catalogEntryFixture(id: "voice-\(i)")
+            entry["description"] = String(repeating: "声", count: 600)
+            entry["terms"] = ["status": "approved", "license": "test terms"]
+            var engines = try XCTUnwrap(entry["engines"] as? [String: [String: Any]])
+            var engine = try XCTUnwrap(engines["irodori-tts"])
+            var archive = try XCTUnwrap(engine["archive"] as? [String: Any])
+            archive["rightsStatus"] = "approved"
+            engine["archive"] = archive
+            engines["irodori-tts"] = engine
+            entry["engines"] = engines
+            return entry
+        }
+        func manifest(_ voices: [[String: Any]]) throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "schemaVersion": 1, "publicationStatus": "published", "license": "test terms", "voices": voices
+            ])
+        }
+        var atLimit = try manifest(Array(rows.prefix(1_000)))
+        XCTAssertGreaterThan(atLimit.count, 1_048_576)
+        atLimit.append(contentsOf: repeatElement(UInt8(0x20), count: 4_194_304 - atLimit.count))
+        XCTAssertEqual(try IrodoriRemoteCatalog.parse(atLimit, configuration: config).entries.count, 1_000)
+        atLimit.append(0x20)
+        XCTAssertThrowsError(try IrodoriRemoteCatalog.parse(atLimit, configuration: config))
+        XCTAssertThrowsError(try IrodoriRemoteCatalog.parse(manifest(rows), configuration: config))
+    }
+
     func testRemoteCatalogPathsAndDevelopmentAreRestricted() throws {
         let c = try IrodoriRemoteCatalogConfiguration(url:URL(string:"http://172.21.139.109:8877/catalog.json")!,development:true)
         XCTAssertEqual(try c.resolve("voices/test/reference.wav").absoluteString,"http://172.21.139.109:8877/voices/test/reference.wav")
@@ -2195,7 +2224,7 @@ extension IrodoriVoiceRegistrationTest {
         let c=try IrodoriRemoteCatalogConfiguration(url:URL(string:"http://10.0.0.1/catalog.json")!,development:true)
         func payload(_ version:Any=1,_ entries:[[String:Any]]?=nil) throws -> Data {try JSONSerialization.data(withJSONObject:["schemaVersion":version,"publicationStatus":"not-ready","license":NSNull(),"voices":entries ?? [catalogEntryFixture()]])}
         let result=try IrodoriRemoteCatalog.parse(payload(),configuration:c)
-        XCTAssertEqual(result.entries.count,1);XCTAssertEqual(result.entries[0].summary,"");XCTAssertEqual(result.entries[0].attributes["voice_features"],"落ち着いた声");XCTAssertNil(result.entries[0].image)
+        XCTAssertEqual(result.entries.count,1);XCTAssertEqual(result.entries[0].summary,"");XCTAssertEqual(result.entries[0].attributes["voice_features"],"落ち着いた声")
         XCTAssertTrue(result.entries[0].information(configuration:c).isValid)
         var described=catalogEntryFixture();described["description"]="カタログの説明"
         XCTAssertEqual(try IrodoriRemoteCatalogEntry.parse(described,configuration:c).summary,"カタログの説明")
@@ -2495,11 +2524,23 @@ extension IrodoriVoiceRegistrationTest {
         var cancelledOnce=false
         let observer=model.$completedImports.sink{value in if !cancelledOnce,value.contains(entries[0].id){cancelledOnce=true;model.cancelImports()}}
         model.importEntries(entries);try await wait{model.busyID==nil}
-        observer.cancel();XCTAssertTrue(cancelledOnce);XCTAssertEqual(model.retryEntries.map(\.id),[entries[1].id]);XCTAssertEqual(CatalogHTTPFixture.requested.count,2)
+        observer.cancel();XCTAssertTrue(cancelledOnce);XCTAssertNil(model.batchCompletion);XCTAssertEqual(model.retryEntries.map(\.id),[entries[1].id]);XCTAssertEqual(CatalogHTTPFixture.requested.count,2)
         model.importEntries(model.retryEntries);try await wait{model.busyID==nil}
         XCTAssertEqual(model.completedImports,Set(entries.map(\.id)));XCTAssertTrue(model.retryEntries.isEmpty);XCTAssertEqual(CatalogHTTPFixture.requested.count,4)
+        XCTAssertEqual(model.batchCompletion, .init(acquired: 1, failed: 0), "Only the voice acquired by this retry is counted")
+        model.dismissBatchCompletion(); XCTAssertNil(model.batchCompletion)
+
         XCTAssertEqual(CatalogHTTPFixture.requested[0],"/engines/irodori-tts/0.json");XCTAssertEqual(CatalogHTTPFixture.requested[2],"/engines/irodori-tts/1.json")
         f.realm.refresh();XCTAssertEqual(f.realm.objects(RealmIrodoriVoiceAsset.self).count,4);XCTAssertEqual(f.realm.objects(RealmSpeakerSetting.self).count,1)
+        CatalogHTTPFixture.responses.removeValue(forKey: "/engines/irodori-tts/1.json")
+        model.importEntries(entries); try await wait{model.busyID==nil}
+        XCTAssertEqual(model.batchCompletion, .init(acquired: 1, failed: 1))
+        XCTAssertEqual(model.retryEntries.map(\.id), [entries[1].id])
+        model.importEntries(model.retryEntries); try await wait{model.busyID==nil}
+        XCTAssertEqual(model.batchCompletion, .init(acquired: 0, failed: 1))
+        model.importEntry(entries[0]); try await wait{model.busyID==nil}
+        XCTAssertNil(model.batchCompletion, "Single-row imports do not show the batch result")
+
         model.close()
     }
 }
