@@ -38,7 +38,7 @@ final class IrodoriModelDownloadTest: XCTestCase {
     private var root:URL!
     private var bytes:Data!
     private var entry:IrodoriModelCatalog.Entry!
-    private let context=IrodoriModelCatalog.Context(appVersion:"2.14.1",runtime:"0.11.0",commit:IrodoriModelCatalog.speechCommit,iosMajor:18,gpuFamily:7)
+    private let context=IrodoriModelCatalog.Context(runtime:"0.11.0",commit:IrodoriModelCatalog.speechCommit,iosMajor:18,gpuFamily:7)
     override func setUpWithError() throws {
         root=FileManager.default.temporaryDirectory.appendingPathComponent("download-test-"+UUID().uuidString);try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
         bytes=IrodoriVoiceRegistrationUITestFixture.gguf(voice:false)+Data(repeating:7,count:65536)
@@ -61,9 +61,9 @@ final class IrodoriModelDownloadTest: XCTestCase {
         XCTAssertEqual(catalog.requirements.runtime, IrodoriVoiceAssetStore.runtimeVersion)
         XCTAssertEqual(catalog.requirements.speechCommit, "8d18924cd238b87c0297df112f7ff40783a6414f")
         try catalog.validate(context: context)
-        let oldRuntime = IrodoriModelCatalog.Context(appVersion:context.appVersion,runtime:"0.8.10",commit:context.commit,iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
+        let oldRuntime = IrodoriModelCatalog.Context(runtime:"0.8.10",commit:context.commit,iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
         XCTAssertThrowsError(try catalog.validate(context: oldRuntime))
-        let oldCommit = IrodoriModelCatalog.Context(appVersion:context.appVersion,runtime:context.runtime,commit:"a72f1bbedd50e293d5b3f4c2bf0fb44ec003227d",iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
+        let oldCommit = IrodoriModelCatalog.Context(runtime:context.runtime,commit:"a72f1bbedd50e293d5b3f4c2bf0fb44ec003227d",iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
         XCTAssertThrowsError(try catalog.validate(context: oldCommit))
     }
 
@@ -81,7 +81,6 @@ final class IrodoriModelDownloadTest: XCTestCase {
         bad=value;bad.models[0].format="arbitrary-python";XCTAssertThrowsError(try bad.validate(context:context))
         bad=value;bad.models[0].bytes += 1;XCTAssertThrowsError(try bad.validate(context:context))
         bad=value;bad.requirements.runtime="99.0.0";XCTAssertThrowsError(try bad.validate(context:context))
-        bad=value;bad.requirements.minimumApp="3.0.0";XCTAssertThrowsError(try bad.validate(context:context))
         bad=value;bad.requirements.speechCommit=String(repeating:"0",count:40);XCTAssertThrowsError(try bad.validate(context:context))
         bad=value;bad.models[0].family="irodori-large";bad.models[0].license.kind="Gemma";XCTAssertThrowsError(try bad.validate(context:context))
     }
@@ -166,9 +165,24 @@ final class IrodoriModelDownloadTest: XCTestCase {
         try await install.agree(revised,key:revised.consentKey)
         let now=await install.hasConsent(revised);XCTAssertTrue(now)
     }
-    func testUnsupportedApplicationDoesNotFetch() async throws {
-        let install=installer(context:.init(appVersion:"2.15.0",runtime:"0.11.0",commit:IrodoriModelCatalog.speechCommit))
-        do {try await agreed(install);XCTFail("unsupported app") } catch {}
+    func testCatalogIgnoresLegacyAppVersionFields() throws {
+        let catalog = IrodoriModelCatalog.embedded
+        let data = try JSONEncoder().encode(catalog)
+        var raw = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        var requirements = try XCTUnwrap(raw["requirements"] as? [String: Any])
+        XCTAssertNil(requirements["minimumApp"])
+        XCTAssertNil(requirements["maximumApp"])
+        requirements["minimumApp"] = "2.14.1"
+        requirements["maximumApp"] = "2.14.1"
+        raw["requirements"] = requirements
+        let decoded = try JSONDecoder().decode(IrodoriModelCatalog.self, from: JSONSerialization.data(withJSONObject: raw))
+        XCTAssertEqual(decoded, catalog)
+        try decoded.validate(context: context)
+    }
+
+    func testUnsupportedRuntimeDoesNotFetch() async throws {
+        let install=installer(context:.init(runtime:"99.0.0",commit:IrodoriModelCatalog.speechCommit))
+        do {try await agreed(install);XCTFail("unsupported runtime") } catch {}
         XCTAssertEqual(Transport.recorded().count,0)
     }
     func testCancellationRetainsPartialForLaterResume() async throws {

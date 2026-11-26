@@ -110,7 +110,7 @@ actor IrodoriModelInstaller {
         try IrodoriVoiceCapabilities.validateMainModel(url)
     }
     private func validate(_ entry: IrodoriModelCatalog.Entry) throws {
-        let catalog=IrodoriModelCatalog(version:IrodoriModelCatalog.catalogVersion,requirements:.init(minimumApp:IrodoriModelCatalog.embedded.requirements.minimumApp,maximumApp:IrodoriModelCatalog.embedded.requirements.maximumApp,runtime:IrodoriModelCatalog.supportedRuntime,speechCommit:IrodoriModelCatalog.speechCommit),models:[entry])
+        let catalog=IrodoriModelCatalog(version:IrodoriModelCatalog.catalogVersion,requirements:IrodoriModelCatalog.embedded.requirements,models:[entry])
         try catalog.validate(context:context,approved:approved)
     }
     private func prepareRoot() throws {

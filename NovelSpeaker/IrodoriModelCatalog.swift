@@ -12,16 +12,13 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
         return commit
     }
     struct Context: Sendable {
-        let appVersion: String
         let runtime: String
         let commit: String
         var iosMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
         var gpuFamily: Int = IrodoriConfiguration.supported ? 7 : 0
-        static var current: Self { .init(appVersion: Bundle.main.object(forInfoDictionaryKey:"CFBundleShortVersionString") as? String ?? "", runtime:IrodoriVoiceAssetStore.runtimeVersion,commit:IrodoriModelCatalog.bundledCommit) }
+        static var current: Self { .init(runtime:IrodoriVoiceAssetStore.runtimeVersion,commit:IrodoriModelCatalog.bundledCommit) }
     }
     struct Requirements: Codable, Equatable, Sendable {
-        var minimumApp: String
-        var maximumApp: String
         var runtime: String
         var speechCommit: String
     }
@@ -55,11 +52,6 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
     var version: Int
     var requirements: Requirements
     var models: [Entry]
-    static func versionParts(_ value: String) -> [Int]? {
-        let parts=value.split(separator:".",omittingEmptySubsequences:false)
-        guard (2...3).contains(parts.count),parts.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy({(48...57).contains($0)}) }),parts.allSatisfy({Int($0) != nil}) else { return nil }
-        let result=parts.map {Int($0)!};return result + Array(repeating:0,count:3-result.count)
-    }
     static func publicHTTPS(_ raw: String) -> URL? {
         guard raw.utf8.count <= 4096,let url=URL(string:raw),url.scheme == "https",url.user == nil,url.password == nil,url.fragment == nil,url.port == nil || url.port == 443,
               let host=url.host?.lowercased(),host.contains("."),!host.hasPrefix("."),!host.hasSuffix("."),!host.hasSuffix(".local"),!host.hasSuffix(".localhost"),
@@ -68,8 +60,9 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
         return url
     }
     func validate(context: Context, approved: [Entry] = embedded.models) throws {
-        guard version == Self.catalogVersion,let app=Self.versionParts(context.appVersion),let minimum=Self.versionParts(requirements.minimumApp),let maximum=Self.versionParts(requirements.maximumApp),
-              !app.lexicographicallyPrecedes(minimum),!maximum.lexicographicallyPrecedes(app),!maximum.lexicographicallyPrecedes(minimum),
+        // The catalog describes compatibility with the bundled speech runtime,
+        // not the app's marketing version. The schema and artifact checks are independent.
+        guard version == Self.catalogVersion,
               requirements.runtime == context.runtime,requirements.speechCommit == context.commit,
               models.count <= 64,Set(models.map(\.id)).count == models.count else { throw Failure.invalidCatalog }
         for model in models {
@@ -112,7 +105,7 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             let filename = "Irodori-TTS-866M-MF-v4.1-\(artifact.type).gguf"
             return Entry(id:"irodori-small-mf-v4.1-\(artifact.id)",name:"Irodori-TTS Small-MF \(artifact.type)",family:"irodori-small-mf-v4.1",format:"gguf3-irodori-layout2",repository:repository,revision:revision,filename:filename,url:"https://huggingface.co/\(repository)/resolve/\(revision)/\(filename)",sha256:artifact.hash,bytes:artifact.bytes,language:"ja",minimumIOS:16,gpuFamily:7,license:license)
         }
-        return .init(version:catalogVersion,requirements:.init(minimumApp:"2.14.1",maximumApp:"2.14.1",runtime:supportedRuntime,speechCommit:speechCommit),models:models)
+        return .init(version:catalogVersion,requirements:.init(runtime:supportedRuntime,speechCommit:speechCommit),models:models)
     }
 }
 
