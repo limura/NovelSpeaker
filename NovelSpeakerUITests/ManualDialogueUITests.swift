@@ -3740,8 +3740,11 @@ final class TabSafeProductNavigationUITests:XCTestCase {
     private func back(_ app:XCUIApplication) {app.navigationBars.buttons.matching(identifier:"BackButton").firstMatch.tap()}
     func testNovelImportLinkPreservesActualBookTabAcrossChangesAndReentryJapanese() {checkImport(english:false)}
     func testNovelImportLinkPreservesActualBookTabAcrossChangesAndReentryEnglish() {checkImport(english:true)}
-    private func checkImport(english:Bool) {
-        let app=launch(["-TabNavigationTestingImport"],english:english)
+    func testNovelImportClosesStaleScreensWhenAnotherTabChangesRealm() {
+        checkImport(english:false, realmChange:true)
+    }
+    private func checkImport(english:Bool, realmChange:Bool=false) {
+        let app=launch(["-TabNavigationTestingImport"] + (realmChange ? ["-TabNavigationTestingImportRealmChange"] : []),english:english)
         checkTabs(app,english:english)
         let novel=app.staticTexts.matching(NSPredicate(format:"label BEGINSWITH %@","Navigation Test Novel")).firstMatch
         XCTAssertTrue(novel.waitForExistence(timeout:30));novel.tap()
@@ -3764,6 +3767,20 @@ final class TabSafeProductNavigationUITests:XCTestCase {
         back(app);XCTAssertTrue(entry.waitForExistence(timeout:8));entry.tap()
         XCTAssertTrue(site.waitForExistence(timeout:8));site.tap();checkTabs(app,english:english)
         let shot=XCTAttachment(screenshot:app.screenshot());shot.name="tab-safe-import-\(english ? "en":"ja")";shot.lifetime = .keepAlways;add(shot)
+        if realmChange {
+            app.buttons["設定"].firstMatch.tap()
+            let change = app.buttons["TabNavigationTestRealmChange"]
+            XCTAssertTrue(change.waitForExistence(timeout: 8)); change.tap()
+            app.buttons["本棚"].firstMatch.tap()
+            XCTAssertTrue(entry.waitForExistence(timeout: 8))
+            XCTAssertFalse(site.exists)
+            XCTAssertFalse(app.buttons["本文"].exists)
+            entry.tap()
+            XCTAssertTrue(site.waitForExistence(timeout: 8))
+            site.tap()
+            XCTAssertTrue(app.buttons["本文"].waitForExistence(timeout: 8))
+            checkTabs(app)
+        }
     }
     func testNestedAISettingsDetailsLogsAndIndependentSetupSheet() {
         let app=launch(["-TabNavigationTestingLogs"])

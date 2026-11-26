@@ -26,6 +26,7 @@ struct NovelImportSettingSwiftUIView: View {
     @ObservedResults var settings: Results<RealmNovelImportSetting>
     @Environment(\.realmConfiguration) var realmConfig
     @Environment(\.presentationMode) var presentationMode
+    @Environment(\.tabNavigationDismiss) private var tabNavigationDismiss
     @State private var effectiveSelectedCounts:[String:Int] = [:]
 
     init(sites: [StorySiteInfo], scopeType: RealmNovelImportSetting.ScopeType = .site, novelID: String? = nil, realmConfiguration: Realm.Configuration) {
@@ -40,9 +41,9 @@ struct NovelImportSettingSwiftUIView: View {
             let settingId = RealmNovelImportSetting.CreateUniqueID(scopeType: scopeType, siteInfoId: site.id, novelID: novelID)
             let setting = settings.first(where: { $0.id == settingId && !$0.isDeleted })
 
-            NavigationLink(destination: LazyNavigationDestination {
+            TabSafeNavigationLink(destination: { LazyNavigationDestination {
                 NovelImportSettingTargetSelectionView(site: site, scopeType: scopeType, novelID: novelID, setting: setting?.thaw()).environment(\.realmConfiguration, realmConfig)
-            }) {
+            }}) {
                 HStack {
                     Text(site.name ?? "?")
                     Spacer()
@@ -68,7 +69,7 @@ struct NovelImportSettingSwiftUIView: View {
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NovelSpeaker.RealmSettingChanged)) { _ in
             // ObservedResults keeps the configuration captured at initialization.
             // Leave this screen before the app switches to the other Realm.
-            presentationMode.wrappedValue.dismiss()
+            if let tabNavigationDismiss {tabNavigationDismiss()} else {presentationMode.wrappedValue.dismiss()}
         }
     }
 
@@ -98,6 +99,7 @@ struct NovelImportSettingTargetSelectionView: View {
     let novelID: String?
     let dismissOnRealmSettingChanged: Bool
     @Environment(\.presentationMode) var presentationMode
+    @Environment(\.tabNavigationDismiss) private var tabNavigationDismiss
 
     // 特定の1つのオブジェクトを監視対象として受け取る
     // ObservedObjectにすることで、内部の targets (List) の変更が確実に反映されます
@@ -171,7 +173,7 @@ struct NovelImportSettingTargetSelectionView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name.NovelSpeaker.RealmSettingChanged)) { _ in
             guard dismissOnRealmSettingChanged else { return }
-            presentationMode.wrappedValue.dismiss()
+            if let tabNavigationDismiss {tabNavigationDismiss()} else {presentationMode.wrappedValue.dismiss()}
         }
         .navigationTitle(site.name ?? "-")
     }

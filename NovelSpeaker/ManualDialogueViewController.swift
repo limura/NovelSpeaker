@@ -4120,6 +4120,17 @@ enum ManualDialogueUITestFixture {
             }
             NiftyUtility.UpdateCurrentVersionSaveData()
             let root=UIStoryboard(name:"Main",bundle:nil).instantiateInitialViewController()!
+            if ProcessInfo.processInfo.arguments.contains("-TabNavigationTestingImportRealmChange"),
+               let tabs=root as? UITabBarController,
+               let settings=(tabs.viewControllers?.last as? UINavigationController)?.viewControllers.first {
+                settings.loadViewIfNeeded()
+                let change = UIBarButtonItem(primaryAction: UIAction(title: "Change test Realm") { _ in
+                    // Exercise the same view notification without enabling CloudKit or touching sync data.
+                    NovelSpeakerNotificationTool.AnnounceRealmSettingChanged()
+                })
+                change.accessibilityIdentifier = "TabNavigationTestRealmChange"
+                settings.navigationItem.rightBarButtonItems = (settings.navigationItem.rightBarButtonItems ?? []) + [change]
+            }
             if ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchFixture"),
                let tabs=root as? UITabBarController,let navigation=tabs.viewControllers?.first as? UINavigationController {
                 let editor=ManualDialogueViewController(style:.insetGrouped);editor.novelID=novelID
