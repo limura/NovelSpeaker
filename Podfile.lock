@@ -23,7 +23,7 @@ DEPENDENCIES:
   - Erik
   - Eureka
   - FTLinearActivityIndicator
-  - IceCream
+  - IceCream (= 2.0.4)
   - Kanna
   - SSZipArchive
   - SZTextView
@@ -53,6 +53,6 @@ SPEC CHECKSUMS:
   SSZipArchive: fe6a26b2a54d5a0890f2567b5cc6de5caa600aef
   SZTextView: 094dc6acc9beec537685c545d6e3e0d4975174e1
 
-PODFILE CHECKSUM: d53ad786765bc7c2c34c98934a7f14f73a5beb26
+PODFILE CHECKSUM: 28aee8221fa11e67f84cd2908f03479be76e91d5
 
 COCOAPODS: 1.17.0

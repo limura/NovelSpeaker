@@ -32,7 +32,7 @@ target 'NovelSpeaker' do
 
   #pod 'IceCream', :git => 'https://github.com/caiyue1993/IceCream.git'
   #pod 'Realm', "<= 10.7.7"
-  pod 'IceCream'
+  pod 'IceCream', '2.0.4'
   pod 'Kanna'
   pod 'Erik'
   pod 'DataCompression'
