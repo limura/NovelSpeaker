@@ -495,7 +495,9 @@ extension IrodoriVoiceAssetStoreTest {
         try FileManager.default.copyItem(at:zip,to:legacyName)
         XCTAssertEqual(NovelSpeakerUtility.BackupFileKind(url:legacyName),.archive)
         XCTAssertTrue(withBackupRealm(target) { NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url: legacyName, progressUpdate: { _ in }, voiceWarnings: { result = $0 }) })
-        XCTAssertTrue(result.warnings.contains(.init(assetID: fixture.id, code: "original_missing")))
+        XCTAssertFalse(store.hasOriginal(voiceID: fixture.id))
+        XCTAssertTrue(result.warnings.isEmpty)
+        XCTAssertTrue(result.message.isEmpty)
         try checkReferences(target, fixture: fixture)
         XCTAssertEqual(target.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:fixture.speaker)?.displayName,"改名した発話設定")
         XCTAssertEqual(try recipe(target, fixture.id), recipeFixture())
@@ -515,7 +517,7 @@ extension IrodoriVoiceAssetStoreTest {
         try checkReferences(target, fixture: fixture)
         XCTAssertTrue(target.objects(RealmIrodoriVoiceAsset.self).isEmpty)
     }
-    func testMissingVoiceAndOriginalRestoreAsWarningsWithoutReplacingUUID() throws {
+    func testMissingVoiceWarnsEvenWithoutOriginalAndKeepsUUID() throws {
         let fixture = try backupFixture(original: false); let folder = root.appendingPathComponent("missing-backup")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let info = try store.exportBackup(realm: db, directory: folder, includeOriginals: true)
@@ -523,8 +525,8 @@ extension IrodoriVoiceAssetStoreTest {
         try removeVoiceFiles(fixture.id)
         let target = try fullRealm()
         let result = try store.restoreBackup(realm: target, dictionary: [IrodoriVoiceAssetStore.backupKey: info] as NSDictionary, directory: folder, configuration: configuration)
-        XCTAssertTrue(result.warnings.contains(.init(assetID: fixture.id, code: "missing")))
-        XCTAssertTrue(result.warnings.contains(.init(assetID: fixture.id, code: "original_missing")))
+        XCTAssertEqual(result.warnings, [.init(assetID: fixture.id, code: "missing")])
+        XCTAssertFalse(store.hasOriginal(voiceID: fixture.id))
         XCTAssertNotNil(target.object(ofType: RealmIrodoriVoiceAsset.self, forPrimaryKey: fixture.id))
         db = target
     }

@@ -3701,7 +3701,6 @@ Version 2.6.3
 "IrodoriL10n_The_Irodori_TTS_voice_data_is_corrupt_or_in_an_unsupported_format" = "Irodori-TTSの声データが破損しているか、形式が未対応です。";
 "IrodoriL10n_Could_not_read_the_deleted_voice_list_Voice_data_has_been_kept" = "削除した声の一覧を読み取れません。声データは保持されています。";
 "IrodoriL10n_A_voice_used_by_speech_settings_cannot_be_deleted_First_select_anoth" = "発話設定で使用中の声は削除できません。先にその発話設定で別の声を選択してください。人物・台詞の割り当ては変更しません。";
-"IrodoriL10n_Voices_whose_source_audio_is_missing_on_this_device" = "元音声がこの端末にない声";
 "IrodoriL10n_Voices_whose_local_source_audio_cannot_be_verified" = "端末内の元音声を検証できない声";
 "IrodoriL10n_Voices_whose_files_have_not_been_downloaded" = "声ファイルが未取得の声";
 "IrodoriL10n_Deleted_voices" = "削除済みの声";

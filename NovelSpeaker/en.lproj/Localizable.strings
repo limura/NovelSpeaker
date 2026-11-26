@@ -3662,7 +3662,6 @@ First release.
 "IrodoriL10n_The_Irodori_TTS_voice_data_is_corrupt_or_in_an_unsupported_format" = "The Irodori-TTS voice data is corrupt or in an unsupported format.";
 "IrodoriL10n_Could_not_read_the_deleted_voice_list_Voice_data_has_been_kept" = "Could not read the deleted voice list. Voice data has been kept.";
 "IrodoriL10n_A_voice_used_by_speech_settings_cannot_be_deleted_First_select_anoth" = "A voice used by speech settings cannot be deleted. First select another voice in those settings. Character and dialogue assignments will not change.";
-"IrodoriL10n_Voices_whose_source_audio_is_missing_on_this_device" = "Voices whose source audio is missing on this device";
 "IrodoriL10n_Voices_whose_local_source_audio_cannot_be_verified" = "Voices whose local source audio cannot be verified";
 "IrodoriL10n_Voices_whose_files_have_not_been_downloaded" = "Voices whose files have not been downloaded";
 "IrodoriL10n_Deleted_voices" = "Deleted voices";
