@@ -856,7 +856,8 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                 */
                 let picker = UIDocumentPickerViewController(forOpeningContentTypes: [
                     IrodoriVoiceAssetStore.archiveContentType,
-                    UTType(exportedAs: "com.limuraproducts.novelspeaker.backupdataziputi", conformingTo: .zip),
+                    NovelSpeakerUtility.backupArchiveContentType,
+                    NovelSpeakerUtility.legacyBackupArchiveContentType,
                     UTType.plainText,
                     UTType.pdf,
                     UTType.rtf,
@@ -1833,6 +1834,13 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                 $0.cell.textLabel?.numberOfLines = 0
             }.onCellSelection({ (butonCellof, buttonRow) in
                 self.ShareNcodeListURLScheme()
+            })
+            section
+            <<< ButtonRow() {
+                $0.title = NSLocalizedString("SettingsViewController_RestoreBackupFromFiles", value: "Restore from a Backup File…", comment: "Settings action to pick a backup file")
+                $0.cell.textLabel?.numberOfLines = 0
+            }.onCellSelection({ [weak self] _, _ in
+                self?.presentBackupFilePicker()
             })
             section
             <<< ButtonRow() {
@@ -3485,6 +3493,21 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
         }
     }
     
+    private func presentBackupFilePicker() {
+        let backupTypes: [UTType] = [
+            NovelSpeakerUtility.backupArchiveContentType,
+            NovelSpeakerUtility.legacyBackupArchiveContentType,
+            UTType(exportedAs: "com.limuraproducts.novelspeaker.backupdatauti", conformingTo: .text),
+        ]
+        // Import a local copy so the asynchronous restore doesn't depend on the
+        // file provider's security-scoped access after the picker closes.
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: backupTypes, asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         controller.dismiss(animated: true) {
             // 一つしか pick できないと仮定しています(delegate の allowsPickingMultipleItems を false にしているのでそうなるはずです)

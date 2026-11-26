@@ -553,6 +553,11 @@ enum ManualDialogueAIReview {
         return birth.encoded
     }
 
+    static func updatePersonOriginAfterPortraitRestore(_ person:RealmManualDialoguePerson,checkedOrigin:String) {
+        guard let birth=Birth(origin:checkedOrigin) else{return}
+        person.aiReviewOrigin=Birth(chapter:birth.chapter,hash:birth.hash,fingerprint:fingerprint(person),wasRejected:birth.wasRejected).encoded
+    }
+
     fileprivate struct Change: Equatable {
         let chapter:Int
         let value:Fixed.Value
@@ -847,7 +852,14 @@ enum ManualDialogueStore {
         return output
     }
 
-    static func restore(realm: Realm, data: [String:Any], speakerIDMap: [String:String] = [:]) throws {
+    static func restore(realm: Realm, data: [String:Any], speakerIDMap: [String:String] = [:], restoredCropIDs:[UUID:UUID]=[:]) throws {
+        func remapPortrait(_ person:RealmManualDialoguePerson,from sourceID:UUID,to targetID:UUID)throws {
+            guard var style=ManualDialogueAvatarStyle.decode(person.avatarStyleJSON),style.userImageID==sourceID else{return}
+            let origin=ManualDialogueAIReview.checkedPersonOrigin(person.aiReviewOrigin,person:person)
+            style.userImageID=targetID
+            person.avatarStyleJSON=String(decoding:try JSONEncoder().encode(style),as:UTF8.self)
+            ManualDialogueAIReview.updatePersonOriginAfterPortraitRestore(person,checkedOrigin:origin)
+        }
         func date(_ row: [String:Any]) -> Date {
             (row["updatedDate"] as? String).flatMap { NiftyUtility.ISO8601String2Date(iso8601String: $0) } ?? Date(timeIntervalSince1970: 0)
         }
@@ -886,7 +898,20 @@ enum ManualDialogueStore {
                   let novelID = row["novelID"] as? String, let name = row["name"] as? String,
                   let speaker = row["speakerID"] as? String, (row["aiReviewState"] as? String ?? "").isEmpty else { continue }
             let updated = date(row)
-            if let old = realm.object(ofType: RealmManualDialoguePerson.self, forPrimaryKey: id), old.updatedDate > updated { continue }
+            let archiveStyle=(row["avatarStyleJSON"] as? String).flatMap(ManualDialogueAvatarStyle.decode)
+            let old=realm.object(ofType:RealmManualDialoguePerson.self,forPrimaryKey:id)
+            if let old,let original=archiveStyle?.userImageID,let replacement=restoredCropIDs[original] {
+                // Existing people are not rewound to the archived snapshot.
+                // Relink only the exact original asset still referenced by
+                // the same live person, retaining newer names/voices/styles.
+                guard !old.isDeleted,row["isDeleted"] as? Bool != true,old.novelID==novelID,
+                      ManualDialogueAvatarStyle.decode(old.avatarStyleJSON)?.userImageID==original
+                else{continue}
+                try remapPortrait(old,from:original,to:replacement)
+                old.updatedDate=Date()
+                continue
+            }
+            if let old,old.updatedDate>updated {continue}
             let aliases: [String]
             if let raw = row["aliasesJSON"] {
                 guard let json = raw as? String, let values = try? CharacterAliases.decode(json, canonical: name) else { continue }
@@ -901,6 +926,9 @@ enum ManualDialogueStore {
             obj.avatarStyleJSON = (row["avatarStyleJSON"] as? String).flatMap { $0.utf8.count <= 1024 ? $0 : nil } ?? oldAvatar
             obj.name = name; obj.replaceAliases(aliases); obj.speakerID = speakerIDMap[speaker] ?? speaker
             obj.aiReviewOrigin=ManualDialogueAIReview.checkedPersonOrigin(row["aiReviewOrigin"] as? String ?? "",person:obj)
+            if let original=archiveStyle?.userImageID,let replacement=restoredCropIDs[original] {
+                try remapPortrait(obj,from:original,to:replacement)
+            }
             obj.updatedDate = updated; obj.isDeleted = row["isDeleted"] as? Bool ?? false
             realm.add(obj, update: .modified)
         }

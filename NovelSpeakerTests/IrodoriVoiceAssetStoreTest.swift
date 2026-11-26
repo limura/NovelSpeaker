@@ -370,9 +370,11 @@ extension IrodoriVoiceAssetStoreTest {
         return (id, name, novels, text)
     }
     private func backupZip(full: Bool) throws -> URL {
-        try withBackupRealm(db) {
+        let generated=try withBackupRealm(db) {
             try XCTUnwrap(NovelSpeakerUtility.CreateBackupData(withAllStoryContent: full, progress: nil))
         }
+        XCTAssertEqual(generated.pathExtension,"novelspeaker-backup-zip")
+        return generated
     }
     private func unpack(_ zip: URL) throws -> (URL, [String: Any]) {
         let folder = root.appendingPathComponent(UUID().uuidString)
@@ -489,7 +491,10 @@ extension IrodoriVoiceAssetStoreTest {
         try removeVoiceFiles(fixture.id)
         let target = try fullRealm(); _ = try NovelSpeakerUtility.repairRequiredSettings(realm: target)
         var result = IrodoriVoiceAssetStore.BackupResult.empty
-        XCTAssertTrue(withBackupRealm(target) { NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url: zip, progressUpdate: { _ in }, voiceWarnings: { result = $0 }) })
+        let legacyName=root.appendingPathComponent("existing.novelspeaker-backup+zip")
+        try FileManager.default.copyItem(at:zip,to:legacyName)
+        XCTAssertEqual(NovelSpeakerUtility.BackupFileKind(url:legacyName),.archive)
+        XCTAssertTrue(withBackupRealm(target) { NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url: legacyName, progressUpdate: { _ in }, voiceWarnings: { result = $0 }) })
         XCTAssertTrue(result.warnings.contains(.init(assetID: fixture.id, code: "original_missing")))
         try checkReferences(target, fixture: fixture)
         XCTAssertEqual(target.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:fixture.speaker)?.displayName,"改名した発話設定")
@@ -1408,6 +1413,27 @@ extension IrodoriVoiceAssetStoreTest {
         XCTAssertEqual((voice["UTTypeTagSpecification"] as? [String:Any])?["public.filename-extension"] as? String, "novelspeaker-voice+zip")
         let backup = try XCTUnwrap(exports.first { $0["UTTypeIdentifier"] as? String == "com.limuraproducts.novelspeaker.backupdataziputi" })
         XCTAssertEqual((backup["UTTypeTagSpecification"] as? [String:Any])?["public.filename-extension"] as? String, "novelspeaker-backup+zip")
+        let newType=NovelSpeakerUtility.backupArchiveContentType
+        XCTAssertTrue(types.contains(newType.identifier))
+        XCTAssertEqual(newType.preferredFilenameExtension,"novelspeaker-backup-zip")
+        XCTAssertTrue(newType.conforms(to:.data))
+        XCTAssertTrue(newType.conforms(to:.content))
+        XCTAssertFalse(newType.conforms(to:.zip),"Files must not unpack this document on tap")
+        XCTAssertEqual(NovelSpeakerUtility.legacyBackupArchiveContentType.identifier,"com.limuraproducts.novelspeaker.backupdataziputi")
+        // This historic declaration uses the PKWARE identifier rather than
+        // the simulator SDK's UTType.zip identifier. Keep the exact old
+        // declaration (also observed expanding in Files).
+        XCTAssertEqual(backup["UTTypeConformsTo"] as? [String],["com.pkware.zip-archive"])
+        for ext in ["novelspeaker-backup-zip","novelspeaker-backup+zip","NOVELSPEAKER-BACKUP-ZIP"] {
+            XCTAssertEqual(NovelSpeakerUtility.BackupFileKind(url:root.appendingPathComponent("test."+ext)),.archive)
+        }
+        for ext in ["novelspeaker-backup-json","novelspeaker-backup+json"] {
+            XCTAssertEqual(NovelSpeakerUtility.BackupFileKind(url:root.appendingPathComponent("test."+ext)),.json)
+        }
+        XCTAssertNil(NovelSpeakerUtility.BackupFileKind(url:root.appendingPathComponent("ordinary.zip")))
+        XCTAssertNil(NovelSpeakerUtility.BackupFileKind(url:URL(string:"https://example.invalid/remote.novelspeaker-backup-zip")!))
+        XCTAssertEqual(NovelSpeakerUtility.BackupFileKind(url:URL(string:"https://example.invalid/remote.novelspeaker-backup+json")!),.json)
+
         XCTAssertFalse(NovelSpeakerUtility.ProcessURL(url: root.appendingPathComponent("unrelated.zip")))
         XCTAssertFalse(IrodoriVoiceAssetStore.isVoiceArchive(root.appendingPathComponent("old.zip")))
         XCTAssertTrue(IrodoriVoiceAssetStore.isVoiceArchive(root.appendingPathComponent("old.NOVELSPEAKER-VOICE+ZIP")))
@@ -1696,11 +1722,16 @@ extension IrodoriVoiceAssetStoreTest {
             XCTAssertTrue(withBackupRealm(peer){NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url:archive,progressUpdate:{_ in},portraitStore:targetCrops)})
             for novel in fixture.novels {XCTAssertTrue(ManualDialoguePeopleCompletion.matches(peer,novelID:novel,chapter:1,hash:hash,rule:rule))}
             if full {
-                XCTAssertEqual(try targetCrops.localCrop(jpegID)?.data,jpeg.data)
-                XCTAssertEqual(try targetCrops.localCrop(pngID)?.data,png.data)
+                let restored=try targetCrops.syncEntries()
+                let restoredJPEG=try XCTUnwrap(restored.first{$0.value.backupSourceID==jpegID}?.key)
+                let restoredPNG=try XCTUnwrap(restored.first{$0.value.backupSourceID==pngID}?.key)
+                XCTAssertNotEqual(restoredJPEG,jpegID);XCTAssertNotEqual(restoredPNG,pngID)
+                XCTAssertEqual(try targetCrops.localCrop(restoredJPEG)?.data,jpeg.data)
+                XCTAssertEqual(try targetCrops.localCrop(restoredPNG)?.data,png.data)
+                XCTAssertNil(restored[restoredJPEG]?.account)
                 try targetCrops.prepareAccount("synthetic-other-account")
-                XCTAssertNil(try targetCrops.syncEntries()[jpegID]?.account)
-                XCTAssertThrowsError(try targetCrops.bind(jpegID,account:"synthetic-other-account",digest:XCTUnwrap(targetCrops.localCrop(jpegID)).digest))
+                XCTAssertEqual(try targetCrops.syncEntries()[restoredJPEG]?.account,"synthetic-other-account")
+                XCTAssertThrowsError(try targetCrops.bind(restoredJPEG,account:"different-account",digest:XCTUnwrap(targetCrops.localCrop(restoredJPEG)).digest))
                 let entries=try XCTUnwrap(json["manual_dialogue"] as? [String:Any])
                 try peer.write {
                     let changed=NovelSpeaker.Story(url:"",subtitle:"",content:"違う本文。",novelID:fixture.novels[0],chapterNumber:1,downloadDate:Date())
@@ -1724,7 +1755,7 @@ extension IrodoriVoiceAssetStoreTest {
         XCTAssertTrue(target.commit(crop,id:id,savePerson:{true}))
         let exact=try XCTUnwrap(target.localCrop(id))
         try target.removeUnused(id,usage:{0},reserved:{false})
-        try target.installBackup(exact,id:id)
+        XCTAssertNotEqual(try target.restoreBackupCrop(exact,id:id),id)
         XCTAssertNil(try target.localCrop(id))
         XCTAssertTrue(try target.syncEntries()[id]?.deleted==true)
         let staging=root.appendingPathComponent("oversized-portrait")
@@ -1756,5 +1787,66 @@ extension IrodoriVoiceAssetStoreTest {
         let lying=root.appendingPathComponent("lying.zip")
         try forged.write(to:lying)
         XCTAssertFalse(KotoCheckPortraitCropMembers(lying.path))
+    }
+}
+
+extension IrodoriVoiceAssetStoreTest {
+    func testCompleteBackupRestoresDeletedInUsePortraitWithoutReusingCloudID() throws {
+        let fixture=try backupFixture(original:false)
+        let pictures=ManualDialogueUserImageStore(directory:root.appendingPathComponent("synthetic-crop-restore"))
+        let icon=try portraitFixture(transparent:true)
+        let old=UUID()
+        XCTAssertTrue(pictures.commit(icon,id:old,savePerson:{true}))
+        let bytes=try XCTUnwrap(pictures.localCrop(old))
+        // Exercise the same lifecycle with an existing account-bound old ID.
+        // No CloudKit/account is used; the ledger scope is synthetic.
+        try pictures.bind(old,account:"fixture-account",digest:bytes.digest)
+        let people=Array(db.objects(RealmManualDialoguePerson.self))
+        XCTAssertEqual(people.count,2)
+        func style(_ id:UUID?, border:Int?=nil)throws->String {
+            var s=ManualDialogueAvatarStyle(artwork:0)
+            s.userImageID=id;s.border=border
+            return String(decoding:try JSONEncoder().encode(s),as:UTF8.self)
+        }
+        try db.write {
+            for person in people {person.avatarStyleJSON=try style(old);person.updatedDate=Date(timeIntervalSince1970:1)}
+        }
+        let archive=try withBackupRealm(db){try XCTUnwrap(NovelSpeakerUtility.CreateBackupData(withAllStoryContent:true,portraitStore:pictures,progress:nil))}
+        defer {try? FileManager.default.removeItem(at:archive)}
+        let references=try XCTUnwrap(ManualDialogueUserImageStore.references(realm:db)[old])
+        try pictures.removeConfirmed(old,confirmed:references,current:{ManualDialogueUserImageStore.references(realm:self.db)[old] ?? []},reserved:{false})
+        XCTAssertNil(pictures.image(old))
+        XCTAssertFalse(pictures.ids().contains(old))
+        let other=UUID()
+        XCTAssertTrue(pictures.commit(try portraitFixture(transparent:false),id:other,savePerson:{true}))
+        try db.write {
+            people[0].name="手動で改名";people[0].avatarStyleJSON=try style(old,border:0x001122)
+            people[0].updatedDate=Date()
+            people[1].avatarStyleJSON=try style(other);people[1].updatedDate=Date()
+        }
+        func restore()->Bool {withBackupRealm(db){NovelSpeakerUtility.ProcessNovelSpeakerBackupFile_ZIPType(url:archive,progressUpdate:{_ in},portraitStore:pictures)}}
+        XCTAssertTrue(restore())
+        let restoredStyle=try XCTUnwrap(ManualDialogueAvatarStyle.decode(people[0].avatarStyleJSON))
+        let replacement=try XCTUnwrap(restoredStyle.userImageID)
+        XCTAssertNotEqual(replacement,old)
+        XCTAssertEqual(restoredStyle.border,0x001122);XCTAssertEqual(people[0].name,"手動で改名")
+        XCTAssertEqual(ManualDialogueAvatarStyle.decode(people[1].avatarStyleJSON)?.userImageID,other)
+        XCTAssertTrue(pictures.ids().contains(replacement))
+        XCTAssertNotNil(pictures.image(replacement))
+        XCTAssertEqual(try pictures.localCrop(replacement)?.data,icon.data)
+        XCTAssertNil(pictures.image(old))
+        let ledger=try pictures.syncEntries()
+        XCTAssertEqual(ledger[old]?.account,"fixture-account")
+        XCTAssertTrue(ledger[old]?.deleted==true)
+        XCTAssertNil(ledger[replacement]?.account)
+        XCTAssertNotEqual(ledger[replacement]?.restoredLocalOnly,true)
+        try pictures.prepareAccount("fixture-account")
+        try pictures.bind(replacement,account:"fixture-account",digest:bytes.digest)
+        XCTAssertThrowsError(try pictures.bind(replacement,account:"different-account",digest:bytes.digest))
+        XCTAssertTrue(restore())
+        XCTAssertEqual(Set(pictures.ids()),Set([replacement,other]))
+        XCTAssertEqual(ManualDialogueAvatarStyle.decode(people[0].avatarStyleJSON)?.userImageID,replacement)
+        XCTAssertEqual(ManualDialogueAvatarStyle.decode(people[1].avatarStyleJSON)?.userImageID,other)
+        XCTAssertEqual(fixture.novels.count,2)
     }
 }

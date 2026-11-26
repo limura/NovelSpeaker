@@ -426,6 +426,7 @@ struct ManualDialogueUserImageStore {
         let account:String?,digest:String?
         var deleted:Bool
         var restoredLocalOnly:Bool?=nil
+        var backupSourceID:UUID?=nil
     }
     private struct SyncLedger:Codable {var version=1;var entries:[UUID:SyncEntry]=[:];var lastAccount:String?}
     enum Failure: Error { case invalidImage, tooLarge, storage, inUse, referencesChanged, deletionPending }
@@ -546,21 +547,35 @@ struct ManualDialogueUserImageStore {
         guard commit(.init(image:checked,data:data,ext:ext),id:id,savePerson:permitted) else{throw Failure.storage}
     }
 
-    // Restore carries no account identity. A fresh UUID restored from an
-    // archive is visible locally without becoming an upload/tombstone source.
-    // An existing local destination (including a tombstone) always wins.
-    func installBackup(_ crop:Crop,id:UUID)throws {
-        var entries=try syncEntries()
-        if let old=entries[id],old.deleted || old.restoredLocalOnly != true || old.digest != crop.digest {return}
-        guard !(["jpg","png"].contains{fm.fileExists(atPath:path(id,$0).path)}) else{return}
-        let image=try Self.validatedTransfer(crop.data,ext:crop.ext,pixels:crop.pixels,digest:crop.digest)
-        if entries[id]==nil {
-            entries[id] = .init(account:nil,digest:crop.digest,deleted:false,restoredLocalOnly:true)
-            try saveSyncEntries(entries)
+    // An explicitly restored missing crop is a new import. The archive
+    // supplies only pixels, never a CloudKit identity or account binding.
+    func restoreBackupCrop(_ crop:Crop,id:UUID)throws->UUID {
+        let ledger=try syncLedger(), entries=ledger.entries
+        if entries[id]?.restoredLocalOnly != true, try localCrop(id) != nil {
+            return id // Never replace an existing valid local image.
         }
-        // Keep the local-only reservation on failure or interruption. A
-        // backup retry can complete the same UUID/digest without allowing upload.
-        guard commit(.init(image:image,data:crop.data,ext:crop.ext),id:id,savePerson:{true}) else{throw Failure.storage}
+        let image=try Self.validatedTransfer(crop.data,ext:crop.ext,pixels:crop.pixels,digest:crop.digest)
+        let candidates=entries.keys.sorted{$0.uuidString<$1.uuidString}.filter { key in
+            guard key != id, let entry=entries[key] else{return false}
+            return entry.backupSourceID==id && entry.restoredLocalOnly != true &&
+                (entry.account==nil || entry.account==ledger.lastAccount) && !entry.deleted && entry.digest==crop.digest
+        }
+        var reservation:UUID?
+        for key in candidates {
+            if let existing=try localCrop(key) {
+                if existing==crop {return key}
+            } else if reservation==nil { reservation=key }
+        }
+        let replacement=reservation ?? UUID()
+        if reservation==nil {
+            var updated=entries
+            updated[replacement] = .init(account:nil,digest:crop.digest,deleted:false,backupSourceID:id)
+            try saveSyncEntries(updated)
+        }
+        // Durable reservation permits a retry after interruption without
+        // duplicate IDs. Normal account verification/binding happens in sync.
+        guard commit(.init(image:image,data:crop.data,ext:crop.ext),id:replacement,savePerson:{true}) else{throw Failure.storage}
+        return replacement
     }
 
     private func path(_ id: UUID, _ ext: String) -> URL {
@@ -589,14 +604,14 @@ struct ManualDialogueUserImageStore {
         for id in ids() where ledger.entries[id]?.account==nil && ledger.entries[id]?.restoredLocalOnly != true {
             let prior=ledger.lastAccount ?? account
             let digest=(try? localCrop(id))?.digest
-            ledger.entries[id] = .init(account:prior,digest:digest,deleted:false);changed=true
+            ledger.entries[id] = .init(account:prior,digest:digest,deleted:false,backupSourceID:ledger.entries[id]?.backupSourceID);changed=true
         }
         if changed{ledger.lastAccount=account;try saveSyncLedger(ledger)}
     }
     func bind(_ id:UUID,account:String,digest:String)throws {
         var entries=try syncEntries()
         if let old=entries[id] {guard !old.deleted,old.restoredLocalOnly != true,old.account==nil || old.account==account,old.digest==nil || old.digest==digest else{throw Failure.storage}}
-        let entry=SyncEntry(account:account,digest:digest,deleted:false);if entries[id] != entry {entries[id]=entry;try saveSyncEntries(entries)}
+        let entry=SyncEntry(account:account,digest:digest,deleted:false,backupSourceID:entries[id]?.backupSourceID);if entries[id] != entry {entries[id]=entry;try saveSyncEntries(entries)}
     }
     private func rememberDeletion(_ id:UUID,account:String?=nil)throws {
         var entries=try syncEntries();let old=entries[id]
@@ -3267,25 +3282,52 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             }
         }
     }
+    private func liveAliasOwners(_ entry:AIAnalysisRealmStore.AliasReviewEntry) throws -> [AIAnalysisPerson] {
+        try RealmUtil.RealmBlock {realm -> Result<[AIAnalysisPerson],Error> in Result {
+            let fresh=try AIAnalysisRealmStore.snapshot(realm:realm,novelID:novelID,chapter:entry.chapter)
+            guard AIAnalysisRealmStore.aliasReviews(realm:realm,novelID:novelID).contains(entry),
+                  entry.verifies(in:fresh) else{throw CharacterAliasError.stale}
+            return AIPersonMatching.exact(entry.suggestion.name,in:fresh.people)
+        }}.get()
+    }
+    private func registeredAliasDescription(_ name:String,owner:AIAnalysisPerson) -> String {
+        if owner.name==name.trimmingCharacters(in:.whitespacesAndNewlines) {
+            return String(format:NSLocalizedString("AIAlias_RegisteredName",value:"“%@” is the registered name of this character.",comment:"Existing character’s own name"),owner.name)
+        }
+        return String(format:NSLocalizedString("AIAlias_RegisteredAlias",value:"“%1$@” is an alias of the registered character “%2$@”.",comment:"Alias and current registered owner"),name,owner.name)
+    }
+    fileprivate func aliasRegisteredOwnerDescription(_ entry:AIAnalysisRealmStore.AliasReviewEntry) -> String? {
+        let candidates=people.map{AIAnalysisPerson(id:$0.id,name:$0.name,speakerID:$0.speakerID,aliases:$0.aliases)}
+        let owners=AIPersonMatching.exact(entry.suggestion.name,in:candidates)
+        guard owners.count==1,let owner=owners.first,owner.id != entry.suggestion.personID else{return nil}
+        return registeredAliasDescription(entry.suggestion.name,owner:owner)
+    }
     fileprivate func reviewAlias(_ entry:AIAnalysisRealmStore.AliasReviewEntry) {
         let currentReviews=aliasReviewRows()
         guard currentReviews.contains(entry),let target=people.first(where:{$0.id==entry.suggestion.personID}) else {
             maintenanceError(CharacterAliasError.stale);return
         }
-        let matches=people.filter{$0.name==entry.suggestion.name || $0.aliases.contains(entry.suggestion.name)}
+        let matches:[AIAnalysisPerson]
+        do {matches=try liveAliasOwners(entry)} catch {maintenanceError(error);return}
         let title=String(format:NSLocalizedString("AIAlias_Pair",value:"%@ → %@?",comment:"Possible same person"),entry.suggestion.name,target.name)
         let evidence=String(format:NSLocalizedString("AIAlias_Evidence",value:"Page %d: %@",comment:"Alias evidence"),entry.chapter,entry.suggestion.evidence)
         let ambiguousAI=currentReviews.contains{$0.chapter==entry.chapter && $0.suggestion.name==entry.suggestion.name && $0.suggestion.personID != entry.suggestion.personID}
         let instruction=matches.count>1 ? NSLocalizedString("AIAlias_AmbiguousRegistered",value:"Several registered people use this name. Check their entries before merging.",comment:"Alias review") : ambiguousAI ? NSLocalizedString("AIAlias_AmbiguousAI",value:"The AI suggested several people for this name. Check the quote and other suggestions before deciding.",comment:"Alias review") : NSLocalizedString("AIAlias_Uncertain",value:"The AI found a possible match. The quotation does not prove these are the same person.",comment:"Alias review")
-        let alert=UIAlertController(title:title,message:evidence+"\n\n"+instruction,preferredStyle:.alert)
+        let ownerText=matches.count==1 ? matches.first.map{registeredAliasDescription(entry.suggestion.name,owner:$0)} : nil
+        let alert=UIAlertController(title:title,message:[ownerText,evidence,instruction].compactMap{$0}.joined(separator:"\n\n"),preferredStyle:.alert)
         if matches.isEmpty {
             alert.addAction(UIAlertAction(title:NSLocalizedString("AIAlias_Edit",value:"Review alias in name editor",comment:"Alias review"),style:.default){[weak self] _ in
                 self?.nameDialog(person:target,proposedAlias:entry)
             })
         } else if matches.count==1,let source=matches.first,source.id != target.id {
-            alert.addAction(UIAlertAction(title:NSLocalizedString("AIAlias_ReviewMerge",value:"Review merge",comment:"Alias review"),style:.default){[weak self] _ in
-                guard let self,self.aliasReviewRows().contains(entry) else{return}
-                self.mergePerson(source,targetID:target.id,proposedAlias:entry)
+            let mergeAction=String(format:NSLocalizedString("AIAlias_ReviewNamedMerge",value:"Review merging %1$@ into %2$@",comment:"Source and survivor"),source.name,target.name)
+            alert.addAction(UIAlertAction(title:mergeAction,style:.default){[weak self] _ in
+                guard let self else{return}
+                do {
+                    guard try self.liveAliasOwners(entry)==[source],
+                          let sourcePerson=self.people.first(where:{$0.id==source.id}) else{throw CharacterAliasError.stale}
+                    self.mergePerson(sourcePerson,targetID:target.id,proposedAlias:entry)
+                } catch {self.maintenanceError(error)}
             })
         }
         alert.addAction(UIAlertAction(title:NSLocalizedString("AIAlias_Dismiss",value:"Dismiss suggestion",comment:"Alias review"),style:.destructive){[weak self] _ in
@@ -3777,7 +3819,11 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
         else if path.section == 3 {
             let entry=aliasReviewEntries[path.row]
             cell.textLabel?.text=String(format:NSLocalizedString("AIAlias_Pair",value:"%@ → %@?",comment:"Possible same person"),entry.suggestion.name,entry.targetName)
-            cell.detailTextLabel?.text=String(format:NSLocalizedString("AIAlias_Evidence",value:"Page %d: %@",comment:"Alias evidence"),entry.chapter,entry.suggestion.evidence)
+            let evidence=String(format:NSLocalizedString("AIAlias_Evidence",value:"Page %d: %@",comment:"Alias evidence"),entry.chapter,entry.suggestion.evidence)
+            let owner=editor?.aliasRegisteredOwnerDescription(entry)
+            cell.detailTextLabel?.text=[owner,evidence].compactMap{$0}.joined(separator:"\n")
+            cell.detailTextLabel?.numberOfLines=0
+            cell.accessibilityLabel=[cell.textLabel?.text,owner,evidence].compactMap{$0}.joined(separator:"。")
             cell.accessibilityIdentifier="ManualPeopleAliasSuggestion-\(path.row)"
         }
         else { cell.textLabel?.text = editor?.staleRows()[path.row]; cell.detailTextLabel?.text = NSLocalizedString("DialogueRule_InactiveHelp", value: "The text or detection rule no longer matches this assignment. It is kept but not applied. Restoring the matching text and rule reactivates it. Tap to delete the record.", comment: "") }
@@ -3903,6 +3949,9 @@ enum ManualDialogueUITestFixture {
                             let person = RealmManualDialoguePerson()
                             person.id = id; person.name = name; person.novelID = novelID
                             if ProcessInfo.processInfo.arguments.contains("-ManualDialoguePostAIAudioFixture") {person.speakerID=buffered.name}
+                            if id=="p-b",ProcessInfo.processInfo.arguments.contains("-ManualDialogueAliasExistingOwnerFixture") {
+                                person.aliases.append("エーさん")
+                            }
                             realm.add(person, update: .modified)
                         }
                     }

@@ -66,6 +66,26 @@ final class NovelSpeakerUITests: XCTestCase {
         XCTAssertTrue(row.exists)
     }
 
+    func testBackupRestoreOpensDocumentPicker() throws {
+        app.launchArguments += ["-AppleLanguages", "(ja)", "-AppleLocale", "ja_JP"]
+        app.launch()
+        let settings = app.buttons["設定"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 30))
+        settings.tap()
+        let row = app.tables.cells.containing(.staticText, identifier: "バックアップファイルから復元……").firstMatch
+        for _ in 0..<25 {
+            if row.exists && row.isHittable { break }
+            app.tables.firstMatch.swipeUp()
+        }
+        XCTAssertTrue(row.isHittable)
+        row.tap()
+        let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["キャンセル", "Cancel"])).firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10))
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(row.isHittable)
+    }
+
     func testLaunchOnSimulator() throws {
         app.launch()
         XCTAssertTrue(app.waitForExistence(timeout: 30))

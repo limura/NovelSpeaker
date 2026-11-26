@@ -26,7 +26,7 @@ struct CreateNovelSpeakerBackupIntent: AppIntent {
         // CreateBackupData は一時ディレクトリに ZIP を生成する。
         // Intent の完了後も「ファイルに保存」等の後続アクションから読めるよう、
         // IntentFile の自動削除は行わない。
-        let backupType = UTType("com.limuraproducts.novelspeaker.backupdataziputi") ?? .zip
+        let backupType = NovelSpeakerUtility.backupArchiveContentType
         var file = IntentFile(
             fileURL: backupURL,
             filename: backupURL.lastPathComponent,

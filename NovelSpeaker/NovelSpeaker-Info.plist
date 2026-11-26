@@ -92,6 +92,7 @@
 			<key>LSItemContentTypes</key>
 			<array>
 				<string>com.limuraproducts.novelspeaker.backupdataziputi</string>
+				<string>com.limuraproducts.novelspeaker.backupdocumentarchive</string>
 			</array>
 		</dict>
 		<dict>
@@ -309,6 +310,22 @@
 			<dict>
 				<key>public.filename-extension</key>
 				<string>novelspeaker-backup+zip</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.content</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>NovelSpeaker Backup Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>com.limuraproducts.novelspeaker.backupdocumentarchive</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<string>novelspeaker-backup-zip</string>
 			</dict>
 		</dict>
 	</array>

@@ -5230,9 +5230,18 @@ extension IntegratedDialogueUITests {
     }
 
     func testOrdinaryPeopleAIShowsGroundedAliasAndOpensNameEditorWithoutAutoMerge() {
+        checkOrdinaryGroundedAlias(registeredOwner:false)
+    }
+
+    func testOrdinaryPeopleAINamesRegisteredAliasOwnerBeforeMergePreview() {
+        checkOrdinaryGroundedAlias(registeredOwner:true)
+    }
+
+    private func checkOrdinaryGroundedAlias(registeredOwner:Bool) {
         continueAfterFailure=false
         let app=XCUIApplication()
         app.launchArguments=["-ManualDialogueUITesting","-ManualDialogueUITestingReset","-ManualDialogueAICompletion","-ManualDialogueBatchFixture","-ManualDialogueBatchFast","-ManualDialogueAliasSuggestionFixture","-AppleLanguages","(ja)","-AppleLocale","ja_JP"]
+        if registeredOwner {app.launchArguments.append("-ManualDialogueAliasExistingOwnerFixture")}
         app.launch()
         let entry=app.buttons["ManualDialoguePeople"],ai=app.buttons["ManualPeopleAI"]
         XCTAssertTrue(entry.waitForExistence(timeout:30));entry.tap()
@@ -5247,9 +5256,23 @@ extension IntegratedDialogueUITests {
         dismissAICompletion(app,people:1,dialogue:0)
         let row=app.cells["ManualPeopleAliasSuggestion-0"]
         for _ in 0..<5 where !row.isHittable {app.swipeUp()}
-        XCTAssertTrue(row.waitForExistence(timeout:12),app.debugDescription);row.tap()
+        XCTAssertTrue(row.waitForExistence(timeout:12),app.debugDescription)
+        let ownerText="「エーさん」は登録済みの「Synthetic B」の別名です"
+        if registeredOwner {XCTAssertTrue(row.label.contains(ownerText),row.label)}
+        row.tap()
         let review=app.alerts.firstMatch
         XCTAssertTrue(review.staticTexts.containing(NSPredicate(format:"label CONTAINS %@","Synthetic Aはエーさんと呼ばれていた。")).firstMatch.exists)
+        if registeredOwner {
+            XCTAssertTrue(review.staticTexts.containing(NSPredicate(format:"label CONTAINS %@",ownerText)).firstMatch.exists)
+            XCTAssertFalse(review.buttons["名前・別名の編集で確認"].exists)
+            review.buttons["Synthetic BをSynthetic Aへ統合する内容を確認"].tap()
+            let merge=app.alerts["人物を統合しますか？"]
+            XCTAssertTrue(merge.waitForExistence(timeout:8))
+            XCTAssertTrue(merge.staticTexts.containing(NSPredicate(format:"label CONTAINS %@","Synthetic BをSynthetic Aへ統合します。")).firstMatch.exists)
+            merge.buttons["キャンセル"].tap()
+            XCTAssertTrue(row.waitForExistence(timeout:8),"Preview and cancellation leave both characters and the suggestion intact.")
+            return
+        }
         review.buttons["名前・別名の編集で確認"].tap()
         let alias=app.textViews["ManualCharacterAliases"]
         XCTAssertTrue(alias.waitForExistence(timeout:8))

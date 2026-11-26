@@ -820,14 +820,14 @@ extension ImportFromWebPageViewController: WKDownloadDelegate {
                 self.present(activityViewController, animated: true, completion: nil)
             }
             
-            if ["novelspeaker-backup-json", "novelspeaker-backup+json", "novelspeaker-backup+zip"].contains(path.pathExtension) {
+            if NovelSpeakerUtility.BackupFileKind(url:path) != nil {
                 NiftyUtility.EasyDialogTwoButton(viewController: self, title: NSLocalizedString("ImportFromWebPageViewController_DidDownloadNovelSpeakerBackupFileTitle", comment: "ことせかい バックアップファイルのダウンロード"), message: NSLocalizedString("ImportFromWebPageViewController_DidDownloadNovelSpeakerBackupFileMessage", comment: "ダウンロードされたファイルは ことせかい のバックアップファイルのようです。このまま適用しますか？"), button1Title: NSLocalizedString("ImportFromWebPageViewController_DidDownloadNovelSpeakerBackupFileCancel", comment: "適用しない(シェアメニューを開く)"), button1Action: {
                     DispatchQueue.main.async {
                         shareFile()
                     }
                 }, button2Title: NSLocalizedString("ImportFromWebPageViewController_DidDownloadNovelSpeakerBackupFileOK", comment: "適用する")) {
                     DispatchQueue.main.async {
-                        NovelSpeakerUtility.ProcessURL(url: path)
+                        NovelSpeakerUtility.ProcessNovelSpeakerBackupFile(url:path,alreadyConfirmed:true)
                     }
                 }
                 return

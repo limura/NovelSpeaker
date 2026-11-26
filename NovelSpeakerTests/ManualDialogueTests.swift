@@ -775,6 +775,32 @@ extension ManualDialogueTests {
         cloud.current="account-a";var running=true;cloud.beforeReturn={running=false}
         let offDuringReceive=ManualDialogueCropSync(store:c,transport:cloud,enabled:{running},references:{[later]})
         do{try await offDuringReceive.syncOnce();XCTFail("disabled callback")}catch{};XCTAssertNil(c.image(later));XCTAssertNil(try c.syncEntries()[later]);cloud.beforeReturn=nil
+
+        let restoredCloud=Mock(),restoredSource=ManualDialogueUserImageStore(directory:root.appendingPathComponent("restored-source")),restoredPeer=ManualDialogueUserImageStore(directory:root.appendingPathComponent("restored-peer"))
+        let deletedPortraitID=UUID()
+        XCTAssertTrue(restoredSource.commit(crop,id:deletedPortraitID,savePerson:{true}))
+        let archived=try XCTUnwrap(restoredSource.localCrop(deletedPortraitID))
+        try restoredSource.bind(deletedPortraitID,account:"account-a",digest:archived.digest)
+        try restoredSource.removeUnused(deletedPortraitID,usage:{0},reserved:{false})
+        let fresh=try restoredSource.restoreBackupCrop(archived,id:deletedPortraitID)
+        var restoreSyncEnabled=false
+        let source=ManualDialogueCropSync(store:restoredSource,transport:restoredCloud,enabled:{restoreSyncEnabled},references:{[fresh]})
+        let peer=ManualDialogueCropSync(store:restoredPeer,transport:restoredCloud,enabled:{true},references:{[fresh]})
+        try await source.syncOnce()
+        XCTAssertEqual(restoredCloud.calls,0)
+        XCTAssertEqual(try restoredSource.localCrop(fresh),archived)
+        do{try await peer.syncOnce();XCTFail("person ref without bytes must retry")}catch{}
+        restoreSyncEnabled=true
+        try await source.syncOnce();try await peer.syncOnce()
+        XCTAssertEqual(restoredCloud.uploads,1)
+        XCTAssertEqual(try restoredPeer.localCrop(fresh),archived)
+        XCTAssertEqual(restoredCloud.records["account-a"]?[deletedPortraitID]?.header.deleted,true)
+        XCTAssertEqual(try restoredSource.restoreBackupCrop(archived,id:deletedPortraitID),fresh)
+        restoredCloud.current="account-b"
+        try await source.syncOnce()
+        XCTAssertNil(restoredCloud.records["account-b"]?[fresh])
+        XCTAssertNil(restoredCloud.records["account-b"]?[deletedPortraitID])
+
     }
 
     func testUserAvatarSameSourceOnTwoDevicesHasDifferentLocalIDs() throws {

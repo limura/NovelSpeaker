@@ -4522,7 +4522,9 @@ Version 2.6.3
 "AIAlias_AmbiguousRegistered" = "この名前を使う登録済み人物が複数います。統合する前に人物一覧で確認してください。";
 "AIAlias_Uncertain" = "AIが同一人物の可能性を見つけました。引用を確認して判断してください。";
 "AIAlias_Edit" = "名前・別名の編集で確認";
-"AIAlias_ReviewMerge" = "統合内容を確認";
+"AIAlias_ReviewNamedMerge" = "%1$@を%2$@へ統合する内容を確認";
+"AIAlias_RegisteredName" = "「%@」は登録済みの人物名です";
+"AIAlias_RegisteredAlias" = "「%1$@」は登録済みの「%2$@」の別名です";
 "AIAlias_Dismiss" = "候補を取り下げる";
 "AIAlias_Section" = "同一人物かもしれない候補";
 
@@ -4609,3 +4611,9 @@ Version 2.6.3
 "AIBatch_ProgressElapsed" = "経過時間：%@";
 "AIBatch_ProgressHistoryTitle" = "完了した処理（新しい順）";
 "AIBatch_ProgressHistoryEntry" = "%dページ · %@ · %@";
+
+"SettingsViewController_RestoreBackupFromFiles" = "バックアップファイルから復元……";
+
+"BackupRestore_ConfirmTitle" = "バックアップから復元しますか？";
+"BackupRestore_ConfirmFile" = "「%@」から復元します。アプリ内のデータが変更されることがあります。";
+"BackupRestore_ConfirmAction" = "復元する";

@@ -9,6 +9,7 @@
 import UIKit
 #if !os(watchOS)
 import WebKit
+import UniformTypeIdentifiers
 #endif
 import SSZipArchive
 import RealmSwift
@@ -1185,6 +1186,32 @@ class NovelSpeakerUtility: NSObject {
     #endif
 
     #if !os(watchOS)
+    static let backupArchiveExtension="novelspeaker-backup-zip"
+    static var backupArchiveContentType:UTType {
+        UTType(exportedAs:"com.limuraproducts.novelspeaker.backupdocumentarchive",conformingTo:.data)
+    }
+    static var legacyBackupArchiveContentType:UTType {
+        UTType(exportedAs:"com.limuraproducts.novelspeaker.backupdataziputi",conformingTo:.zip)
+    }
+    enum BackupFileKind:Equatable {
+        case archive,json
+        init?(url:URL) {
+            switch url.pathExtension.lowercased() {
+            case NovelSpeakerUtility.backupArchiveExtension,"novelspeaker-backup+zip":
+                // ZIP extraction uses a filesystem path, so a Web download
+                // must supply the completed local file.
+                guard url.isFileURL else{return nil}
+                self = .archive
+            case "novelspeaker-backup-json","novelspeaker-backup+json":
+                // Retain the legacy shared HTTP(S) JSON route; its reader
+                // accepts a URL directly, unlike the archive reader.
+                guard url.isFileURL || ["http","https"].contains(url.scheme?.lowercased() ?? "") else{return nil}
+                self = .json
+            default:return nil
+            }
+        }
+    }
+
     @discardableResult
     @objc public static func ProcessURL(url:URL?) -> Bool {
         guard let url = url else { return false }
@@ -1192,7 +1219,7 @@ class NovelSpeakerUtility: NSObject {
         if let scheme = url.scheme, scheme == "novelspeaker" || scheme == "limuraproducts.novelspeaker" {
             return ProcessNovelSpeakerURLScheme(url: url)
         }
-        if ["novelspeaker-backup-json", "novelspeaker-backup+json", "novelspeaker-backup+zip"].contains(url.pathExtension) {
+        if BackupFileKind(url:url) != nil {
             return ProcessNovelSpeakerBackupFile(url:url)
         }
         if url.pathExtension == "pdf" {
@@ -2813,16 +2840,17 @@ class NovelSpeakerUtility: NSObject {
         if let bookshelf = toplevelDictionary.object(forKey: "bookshelf") as? NSArray {
             RestoreNovel_V_2_1_0(bookshelf:bookshelf, progressUpdate:progressUpdate, extractedDirectory:extractedDirectory,speakerIDMap:restoredSpeakerIDs)
         }
+        let cropRemaps:[UUID:UUID]
+        do {cropRemaps=try ManualDialoguePortraitBackup.install(restoredCrops,store:portraitStore)}
+        catch {progressUpdate(error.localizedDescription);return false}
         if let data = toplevelDictionary.object(forKey: "manual_dialogue") as? [String:Any] {
             var restoreFailure: Error?
             RealmUtil.Write { realm in
-                do { try ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: restoredSpeakerIDs) }
+                do { try ManualDialogueStore.restore(realm: realm, data: data, speakerIDMap: restoredSpeakerIDs,restoredCropIDs:cropRemaps) }
                 catch { restoreFailure = error }
             }
             if let restoreFailure { progressUpdate(restoreFailure.localizedDescription); return false }
         }
-        do {try ManualDialoguePortraitBackup.install(restoredCrops,store:portraitStore)}
-        catch {progressUpdate(error.localizedDescription);return false}
         return true
     }
 
@@ -2881,8 +2909,48 @@ class NovelSpeakerUtility: NSObject {
         return ProcessNovelSpeakerBackupFile_JSONType(url: temporaryDirectory.appendingPathComponent("backup_data.json"), progressUpdate: progressUpdate, extractedDirectory: temporaryDirectory, voiceWarnings: voiceWarnings, portraitStore:portraitStore)
     }
 
-    static func ProcessNovelSpeakerBackupFile(url:URL) -> Bool {
-        guard let viewController = NiftyUtility.GetToplevelViewController(controller: nil) else { return false }
+    /// Keep the file-provider lease alive while the user decides and until the
+    /// asynchronous reader finishes. A picker copy or local URL needs no lease.
+    private final class BackupInput {
+        let url:URL
+        private let scoped:Bool
+        init(_ url:URL) {self.url=url;scoped=url.startAccessingSecurityScopedResource()}
+        deinit {if scoped {url.stopAccessingSecurityScopedResource()}}
+    }
+
+    @discardableResult
+    static func ProcessNovelSpeakerBackupFile(url:URL, alreadyConfirmed:Bool=false) -> Bool {
+        guard let kind=BackupFileKind(url:url) else{return false}
+        let input=BackupInput(url)
+        DispatchQueue.main.async {
+            guard let presenter=NiftyUtility.GetToplevelViewController(controller:nil) else{return}
+            if alreadyConfirmed {restoreBackupFile(input,kind:kind,on:presenter);return}
+            let alert=UIAlertController(
+                title:NSLocalizedString("BackupRestore_ConfirmTitle",value:"Restore from backup?",comment:""),
+                message:String(format:NSLocalizedString("BackupRestore_ConfirmFile",value:"Restore from “%@”? Data in the app may change.",comment:""),url.lastPathComponent),
+                preferredStyle:.alert)
+            alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel",value:"Cancel",comment:""),style:.cancel){_ in
+                withExtendedLifetime(input) {}
+            })
+            alert.addAction(UIAlertAction(title:NSLocalizedString("BackupRestore_ConfirmAction",value:"Restore",comment:""),style:.default){[weak alert,weak presenter] _ in
+                DispatchQueue.main.async {
+                    let begin={
+                        guard let presenter,presenter.viewIfLoaded?.window != nil else{return}
+                        restoreBackupFile(input,kind:kind,on:presenter)
+                    }
+                    if let alert,alert.presentingViewController != nil {
+                        if let transition=alert.transitionCoordinator,
+                           transition.animate(alongsideTransition:nil,completion:{_ in begin()}) {return}
+                        alert.dismiss(animated:false,completion:begin)
+                    } else {begin()}
+                }
+            })
+            presenter.present(alert,animated:true)
+        }
+        return true
+    }
+
+    private static func restoreBackupFile(_ input:BackupInput,kind:BackupFileKind,on viewController:UIViewController) {
         var builder = NiftyUtility.EasyDialogBuilder(viewController)
         let titleTag = 100
         let messageTag = 101
@@ -2917,18 +2985,16 @@ class NovelSpeakerUtility: NSObject {
                         }
                         NovelSpeakerNotificationTool.AnnounceGlobalStateChanged()
                     }
-                    let isSecureUrl = url.startAccessingSecurityScopedResource()
-                    defer { if isSecureUrl { url.stopAccessingSecurityScopedResource() } }
-                    if url.pathExtension == "novelspeaker-backup+zip" {
-                        ProcessNovelSpeakerBackupFile_ZIPType(url: url, progressUpdate: applyProgress(text:), voiceWarnings: { voiceResult = $0 })
+                    defer {withExtendedLifetime(input) {}}
+                    if kind == .archive {
+                        ProcessNovelSpeakerBackupFile_ZIPType(url: input.url, progressUpdate: applyProgress(text:), voiceWarnings: { voiceResult = $0 })
                         return
                     }else{
-                        ProcessNovelSpeakerBackupFile_JSONType(url: url, progressUpdate: applyProgress(text:), extractedDirectory: nil, voiceWarnings: { voiceResult = $0 })
+                        ProcessNovelSpeakerBackupFile_JSONType(url: input.url, progressUpdate: applyProgress(text:), extractedDirectory: nil, voiceWarnings: { voiceResult = $0 })
                     }
                 }
             }
         }
-        return true
     }
     #endif
 
@@ -3373,7 +3439,7 @@ class NovelSpeakerUtility: NSObject {
             print("zip file create error", zipFilePath.absoluteString)
             return nil
         }
-        let backupFilePath = NiftyUtility.GetTemporaryFilePath(fileName: String.init(format: "%@%@.novelspeaker-backup+zip", fileNamePrefix, dateString))
+        let backupFilePath = NiftyUtility.GetTemporaryFilePath(fileName: String.init(format: "%@%@.%@", fileNamePrefix, dateString, Self.backupArchiveExtension))
         do {
             try FileManager.default.moveItem(at: zipFilePath, to: backupFilePath)
         }catch let err{
@@ -5512,12 +5578,19 @@ enum ManualDialoguePortraitBackup {
             return Entry(id:id,crop:.init(data:data,ext:ext,pixels:pixels,digest:digest))
         }
     }
-    static func install(_ entries:[Entry],store:ManualDialogueUserImageStore)throws {
-        func write()throws {for entry in entries {try store.installBackup(entry.crop,id:entry.id)}}
-        // The image editor and sync coordinator write on main. Serialize the
-        // final bounded file/ledger installation with those existing writers.
-        guard !entries.isEmpty else{return}
-        if Thread.isMainThread {try write()}
-        else {try DispatchQueue.main.sync(execute:write)}
+    static func install(_ entries:[Entry],store:ManualDialogueUserImageStore)throws->[UUID:UUID] {
+        func write()throws->[UUID:UUID] {
+            var remaps:[UUID:UUID]=[:]
+            for entry in entries {
+                let restored=try store.restoreBackupCrop(entry.crop,id:entry.id)
+                if restored != entry.id {remaps[entry.id]=restored}
+            }
+            return remaps
+        }
+        // Serialize the final file/ledger writes with the image editor and
+        // sync coordinator. Do not hold the Realm transaction while waiting.
+        guard !entries.isEmpty else{return [:]}
+        if Thread.isMainThread {return try write()}
+        return try DispatchQueue.main.sync(execute:write)
     }
 }
