@@ -667,11 +667,8 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
                     }
             }, failedAction: nil)
         }
-        NovelSpeakerUtility.GetAppStoreAppVersionInfo { date, version, err in
-            if let latestVersion = version,
-               let infoDictionary = Bundle.main.infoDictionary,
-               let shortVersion = infoDictionary["CFBundleShortVersionString"] as? String,
-               latestVersion != shortVersion {
+        NiftyUtility.hasAppStoreUpdate { hasUpdate in
+            if hasUpdate {
                 DispatchQueue.main.async {
                     if let labelRow = self.form.rowBy(tag: "HiddenUpdateVersionAliveLabelRow") as? LabelRow {
                         labelRow.title = NSLocalizedString(

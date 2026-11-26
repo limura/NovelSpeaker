@@ -168,16 +168,8 @@ class NiftyUtility: NSObject {
                         }
                     }
                 }
-                NovelSpeakerUtility.GetAppStoreAppVersionInfo { date, versionString, err in
-                    let isValidVersion:Bool
-                    if let latestVersion = versionString, let infoDictionary = Bundle.main.infoDictionary,
-                       let shortVersion = infoDictionary["CFBundleShortVersionString"] as? String,
-                       latestVersion != shortVersion {
-                        isValidVersion = false
-                    }else{
-                        isValidVersion = true
-                    }
-                    if isValidVersion {
+                NiftyUtility.hasAppStoreUpdate { hasUpdate in
+                    if !hasUpdate {
                         DispatchQueue.main.async {
                             dialog.dismiss(animated: false) {
                                 CreateMail()
@@ -2496,46 +2488,115 @@ class NiftyUtility: NSObject {
     }
     
     #if !os(watchOS)
-    static func GetAppStoreAppVersionInfo(appStoreURL:URL, cacheFileName: String, expireTimeinterval: TimeInterval, completion: @escaping (Date?, String?, Error?) -> Bool) {
-        NovelSpeakerUtility.GetNovelSpeakerRemoteConfig { remoteConfig in
-            if let latestVersion = remoteConfig.latestVersion {
-                _ = completion(nil, latestVersion, nil)
-                return
+    static func hasAppStoreUpdate(completion: @escaping (Bool) -> Void) {
+        Task { @MainActor in
+            // Neither StoreKit nor the public lookup should hold up opening a report.
+            var completed = false
+            func finish(_ hasUpdate: Bool) {
+                guard !completed else { return }
+                completed = true
+                completion(hasUpdate)
             }
-            let defaultAppStoreWebPageXpath = NovelSpeakerUtility.AppStoreWebPageXpath()
-            let lastUpdateDateXpath = remoteConfig.appStoreWebPageXpath?.latestDate ?? defaultAppStoreWebPageXpath.latestDate!
-            let lastUpdateVersionXpath = remoteConfig.appStoreWebPageXpath?.latestShortVersion ?? defaultAppStoreWebPageXpath.latestShortVersion!
-            FileCachedHttpGet(url: appStoreURL, cacheFileName: cacheFileName, expireTimeinterval: expireTimeinterval) { content in
-                guard let html = String(data: content, encoding: .utf8), let htmlDocument = try? HTML(html: html, encoding: .utf8) else {
-                    _ = completion(nil, nil, NovelSpeakerUtility.GenerateNSError(msg: "GetAppStoreAppVersionInfo() decode data failed. content length: \(content.count)"))
-                    return false
+            let lookup = Task { @MainActor in
+                guard let storefront = await Storefront.current,
+                      let country = AppStoreVersionLookup.countryCode(storefront.countryCode),
+                      let installed = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+                      !Task.isCancelled,
+                      let listing = await AppStoreVersionLookup.shared.listing(country: country) else {
+                    finish(false)
+                    return
                 }
-                
-                let lastUpdateDateString = FilterXpathWithConvertString(xmlDocument: htmlDocument, xpath: lastUpdateDateXpath)
-                let lastUpdateDate:Date?
-                if let decodedDate = ISO8601String2Date(iso8601String: lastUpdateDateString) {
-                    lastUpdateDate = decodedDate
-                }else{
-                    lastUpdateDate = nil
+                let os = ProcessInfo.processInfo.operatingSystemVersion
+                finish(AppStoreVersionLookup.shouldOfferUpdate(listing, installed: installed,
+                    operatingSystem: "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) {
+                if !completed {
+                    finish(false)
+                    lookup.cancel()
                 }
-                
-                let latestVersionPString = FilterXpathWithConvertString(xmlDocument: htmlDocument, xpath: lastUpdateVersionXpath)
-                let regex = try! NSRegularExpression(pattern: "\\d+(\\.\\d+)+")
-                let results = regex.matches(in: latestVersionPString, range: NSRange(location: 0, length: latestVersionPString.utf16.count))
-                let latestVersion:String?
-                if let result = results.first {
-                    latestVersion = (latestVersionPString as NSString).substring(with: result.range)
-                }else{
-                    latestVersion = nil
-                }
-                return completion(lastUpdateDate, latestVersion, nil)
-            } failedAction: { err in
-                _ = completion(nil, nil, err)
             }
         }
     }
     #endif
 }
+
+#if !os(watchOS)
+actor AppStoreVersionLookup {
+    static let shared = AppStoreVersionLookup()
+    private static let appID = 914344185
+    private static let bundleID = "com.limuraproducts.novelspeaker"
+
+    struct Listing: Decodable {
+        let trackId: Int
+        let bundleId: String
+        let version: String
+        let minimumOsVersion: String
+    }
+    private struct Response: Decodable {
+        let resultCount: Int
+        let results: [Listing]
+    }
+
+    private var cache: [String: (listing: Listing, expires: TimeInterval)] = [:]
+    private let session: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 5
+        configuration.timeoutIntervalForResource = 5
+        return URLSession(configuration: configuration)
+    }()
+
+    nonisolated static func countryCode(_ alpha3: String) -> String? {
+        guard alpha3.utf8.count == 3, alpha3.utf8.allSatisfy({ (65...90).contains($0) }) else { return nil }
+        let locale = Locale(identifier: "und_" + alpha3)
+        let code: String?
+        if #available(iOS 16.0, *) { code = locale.region?.identifier }
+        else { code = locale.regionCode }
+        guard let code, code.utf8.count == 2, code.utf8.allSatisfy({ (65...90).contains($0) }) else { return nil }
+        return code.lowercased()
+    }
+
+    nonisolated static func decode(_ data: Data) -> Listing? {
+        guard data.count <= 512 * 1024, let reply = try? JSONDecoder().decode(Response.self, from: data),
+              reply.resultCount == 1, reply.results.count == 1, let app = reply.results.first,
+              app.trackId == appID, app.bundleId == bundleID,
+              components(app.version) != nil, components(app.minimumOsVersion) != nil else { return nil }
+        return app
+    }
+
+    private nonisolated static func components(_ version: String) -> [Int]? {
+        let pieces = version.split(separator: ".", omittingEmptySubsequences: false)
+        guard (1...3).contains(pieces.count) else { return nil }
+        let numbers = pieces.compactMap { piece -> Int? in
+            guard (1...9).contains(piece.utf8.count), piece.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+            return Int(piece)
+        }
+        guard numbers.count == pieces.count else { return nil }
+        return numbers + Array(repeating: 0, count: 3 - numbers.count)
+    }
+
+    nonisolated static func shouldOfferUpdate(_ listing: Listing, installed: String, operatingSystem: String) -> Bool {
+        guard let available = components(listing.version), let current = components(installed),
+              let minimum = components(listing.minimumOsVersion), let system = components(operatingSystem) else { return false }
+        return current.lexicographicallyPrecedes(available) && !system.lexicographicallyPrecedes(minimum)
+    }
+
+    func listing(country: String) async -> Listing? {
+        if let hit = cache[country], ProcessInfo.processInfo.systemUptime < hit.expires { return hit.listing }
+        var query = URLComponents()
+        query.scheme = "https"
+        query.host = "itunes.apple.com"
+        query.path = "/lookup"
+        query.queryItems = [.init(name: "id", value: String(Self.appID)), .init(name: "country", value: country)]
+        guard let url = query.url,
+              let (data, response) = try? await session.data(from: url), let http = response as? HTTPURLResponse,
+              http.statusCode == 200, http.url?.scheme == "https", http.url?.host == "itunes.apple.com",
+              let app = Self.decode(data) else { return nil }
+        cache[country] = (app, ProcessInfo.processInfo.systemUptime + 30 * 60)
+        return app
+    }
+}
+#endif
 
 extension String {
     /// startIndex 以上 endIndex以下 部分の文字を取り出して返します。

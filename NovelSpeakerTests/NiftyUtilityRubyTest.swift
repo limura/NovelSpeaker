@@ -33,3 +33,39 @@ class NiftyUtilityRubyTest: XCTestCase {
         XCTAssertEqual(result, "|漢字(かんじ)")
     }
 }
+
+final class AppStoreVersionLookupTest: XCTestCase {
+    private func fixture(version: String = "2.15.0", minimum: String = "16.0",
+                         id: Int = 914344185, bundle: String = "com.limuraproducts.novelspeaker") -> Data {
+        Data("""
+        {"resultCount":1,"results":[{"trackId":\(id),"bundleId":"\(bundle)","version":"\(version)","minimumOsVersion":"\(minimum)"}]}
+        """.utf8)
+    }
+
+    func testOnlyNewerSupportedStoreVersionRecommendsUpdate() throws {
+        let listing = try XCTUnwrap(AppStoreVersionLookup.decode(fixture(version: "2.10.0")))
+        XCTAssertTrue(AppStoreVersionLookup.shouldOfferUpdate(listing, installed: "2.9.9", operatingSystem: "16.0"))
+        XCTAssertFalse(AppStoreVersionLookup.shouldOfferUpdate(listing, installed: "2.10", operatingSystem: "16.0"))
+        XCTAssertFalse(AppStoreVersionLookup.shouldOfferUpdate(listing, installed: "2.10.1", operatingSystem: "16.0"))
+        XCTAssertFalse(AppStoreVersionLookup.shouldOfferUpdate(listing, installed: "2.9.9", operatingSystem: "15.7"))
+        XCTAssertFalse(AppStoreVersionLookup.shouldOfferUpdate(listing, installed: "2.9 beta", operatingSystem: "16.0"))
+    }
+
+    func testLookupRejectsMissingWrongAndInvalidRecords() {
+        XCTAssertNil(AppStoreVersionLookup.decode(Data(#"{"resultCount":0,"results":[]}"#.utf8)))
+        XCTAssertNil(AppStoreVersionLookup.decode(fixture(id: 1)))
+        XCTAssertNil(AppStoreVersionLookup.decode(fixture(bundle: "another.app")))
+        XCTAssertNil(AppStoreVersionLookup.decode(fixture(version: "2..15")))
+        XCTAssertNil(AppStoreVersionLookup.decode(fixture(minimum: "invalid")))
+        XCTAssertNil(AppStoreVersionLookup.decode(Data("<html>Unavailable</html>".utf8)))
+    }
+
+    func testLookupUsesActualStorefrontAndDoesNotGuessUnknownRegion() {
+        XCTAssertEqual(AppStoreVersionLookup.countryCode("JPN"), "jp")
+        XCTAssertEqual(AppStoreVersionLookup.countryCode("USA"), "us")
+        XCTAssertEqual(AppStoreVersionLookup.countryCode("CHN"), "cn")
+        XCTAssertEqual(AppStoreVersionLookup.countryCode("GBR"), "gb")
+        XCTAssertNil(AppStoreVersionLookup.countryCode("ZZZ"))
+        XCTAssertNil(AppStoreVersionLookup.countryCode("JP"))
+    }
+}

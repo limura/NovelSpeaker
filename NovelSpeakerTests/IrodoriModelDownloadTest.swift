@@ -94,8 +94,9 @@ final class IrodoriModelDownloadTest: XCTestCase {
         let retained=await store.catalog();XCTAssertEqual(retained,changed)
         let restarted=IrodoriModelCatalogStore(root:root.appendingPathComponent("Catalog"),context:context,embedded:catalog())
         let offline=await restarted.catalog();XCTAssertEqual(offline,changed)
-        let legacy=try JSONDecoder().decode(NovelSpeakerUtility.NovelSpeakerRemoteConfig.self,from:Data("{\"latestVersion\":\"2.14.1\",\"irodoriModelCatalog\":false}".utf8))
-        XCTAssertEqual(legacy.latestVersion,"2.14.1")
+        let legacy=try JSONDecoder().decode(NovelSpeakerUtility.NovelSpeakerRemoteConfig.self,
+            from:Data(#"{"latestVersion":"2.14.1","appStoreWebPageXpath":"ignored","privacyTrackingBlockTargetHostArray":["example.org"],"irodoriModelCatalog":false}"#.utf8))
+        XCTAssertEqual(legacy.privacyTrackingBlockTargetHostArray,["example.org"])
         let malformed=await store.accept(legacy.irodoriModelCatalogData);XCTAssertFalse(malformed)
         let data=try JSONSerialization.data(withJSONObject:["irodoriModelCatalog":JSONSerialization.jsonObject(with:JSONEncoder().encode(changed))])
         let config=try JSONDecoder().decode(NovelSpeakerUtility.NovelSpeakerRemoteConfig.self,from:data)

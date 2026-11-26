@@ -4544,32 +4544,6 @@ class NovelSpeakerUtility: NSObject {
             }
         }
     }
-    #if !os(watchOS)
-    static func GetAppStoreAppVersionInfo(completion: @escaping (Date?, String?, Error?) -> Void) {
-        let appStoreURLString = "https://apps.apple.com/jp/app/%E3%81%93%E3%81%A8%E3%81%9B%E3%81%8B%E3%81%84/id914344185"
-        let cacheFileName = "NovelSpeaker_AppStore_Cache"
-        let cacheFileExpireTimeInterval:TimeInterval = 60*30
-        guard let appStoreURL = URL(string: appStoreURLString) else {
-            completion(nil, nil, GenerateNSError(msg: "can not decode URL String: \(appStoreURLString)"))
-            return
-        }
-        NiftyUtility.GetAppStoreAppVersionInfo(appStoreURL: appStoreURL, cacheFileName: cacheFileName, expireTimeinterval: cacheFileExpireTimeInterval) { date, version, err in
-            completion(date, version, err)
-            if version != nil {
-                return true
-            }
-            return false
-        }
-    }
-    #endif
-    struct AppStoreWebPageXpath : Decodable {
-        var latestDate:String?
-        var latestShortVersion:String?
-        init(){
-            latestDate = "//div[contains(@class,'whats-new__latest')]//time[@datetime]/@datetime"
-            latestShortVersion = "//div[contains(@class,'whats-new__latest')]//p[contains(@class,'whats-new__latest__version')]"
-        }
-    }
     /// Lossy only for this optional extension: invalid catalog data must not disable older RemoteConfig fields.
     struct IrodoriRemoteCatalogPayload: Decodable {
         let data: Data?
@@ -4596,8 +4570,6 @@ class NovelSpeakerUtility: NSObject {
         }
     }
     struct NovelSpeakerRemoteConfig : Decodable {
-        var appStoreWebPageXpath:AppStoreWebPageXpath?
-        var latestVersion:String?
         var novelSpeakerSiteInfoCSVURL:String?
         var privacyTrackingBlockTargetHostArray:[String]?
         /// VOICEVOX の音声モデル(VVM)カタログの置き場所。
@@ -4611,19 +4583,12 @@ class NovelSpeakerUtility: NSObject {
     private static let novelSpeakerRemoteConfigCacheFileName = "NovelSpeakerRemoteConfigCache"
     private static func CreateDefaultNovelSpeakerRemoteConfig() -> NovelSpeakerRemoteConfig {
         return NovelSpeakerRemoteConfig(
-            appStoreWebPageXpath: AppStoreWebPageXpath(),
             privacyTrackingBlockTargetHostArray: []
         )
     }
     private static func OverrideDefaultSettingForNovelSpeakerRemoteConfig(_ config:NovelSpeakerRemoteConfig) -> NovelSpeakerRemoteConfig {
         let defaultSetting = CreateDefaultNovelSpeakerRemoteConfig()
         var remoteConfig = config
-        if remoteConfig.appStoreWebPageXpath == nil {
-            remoteConfig.appStoreWebPageXpath = defaultSetting.appStoreWebPageXpath
-        }else{
-            remoteConfig.appStoreWebPageXpath!.latestDate = remoteConfig.appStoreWebPageXpath!.latestDate ?? defaultSetting.appStoreWebPageXpath?.latestDate
-            remoteConfig.appStoreWebPageXpath!.latestShortVersion = remoteConfig.appStoreWebPageXpath!.latestShortVersion ?? defaultSetting.appStoreWebPageXpath?.latestShortVersion
-        }
         if remoteConfig.privacyTrackingBlockTargetHostArray == nil {
             remoteConfig.privacyTrackingBlockTargetHostArray = defaultSetting.privacyTrackingBlockTargetHostArray
         }
