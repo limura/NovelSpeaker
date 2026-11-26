@@ -67,7 +67,7 @@ final class VoicevoxCacheAutoGeneration {
         #if !targetEnvironment(macCatalyst)
         if !IrodoriRuntime.shared.canGenerate,
            StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
-            VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: "Irodori は前景でのみ合成可能なため")
+            VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: NSLocalizedString("AfterAI_AudioForegroundOnly", comment: ""))
             return
         }
         #endif

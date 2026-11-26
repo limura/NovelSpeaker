@@ -910,7 +910,9 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         try db.write {let imported=RealmSpeakerSetting.newSetting(displayName:"別の名前");db.add(imported)}
         let labels=RealmSpeakerSetting.selectionLabels(realm:db)
         XCTAssertEqual(Set(labels.values).count,labels.count)
-        XCTAssertTrue(labels[id]?.contains("同名") == true);XCTAssertFalse(labels[id]?.contains(id) == true)
+        let localizedSuffixes = (1...2).map { String(format: NSLocalizedString("SpeakerSetting_DuplicateDisplayNameSuffix", comment: ""), $0) }
+        XCTAssertTrue(localizedSuffixes.contains { labels[id]?.hasSuffix($0) == true })
+        XCTAssertFalse(labels[id]?.contains(id) == true)
         let target=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
         try RealmToRealmCopyTool.CopySpeakerSetting(from:db,to:target,progress:{_ in})
         XCTAssertEqual(target.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:id)?.displayName,"別の名前")

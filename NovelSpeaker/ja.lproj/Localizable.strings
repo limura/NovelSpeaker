@@ -3131,6 +3131,8 @@ Version 2.6.3
 "IrodoriRange_Undo" = "元に戻す";
 "IrodoriRange_All" = "全範囲に戻す";
 "IrodoriVoice_Details" = "声の詳細";
+"IrodoriVoice_AccessibilityDetailsNamed" = "「%@」の詳細";
+"IrodoriVoice_AccessibilityDeleteNamed" = "「%@」を削除";
 "IrodoriVoice_EditList" = "編集";
 "IrodoriVoice_DoneEditing" = "完了";
 
@@ -4618,3 +4620,16 @@ Version 2.6.3
 "BackupRestore_ConfirmTitle" = "バックアップから復元しますか？";
 "BackupRestore_ConfirmFile" = "「%@」から復元します。アプリ内のデータが変更されることがあります。";
 "BackupRestore_ConfirmAction" = "復元する";
+
+/* Localization audit: release-facing dialogue, audio, backup and attribution. */
+"ManualDialogue_NovelDetailEntry" = "人物・セリフの手動割り当て";
+"SpeakerSetting_DuplicateDisplayNameSuffix" = "（同名%d）";
+"AfterAI_AudioForegroundOnly" = "Irodori-TTSは前面でのみ音声を生成できるため";
+"AfterAI_AudioPlaybackPriority" = "現在の再生位置で必要な音声を優先するため";
+"Credits_NovelSpeakerIcon" = "------ NovelSpeaker アイコン ------";
+"Credits_IconCreator" = "作成者: Mattz-P";
+"Credits_IconSource" = "アイコン内素材:";
+"Credits_PageTurnSound" = "--------- 本をめくる音１ --------";
+"Credits_PageTurnCreator" = "作者名：赤バンダナ犬";
+"Credits_OpenJTalkDictionary" = "Open JTalk 辞書";
+"Dialogue_AccessibilityLabelFormat" = "%@。 %@";

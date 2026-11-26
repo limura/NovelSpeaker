@@ -978,7 +978,7 @@ struct AIBatchRunSummary: Equatable {
                     }
                 }
                 Picker(l("Connection","AI to use"),selection:$connection){Text(l("None","Not selected")).tag("");ForEach(store.records){Text($0.name).tag($0.id.uuidString)}}.disabled(draft != nil || busy)
-                TabSafeNavigationLink(l("Settings","AI connection settings")){AIConnectionSettingsView(store:store,connection:chatGPT,compatible:compatible)}.disabled(busy)
+                TabSafeNavigationLink(l("Settings","AI connection settings")){AIConnectionSettingsView(store:store,connection:chatGPT,compatible:compatible)}.disabled(busy).accessibilityIdentifier("AIBatchConnectionSettings")
                 if session.busy && !running {Text(l("Stopping","Waiting for the current request to stop…")).font(.footnote)}
                 if consentPreparation != nil {
                     ProgressView(l("PreparingConsent","Checking selected pages…")).accessibilityIdentifier("AIBatchPreparingConsent")

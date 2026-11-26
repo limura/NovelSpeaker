@@ -466,7 +466,7 @@ final class VoicevoxCacheGenerator {
                         requiresDiskCommit:throughChapter != nil)
                     stats.created += 1
                 } catch is BufferedSpeculationDeferred {
-                    return .stoppedAutomatically("現在の再生位置で必要な音声を優先するため")
+                    return .stoppedAutomatically(NSLocalizedString("AfterAI_AudioPlaybackPriority", comment: ""))
                 } catch is CancellationError {
                     return .stoppedByUser
                 } catch {
@@ -670,7 +670,7 @@ final class VoicevoxCacheGenerator {
         guard runningNovelID==novelID else{return}
         if let revision=boundedDialogueRevision,
            !RealmUtil.RealmBlock(block:{revision.hasChanged(realm:$0,novelID:novelID)}) {return}
-        stop(reason:.stoppedAutomatically("人物・セリフの割り当てが変更されたため"))
+        stop(reason:.stoppedAutomatically(NSLocalizedString("IrodoriL10n_Character_or_dialogue_assignments_changed", comment: "")))
     }
 
     private func ownsObserverRun(novelID:String,serial:Int)->Bool {
@@ -685,7 +685,7 @@ final class VoicevoxCacheGenerator {
                 self.commandLock.lock();defer{self.commandLock.unlock()}
                 guard self.ownsObserverRun(novelID:novelID,serial:serial) else{return}
                 if dialogueOnly {self.stopForDialogueChange(novelID:novelID)}
-                else {self.stop(reason: .stoppedAutomatically("人物・セリフの割り当てが変更されたため"))}
+                else {self.stop(reason: .stoppedAutomatically(NSLocalizedString("IrodoriL10n_Character_or_dialogue_assignments_changed", comment: "")))}
             }
             RealmUtil.RealmBlock { realm in
                 self.manualSettingTokens = [

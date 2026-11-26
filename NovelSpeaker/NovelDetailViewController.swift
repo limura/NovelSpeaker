@@ -597,7 +597,7 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
                 }
             }
             settingSection <<< ButtonRow() {
-                $0.title = "人物・セリフの手動割り当て"
+                $0.title = NSLocalizedString("ManualDialogue_NovelDetailEntry", comment: "Opens character and dialogue assignment")
             }.onCellSelection { [weak self] _, _ in
                 guard let self else { return }
                 let screen = ManualDialogueViewController(style: .insetGrouped)

@@ -154,11 +154,25 @@ enum IrodoriVoiceRegistrationUITestFixture {
     @MainActor static func accessibilityCatalogModel(store:IrodoriVoiceAssetStore,realmProvider:@escaping ()throws->Realm)->IrodoriRemoteCatalogModel {
         let config=try! IrodoriRemoteCatalogConfiguration(url:URL(string:"http://10.0.0.1/catalog.json")!,development:true)
         let model=IrodoriRemoteCatalogModel(configuration:config,client:IrodoriCatalogClient(config,protocolClasses:[IrodoriCatalogAccessibilityProtocol.self]),store:store,realmProvider:realmProvider)
+        let realm = try! realmProvider()
+        let voiceID = "11111111-1111-4111-8111-111111111111"
+        let hash = String(repeating: "b", count: 64)
+        let row = RealmIrodoriVoiceAsset()
+        row.id = voiceID
+        row.displayName = "い・追加済みの声"
+        row.contentSHA256 = hash
+        let compatibility: [String: Any] = [
+            "source": "references", "codecSHA256": codec, "checkpoint": "", "layout": 2, "minimumRuntime": "0.0.0",
+            "catalogInfo": ["version": 1, "catalogID": "ax-added", "catalogURL": config.url.absoluteString,
+                            "internalVoiceID": voiceID, "voiceSHA256": hash, "entryJSON": "{}"],
+        ]
+        row.compatibilityJSON = String(decoding: try! JSONSerialization.data(withJSONObject: compatibility), as: UTF8.self)
+        try! realm.write { realm.add(row, update: .modified) }
         Task { [weak model] in
             for _ in 0..<200 {
                 guard let model else{return}
                 if model.entries.count==3 {
-                    model.addedIDs.insert("ax-added");model.completedImports.insert("ax-added");model.batchResults["ax-added"]="取得しました"
+                    model.completedImports.insert("ax-added");model.batchResults["ax-added"]="取得しました"
                     model.batchResults["ax-other"]="通信に失敗しました。再試行してください。";return
                 }
                 try? await Task.sleep(nanoseconds:20_000_000)
@@ -235,7 +249,10 @@ enum IrodoriVoiceRegistrationUITestFixture {
         let speaker = RealmSpeakerSetting(); speaker.name = "UI検証話者"; speaker.type = "IRODORI"
         try! realm.write { realm.add(speaker) }
         let batchFixture = args.contains("-IrodoriBatch66Testing")
-        let fixtureTitles = batchFixture ? (0..<66).map { String(format: "Batch Voice %02d", $0) } : ["登録済みの声A", "登録済みの声B", "未取得の声", "互換性のない声"]
+        var fixtureTitles = batchFixture ? (0..<66).map { String(format: "Batch Voice %02d", $0) } : ["登録済みの声A", "登録済みの声B", "未取得の声", "互換性のない声"]
+        if !batchFixture, let index = args.firstIndex(of: "-IrodoriFixtureSecondVoiceName"), args.indices.contains(index + 1) {
+            fixtureTitles[1] = args[index + 1]
+        }
         for (index, title) in fixtureTitles.enumerated() {
             let voice = root.appendingPathComponent("\(index).gguf")
             try! gguf(voice: true, sample: args.contains("-IrodoriDuplicateTesting") && index == 1 ? 0 : UInt32(index), codec: !batchFixture && index == 3 ? String(repeating: "b", count: 64) : codec).write(to: voice)

@@ -2588,7 +2588,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             let element = quoteElements[index]
             let number = String(format: NSLocalizedString("Dialogue_AccessibilityNumber", value: "Dialogue %d", comment: ""), index + 1)
             let details = String(format: NSLocalizedString("IrodoriL10n_Text_3592cf", value: "%@. %@. %@", comment: "Irodori and AI interface"), String(describing: reviewBadge(label(a),for:a)), String(describing: candidates[index].text), String(describing: selected.contains(index) ? NSLocalizedString("IrodoriL10n_Selected", value: "Selected", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Not_selected", value: "Not selected", comment: "Irodori and AI interface")))
-            element.accessibilityLabel = number + "。 " + details
+            element.accessibilityLabel = String(format: NSLocalizedString("Dialogue_AccessibilityLabelFormat", comment: "Dialogue number followed by status and text"), number, details)
             element.accessibilityTraits = selected.contains(index) ? [.button, .selected] : .button
             element.accessibilityHint = NSLocalizedString("IrodoriL10n_Double_tap_to_toggle_selection_Use_the_assign_button_to_change_selec", value: "Double-tap to toggle selection. Use the assign button to change selected items together.", comment: "Irodori and AI interface")
             let toggleTitle = selected.contains(index)
@@ -4063,6 +4063,19 @@ enum ManualDialogueUITestFixture {
                     }
                 }
                 if let snapshot=try? AIAnalysisRealmStore.snapshot(realm:realm,novelID:novelID,chapter:1) {
+                    if ProcessInfo.processInfo.arguments.contains("-ManualDialogueAccessibilitySkillName"), let quote = snapshot.quotes.first {
+                        RealmUtil.WriteWith(realm: realm) { realm in
+                            var assignment = ManualDialogueAssignment()
+                            assignment.novelID = novelID
+                            assignment.chapterNumber = 1
+                            assignment.contentHash = snapshot.hash
+                            assignment.location = quote.range.location
+                            assignment.length = quote.range.length
+                            assignment.kind = "person"
+                            assignment.personID = "integration-second-2"
+                            try! FixedChapterDialogueAssignments.append(realm, [assignment])
+                        }
+                    }
                     let quotes=snapshot.quotes.map {AIQuoteProposal(id:$0.id,personID:"integration-first")}
                     var saved=AISavedDialogueReview(snapshot:snapshot,mode:.dialogue,result:.init(quotes:quotes),draft:.init(),connectionID:"synthetic",identityHash:"synthetic")
                     if ProcessInfo.processInfo.arguments.contains("-ManualDialogueIntegratedRawConflict"), let first = quotes.first {

@@ -1097,6 +1097,68 @@ struct IrodoriVoiceLibraryView: View {
         batchRows = model.rows.filter { selectedVoices.contains($0.id) }
         model.batchResults = []; model.batchProgress = ""; batchAction = action
     }
+    @ViewBuilder private func voiceRow(_ row: IrodoriVoiceAssetRow) -> some View {
+        if dynamicTypeSize.isAccessibilitySize {
+            VStack(alignment: .leading, spacing: 4) {
+                voiceNameButton(row)
+                HStack(spacing: 8) {
+                    if editing { deleteVoiceButton(row) }
+                    voiceRowActions(row)
+                }
+            }
+        } else {
+            HStack(spacing: 8) {
+                if editing { deleteVoiceButton(row) }
+                voiceNameButton(row)
+                voiceRowActions(row)
+            }
+        }
+    }
+    private func deleteVoiceButton(_ row: IrodoriVoiceAssetRow) -> some View {
+        Button { deleting = row; confirmingDelete = true } label: { Image(systemName: "minus.circle.fill").font(.system(size: 22)).foregroundStyle(model.canDelete(row) ? Color.red : Color.secondary).frame(width: 44, height: 44).contentShape(Rectangle()) }
+            .accessibilityLabel(String(format: NSLocalizedString("IrodoriVoice_AccessibilityDeleteNamed", comment: "Delete control for a named voice"), row.name))
+            .disabled(!model.canDelete(row))
+            .accessibilityIdentifier("IrodoriTrash-" + row.id)
+            .accessibilityHint(model.usedVoiceIDs.contains(row.id) ? NSLocalizedString("IrodoriDelete_InUse", comment: "") : "")
+    }
+    private func voiceNameButton(_ row: IrodoriVoiceAssetRow) -> some View {
+        Button(action: {
+            if selecting { toggleSelection(row) }
+            else if model.isSelectionMode {
+                if row.id != model.selectedID { model.choose(row) }
+                if model.selectedID == row.id { if let onChoose { onChoose() } else { dismiss() } }
+            } else { details = row }
+        }) {
+            HStack(spacing: 8) {
+                VStack(alignment: .leading) {
+                    Text(row.name).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                    if row.state != .ready { Text(row.status).font(.caption).fixedSize(horizontal: false, vertical: true) }
+                }
+            }.contentShape(Rectangle())
+        }.disabled(model.busy || (selecting ? !bulkEligible(row) : model.isSelectionMode && row.state != .ready))
+            .accessibilityIdentifier((model.isSelectionMode ? "IrodoriSelect-" : "IrodoriManage-") + row.id)
+            .accessibilityValue((selecting ? selectedVoices.contains(row.id) : model.isSelectionMode && row.id == model.selectedID) ? NSLocalizedString("SpeakerPicker_Selected", comment: "") : "")
+            .layoutPriority(1)
+    }
+    @ViewBuilder private func voiceRowActions(_ row: IrodoriVoiceAssetRow) -> some View {
+        Button {
+            model.toggleAudition(row)
+        } label: { Image(systemName: SpeakerAuditionAppearance.symbol(active: model.isAuditionActive(row))).font(.system(size: 22)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
+            .disabled(selecting || !model.canAudition(row))
+            .accessibilityLabel(Text(SpeakerAuditionAppearance.label(active: model.isAuditionActive(row), name: row.name)))
+            .accessibilityValue(model.isAuditionActive(row) ? NSLocalizedString("SpeakerPicker_PreviewActive", comment: "") : "")
+            .accessibilityIdentifier("IrodoriAudition-" + row.id)
+        Button(action: { details = row }) { Image(systemName: "info.circle").font(.system(size: 22)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
+            .accessibilityLabel(String(format: NSLocalizedString("IrodoriVoice_AccessibilityDetailsNamed", comment: "Details control for a named voice"), row.name))
+            .accessibilityIdentifier("IrodoriDetails-" + row.id).disabled(selecting || model.busy)
+        if selecting {
+            Image(systemName: selectedVoices.contains(row.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(.tint).frame(width: 24).accessibilityHidden(true)
+        } else if model.isSelectionMode {
+            if row.id == model.selectedID {
+                Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold)).foregroundStyle(.tint).frame(width: 20).accessibilityHidden(true)
+            } else { Color.clear.frame(width: 20).accessibilityHidden(true) }
+        }
+    }
     var body: some View {
         List {
             if let onCreate, !selecting {
@@ -1114,49 +1176,8 @@ struct IrodoriVoiceLibraryView: View {
                 }
             }
             ForEach(model.filteredVoices(query)) { row in
-                HStack(spacing: 8) {
-                    if editing {
-                        Button { deleting = row; confirmingDelete = true } label: { Image(systemName: "minus.circle.fill").font(.system(size: 22)).foregroundStyle(model.canDelete(row) ? Color.red : Color.secondary).frame(width: 44, height: 44).contentShape(Rectangle()) }
-                            .accessibilityLabel(Text("IrodoriDelete_Button"))
-                            .disabled(!model.canDelete(row))
-                            .accessibilityIdentifier("IrodoriTrash-" + row.id)
-                            .accessibilityHint(model.usedVoiceIDs.contains(row.id) ? NSLocalizedString("IrodoriDelete_InUse", comment: "") : "")
-                    }
-                    Button(action: {
-                        if selecting { toggleSelection(row) }
-                        else if model.isSelectionMode {
-                            if row.id != model.selectedID { model.choose(row) }
-                            if model.selectedID == row.id { if let onChoose { onChoose() } else { dismiss() } }
-                        } else { details = row }
-                    }) {
-                        HStack(spacing: 8) {
-                            VStack(alignment: .leading) {
-                                Text(row.name).lineLimit(dynamicTypeSize.isAccessibilitySize ? nil : 1).frame(maxWidth: .infinity, alignment: .leading)
-                                if row.state != .ready { Text(row.status).font(.caption).fixedSize(horizontal: false, vertical: true) }
-                            }
-                        }.contentShape(Rectangle())
-                    }.disabled(model.busy || (selecting ? !bulkEligible(row) : model.isSelectionMode && row.state != .ready))
-                        .accessibilityIdentifier((model.isSelectionMode ? "IrodoriSelect-" : "IrodoriManage-") + row.id)
-                        .accessibilityValue((selecting ? selectedVoices.contains(row.id) : model.isSelectionMode && row.id == model.selectedID) ? NSLocalizedString("SpeakerPicker_Selected", comment: "") : "")
-                        .layoutPriority(1)
-                    Button {
-                        model.toggleAudition(row)
-                    } label: { Image(systemName: SpeakerAuditionAppearance.symbol(active: model.isAuditionActive(row))).font(.system(size: 22)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
-                        .disabled(selecting || !model.canAudition(row))
-                        .accessibilityLabel(Text(SpeakerAuditionAppearance.label(active: model.isAuditionActive(row), name: row.name)))
-                        .accessibilityValue(model.isAuditionActive(row) ? NSLocalizedString("SpeakerPicker_PreviewActive", comment: "") : "")
-                        .accessibilityIdentifier("IrodoriAudition-" + row.id)
-                    Button(action: { details = row }) { Image(systemName: "info.circle").font(.system(size: 22)).frame(minWidth: 44, minHeight: 44).contentShape(Rectangle()) }
-                        .accessibilityLabel(Text("IrodoriVoice_Details"))
-                        .accessibilityIdentifier("IrodoriDetails-" + row.id).disabled(selecting || model.busy)
-                    if selecting {
-                        Image(systemName: selectedVoices.contains(row.id) ? "checkmark.circle.fill" : "circle").foregroundStyle(.tint).frame(width: 24).accessibilityHidden(true)
-                    } else if model.isSelectionMode {
-                        if row.id == model.selectedID {
-                            Image(systemName: "checkmark").font(.system(size: 17, weight: .semibold)).foregroundStyle(.tint).frame(width: 20).accessibilityHidden(true)
-                        } else { Color.clear.frame(width: 20).accessibilityHidden(true) }
-                    }
-                }.buttonStyle(.borderless)
+                voiceRow(row)
+                    .buttonStyle(.borderless)
                     .listRowInsets(EdgeInsets(top: 4, leading: 16, bottom: 4, trailing: 16))
             }
             if !model.trashedRows.isEmpty && !selecting {

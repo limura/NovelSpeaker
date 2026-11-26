@@ -19,7 +19,15 @@ final class CreditPageViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        let originalCredits = creditsTextView.text ?? ""
+        // Localize only the surrounding attribution labels, keeping project/creator names and license texts intact.
+        let originalCredits = (creditsTextView.text ?? "")
+            .replacingOccurrences(of: "------ NovelSpeaker アイコン ------", with: NSLocalizedString("Credits_NovelSpeakerIcon", comment: "App icon attribution"))
+            .replacingOccurrences(of: "作成者: Mattz-P", with: NSLocalizedString("Credits_IconCreator", comment: "App icon creator"))
+            .replacingOccurrences(of: "アイコン内素材:", with: NSLocalizedString("Credits_IconSource", comment: "Material used in the app icon"))
+            .replacingOccurrences(of: "--------- 本をめくる音１ --------", with: NSLocalizedString("Credits_PageTurnSound", comment: "Page-turn sound attribution"))
+            .replacingOccurrences(of: "作者名：赤バンダナ犬", with: NSLocalizedString("Credits_PageTurnCreator", comment: "Page-turn sound creator"))
+            .replacingOccurrences(of: "Open JTalk 辞書", with: NSLocalizedString("Credits_OpenJTalkDictionary", comment: "Open JTalk dictionary attribution"))
+        title = NSLocalizedString("SettingTableViewController_RightNotation", comment: "Rights and licenses")
         let models = NSLocalizedString("Credits_IrodoriModelTerms", comment: "Model license instructions on the rights screen")
         let speechCredits = [
             NSLocalizedString("Credits_IrodoriHeading", comment: "Irodori-TTS credits heading"),
@@ -38,6 +46,8 @@ final class CreditPageViewController: UIViewController {
         creditsTextView.text = originalCredits.contains(insertionPoint)
             ? originalCredits.replacingOccurrences(of: insertionPoint, with: irodoriCredits)
             : originalCredits + "\n\n" + irodoriCredits
+        creditsTextView.adjustsFontForContentSizeCategory = true
+        creditsTextView.isSelectable = true
         creditsTextView.dataDetectorTypes = .link
         creditsTextView.accessibilityIdentifier = "RightsNotationText"
     }

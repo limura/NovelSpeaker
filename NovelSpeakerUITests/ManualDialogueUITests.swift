@@ -473,17 +473,17 @@ extension ManualDialogueUITests {
 }
 
 final class IrodoriVoiceRegistrationUITests: XCTestCase {
-    private func launch(slow: Bool = false, media: Bool = false, external: Bool = false, modelManagement: Bool = false, modelFlow: Bool = false, english: Bool = false, largeText: Bool = false, missingModel: Bool = false, legacyHidden: Bool = false, exportVoice: Bool = false) -> XCUIApplication {
+    private func launch(slow: Bool = false, media: Bool = false, external: Bool = false, modelManagement: Bool = false, modelFlow: Bool = false, english: Bool = false, largeText: Bool = false, missingModel: Bool = false, legacyHidden: Bool = false, exportVoice: Bool = false, fixtureSecondVoiceName: String? = nil) -> XCUIApplication {
         continueAfterFailure = false
         let app = XCUIApplication()
-        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-AppleLanguages", "(ja)", "-AppleLocale", "ja_JP"]
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-AppleLanguages", english ? "(en)" : "(ja)", "-AppleLocale", english ? "en_US" : "ja_JP"]
         if exportVoice { app.launchArguments.append("-IrodoriVoiceExportTesting") }
+        if let fixtureSecondVoiceName { app.launchArguments += ["-IrodoriFixtureSecondVoiceName", fixtureSecondVoiceName] }
         if legacyHidden { app.launchArguments.append("-IrodoriLegacyHiddenVoiceTesting") }
         if missingModel { app.launchArguments.append("-IrodoriMissingModelTesting") }
         app.launchArguments.append("-UITestingAllowRotation")
         if modelManagement { app.launchArguments.append("-IrodoriModelManagementTesting") }
         if modelFlow { app.launchArguments.append("-IrodoriPolicyModelFlowTesting") }
-        if english { app.launchArguments += ["-AppleLanguages", "(en)", "-AppleLocale", "en_US"] }
         if largeText { app.launchArguments += ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] }
         if slow { app.launchArguments.append("-IrodoriVoiceRegistrationSlow") }
         if media { app.launchArguments.append("-IrodoriVoiceRegistrationMediaTesting") }
@@ -494,7 +494,8 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
     private func reveal(_ element: XCUIElement, in app: XCUIApplication, upward: Bool = true) {
         if !element.exists, (app.navigationBars["発話設定"].exists && app.navigationBars["発話設定"].isHittable) || (app.navigationBars["Speaker settings"].exists && app.navigationBars["Speaker settings"].isHittable) {
             let summary=app.cells["SpeakerSummary-UI検証話者"]
-            if summary.exists,(summary.value as? String ?? "").contains("詳細を開く") {
+            if summary.exists, let value = summary.value as? String,
+               value.contains("詳細を開く") || value.contains("Show details") {
                 if !summary.isHittable {app.swipeUp()};summary.tap()
             }
         }
@@ -1480,7 +1481,7 @@ final class PreGeneratedAudioSettingsUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["詳細診断"].exists)
         shot("irodori-settings-no-debug-controls")
     }
-    func testEnglishSharedSettingsAndBundledLicense() {
+    func testEnglishSharedAndIrodoriSettings() {
         let app = launch(english: true)
         reveal("Manage pre-generated audio", app).tap()
         XCTAssertTrue(app.navigationBars["Manage pre-generated audio"].waitForExistence(timeout: 5))
@@ -1490,9 +1491,7 @@ final class PreGeneratedAudioSettingsUITests: XCTestCase {
         reveal("Irodori-TTS settings", app).tap()
         XCTAssertTrue(app.staticTexts["Download and select a voice model"].waitForExistence(timeout: 5))
         shot("irodori-settings-English")
-        reveal("speech.cpp license", app).tap()
-        XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "Permission is hereby granted")).firstMatch.waitForExistence(timeout: 5))
-        shot("irodori-bundled-license")
+        XCTAssertFalse(app.buttons["speech.cpp license"].exists)
     }
     func testTemporaryOnlyAndEmptyDeletionAreSafe() {
         let app = launch(temporaryOnly: true)
@@ -2025,29 +2024,90 @@ extension IrodoriVoiceRegistrationUITests {
 extension IrodoriVoiceRegistrationUITests {
     func testRefinedLibraryJapaneseCompactDetailsAndDeleteCancel() { checkRefinedLibrary(english: false, large: false) }
     func testRefinedLibraryEnglishAccessibilityLongName() { checkRefinedLibrary(english: true, large: true) }
-    private func checkRefinedLibrary(english: Bool, large: Bool) {
-        let app = launch(english: english, largeText: large, exportVoice: true)
-        let entry = app.cells["IrodoriVoiceEntry"]; reveal(entry, in: app); entry.tap()
+    #if compiler(>=6.4) && targetEnvironment(simulator)
+    func testRegisteredVoiceOverSpokenOutputEnglish() throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Requires the VoiceOver UI testing service in iOS 27.") }
+        checkRefinedLibrary(english: true, large: true, checkVoiceOver: true)
+    }
+
+    func testRegisteredVoiceOverSpokenOutputJapanese() throws {
+        guard #available(iOS 27, *) else { throw XCTSkip("Requires the VoiceOver UI testing service in iOS 27.") }
+        checkRefinedLibrary(english: false, large: true, checkVoiceOver: true)
+    }
+    #endif
+    private func checkRefinedLibrary(english: Bool, large: Bool, checkVoiceOver: Bool = false) {
+        let name = large ? "Very Long Voice Name 声の名前が長い場合も読める検証用の参照音声" : "登録済みの声B"
+        let app = launch(english: english, largeText: large, exportVoice: true, fixtureSecondVoiceName: name)
+        let entry = app.cells["IrodoriVoiceEntry"]; reveal(entry, in: app)
+        // A partially visible row is hittable even behind the floating search
+        // bar. Bring its center well inside the viewport before activating it.
+        let safeArea = app.frame.insetBy(dx: 0, dy: app.frame.height * 0.24)
+        for _ in 0..<8 {
+            if entry.exists && safeArea.contains(CGPoint(x: entry.frame.midX, y: entry.frame.midY)) { break }
+            let down = entry.exists && entry.frame.midY < safeArea.minY
+            let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: down ? 0.42 : 0.62))
+            start.press(forDuration: 0.02, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: down ? 0.62 : 0.42)))
+        }
+        XCTAssertTrue(entry.exists && safeArea.contains(CGPoint(x: entry.frame.midX, y: entry.frame.midY)), app.debugDescription)
+        entry.tap()
+        let library = app.navigationBars[english ? "Registered voices" : "登録済みの声"]
+        XCTAssertTrue(library.waitForExistence(timeout: 8), app.debugDescription)
         let selected = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND value == %@", "IrodoriSelect-", english ? "Selected" : "選択中")).firstMatch
         reveal(selected, in: app); let selectedID = selected.identifier.replacingOccurrences(of: "IrodoriSelect-", with: "")
-        let row = registeredVoiceRow("登録済みの声B", in: app)
-        let details = row.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriDetails-")).firstMatch
-        reveal(details, in: app); XCTAssertTrue(row.exists); if !large { XCTAssertLessThan(row.frame.height, 70) }
+        if large {
+            let search = app.searchFields["IrodoriLibrarySearch"]
+            XCTAssertTrue(search.exists, app.debugDescription)
+            // The UIKit search field is in a pinned SwiftUI inset. At the
+            // largest size XCTest can report it as not hittable under the nav bar.
+            if search.isHittable { search.tap() }
+            else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.18)).tap() }
+            app.typeText("Very Long Voice Name\n")
+        }
+        let expectedDetails = english ? "Details for " + name : "「" + name + "」の詳細"
+        // UIKit can expose decomposed kana; assert the full label with Swift
+        // string equality rather than an exact XCUI predicate.
+        let details = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label BEGINSWITH %@", "IrodoriDetails-", large ? (english ? "Details for Very Long Voice Name" : "「Very Long Voice Name") : expectedDetails)).firstMatch
+        // Use short scrolls entirely below the pinned search bar, including at AX XXXL.
+        for _ in 0..<18 {
+            if details.exists && details.isHittable { break }
+            app.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.69))
+                .press(forDuration: 0.08, thenDragTo: app.coordinate(withNormalizedOffset: CGVector(dx: 0.84, dy: 0.52)), withVelocity: .slow, thenHoldForDuration: 0)
+        }
+        XCTAssertTrue(details.exists && details.isHittable, app.debugDescription)
         let detailID = details.identifier
-         XCTAssertTrue(details.isHittable); XCTAssertFalse(row.buttons["名前変更"].exists)
-        let audition = row.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriAudition-")).firstMatch
-        XCTAssertTrue(audition.isHittable)
-        details.tap(); let field = app.textFields["IrodoriDetailName"]; XCTAssertTrue(field.waitForExistence(timeout: 5))
-        let longName = "Very Long Voice Name 声の名前が長い場合も読める検証用の参照音声"
-        replace(field, text: longName); let save = app.buttons["IrodoriDetailSave"]; reveal(save, in: app); save.tap()
-        let renamed = registeredVoiceRow(longName, in: app)
-        reveal(app.buttons[detailID], in: app); XCTAssertTrue(renamed.waitForExistence(timeout: 5)); screenshot(large ? "compact-library-English-AX" : "compact-library-Japanese")
+        let voiceID = detailID.replacingOccurrences(of: "IrodoriDetails-", with: "")
+        let voice = app.buttons["IrodoriSelect-" + voiceID]
+        let row = registeredVoiceRow(name, in: app)
+        if !large { XCTAssertTrue(row.exists); XCTAssertLessThan(row.frame.height, 70) }
+        XCTAssertEqual(voice.label, name)
+        XCTAssertEqual(details.label, expectedDetails)
+        if large { XCTAssertLessThanOrEqual(voice.frame.maxY, details.frame.minY + 1) }
+        XCTAssertTrue(app.buttons["IrodoriAudition-" + voiceID].isHittable)
+        details.tap()
+        let field = app.textFields["IrodoriDetailName"]
+        XCTAssertTrue(field.waitForExistence(timeout: 5)); XCTAssertEqual(field.value as? String, name)
+        app.buttons["IrodoriDetailCancel"].tap()
+        reveal(app.buttons[detailID], in: app)
+        screenshot(large ? "compact-library-English-AX" : "compact-library-Japanese")
         let edit = app.buttons["IrodoriEditVoices"]; edit.tap()
-        let remove = renamed.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriTrash-")).firstMatch
-        reveal(remove, in: app); XCTAssertTrue(remove.isEnabled); remove.tap()
+        let remove = app.buttons["IrodoriTrash-" + voiceID]
+        reveal(remove, in: app); XCTAssertTrue(remove.isEnabled)
+        XCTAssertEqual(remove.label, english ? "Delete " + name : "「" + name + "」を削除")
+        #if compiler(>=6.4) && targetEnvironment(simulator)
+        if checkVoiceOver, #available(iOS 27, *) {
+            verifyRegisteredVoiceOver(name: name, delete: remove.label, preview: english ? "Preview " + name : "試聴 " + name, details: expectedDetails)
+            return
+        }
+        #endif
+        remove.tap()
         let alert = app.alerts[english ? "Permanently delete this voice?" : "声を完全に削除しますか？"]
         XCTAssertTrue(alert.waitForExistence(timeout: 5)); alert.buttons[english ? "Cancel" : "キャンセル"].tap()
-        XCTAssertTrue(renamed.exists)
+        XCTAssertTrue(voice.exists)
+        if large {
+            let clear = app.buttons["IrodoriLibraryClearSearch"]
+            if clear.isHittable { clear.tap() }
+            else { app.coordinate(withNormalizedOffset: CGVector(dx: 0.79, dy: 0.18)).tap() }
+        }
         let protected = app.buttons["IrodoriTrash-" + selectedID]
         for _ in 0..<30 {
             if protected.exists { break }
@@ -2057,6 +2117,41 @@ extension IrodoriVoiceRegistrationUITests {
         XCTAssertTrue(protected.exists); XCTAssertFalse(protected.isEnabled)
         screenshot(large ? "compact-library-edit-English-AX" : "compact-library-edit-Japanese")
     }
+    #if compiler(>=6.4) && targetEnvironment(simulator)
+    @available(iOS 27, *)
+    private func verifyRegisteredVoiceOver(name: String, delete: String, preview: String, details: String) {
+        let voiceOver = XCUIDevice.shared.voiceOverService
+        let wasEnabled = voiceOver.isEnabled
+        defer {
+            if !wasEnabled && voiceOver.isEnabled {
+                do { try voiceOver.disable() }
+                catch { XCTFail("Could not restore the prior simulator VoiceOver state: \(error)") }
+            }
+            XCTAssertEqual(voiceOver.isEnabled, wasEnabled)
+        }
+        func normalized(_ text: String) -> String { text.precomposedStringWithCanonicalMapping }
+        do {
+            if !wasEnabled { try voiceOver.enable() }
+            var spoken = [try voiceOver.currentSpeech().utterance]
+            let expected = [name, delete, preview, details].map(normalized)
+            for _ in 0..<30 {
+                if spoken.map(normalized).contains(where: { $0.contains(expected[3]) }) { break }
+                spoken.append(try voiceOver.moveForward().utterance)
+            }
+            let transitions = zip(spoken, spoken.dropFirst()).map { pair in
+                (normalized(pair.0), normalized(pair.1))
+            }
+            let diagnostics = spoken.joined(separator: "\n")
+            for i in 0..<(expected.count - 1) {
+                XCTAssertTrue(transitions.contains {
+                    $0.0.hasPrefix(expected[i]) && $0.1.contains(expected[i + 1])
+                }, diagnostics)
+            }
+            XCTAssertTrue(normalized(try voiceOver.moveBackward().utterance).contains(expected[2]), diagnostics)
+        } catch { XCTFail("Could not verify VoiceOver speech: \(error)") }
+    }
+    #endif
+
     func testRefinedNewPersonUsesCommonPickerAndNarrationIsInPeople() {
         let app = XCUIApplication(); app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-AdditionalVoiceImprovementsTesting", "-SpeakerAuditionDelayedTesting", "-AppleLanguages", "(ja)"]; app.launch()
         app.buttons["台詞割当（検証）"].tap(); XCTAssertFalse(app.buttons["ManualDialogueDefaultSpeaker"].exists)
@@ -2541,7 +2636,18 @@ final class IrodoriRemoteCatalogUITests: XCTestCase {
         else {let summary=app.cells["SpeakerSummary-UI検証話者"];if summary.waitForExistence(timeout:10) {summary.tap()};let link=app.cells["IrodoriVoiceEntry"];for _ in 0..<12 {if link.exists && link.isHittable {break};app.swipeUp()};XCTAssertTrue(link.exists);link.tap()}
         let entry=app.buttons["IrodoriCatalogEntry"];XCTAssertTrue(entry.waitForExistence(timeout:8))
         let generation=app.buttons["IrodoriStartGeneration"];let file=app.buttons["IrodoriStartFileImport"]
-        XCTAssertLessThan(entry.frame.minY,generation.frame.minY);XCTAssertLessThan(generation.frame.minY,file.frame.minY)
+        if largeText {
+            // At the largest accessibility size a lazy List may not yet have
+            // realized the lower rows. Check reachability, not simultaneous frames.
+            for item in [generation, file] {
+                for _ in 0..<10 {if item.isHittable {break};app.swipeUp()}
+                XCTAssertTrue(item.isHittable)
+            }
+            for _ in 0..<10 {if entry.isHittable {break};app.swipeDown()}
+            XCTAssertTrue(entry.isHittable)
+        } else {
+            XCTAssertLessThan(entry.frame.minY,generation.frame.minY);XCTAssertLessThan(generation.frame.minY,file.frame.minY)
+        }
         shot(settings ? "catalog-entry-management-blue-first":"catalog-entry-selection-blue-first")
         entry.tap()
         XCTAssertTrue(app.staticTexts["IrodoriCatalogCount"].waitForExistence(timeout:20),app.debugDescription)
@@ -3701,7 +3807,9 @@ final class AIConnectionUIKitNavigationUITests:XCTestCase {
         XCTAssertTrue(detail.waitForExistence(timeout:8));detail.tap()
         let entry=app.cells["ManualDialogueEntry"]
         for _ in 0..<10 {if entry.isHittable {break};app.swipeUp()}
-        XCTAssertTrue(entry.isHittable);entry.tap()
+        XCTAssertTrue(entry.isHittable)
+        XCTAssertTrue(entry.staticTexts[english ? "Assign characters to dialogue" : "人物・セリフの手動割り当て"].exists)
+        entry.tap()
         var people=app.buttons["ManualDialoguePeople"]
         if !people.waitForExistence(timeout:3) {
             let overflow=app.buttons["OverflowBarButtonItem"]
@@ -3709,8 +3817,9 @@ final class AIConnectionUIKitNavigationUITests:XCTestCase {
             people=app.buttons[english ? "Characters and voices" : "人物・声"]
         }
         XCTAssertTrue(people.waitForExistence(timeout:5));people.tap();app.buttons["ManualPeopleAI"].tap()
-        let settings=app.buttons["AIAnalysisConnectionSettings"]
-        XCTAssertTrue(settings.waitForExistence(timeout:8));XCTAssertEqual(settings.label,english ? "AI connection settings" : "AIの接続設定へ")
+        let settings=app.buttons["AIBatchConnectionSettings"]
+        for _ in 0..<10 {if settings.isHittable {break};app.swipeUp()}
+        XCTAssertTrue(settings.isHittable);XCTAssertEqual(settings.label,english ? "AI connection settings" : "AIの接続設定")
         for _ in 0..<2 {
             settings.tap()
             XCTAssertTrue(app.buttons["AIResponseAllLogs"].waitForExistence(timeout:8))
@@ -3828,20 +3937,38 @@ final class TabSafeProductNavigationUITests:XCTestCase {
     }
 
     func testRightsNotationIncludesIrodoriAndBundledRuntimeLicenses() {
-        let app = launch()
-        app.buttons["設定"].firstMatch.tap()
-        let rights = app.staticTexts["権利表記"].firstMatch
+        checkRightsNotation(english: false)
+    }
+
+    func testEnglishRightsNotationAtAccessibilityTextSize() {
+        checkRightsNotation(english: true)
+    }
+
+    private func checkRightsNotation(english: Bool) {
+        let app = launch(english ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] : [], english: english)
+        app.buttons[english ? "Settings" : "設定"].firstMatch.tap()
+        let rights = app.staticTexts[english ? "Copyrights" : "権利表記"].firstMatch
         for _ in 0..<25 {if rights.isHittable {break};app.swipeUp()}
         XCTAssertTrue(rights.isHittable)
         rights.tap()
         let text = app.textViews["RightsNotationText"]
         XCTAssertTrue(text.waitForExistence(timeout: 8))
         let contents = text.value as? String ?? ""
-        XCTAssertTrue(contents.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("------ NovelSpeaker アイコン ------"))
+        let iconHeading = english ? "------ NovelSpeaker Icon ------" : "------ NovelSpeaker アイコン ------"
+        let irodoriHeading = english ? "Speech synthesis with Irodori-TTS" : "Irodori-TTSによる音声合成"
+        XCTAssertTrue(contents.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(iconHeading))
         XCTAssertFalse(contents.contains("[[IRODORI_CREDITS]]"))
-        for expected in ["Irodori-TTS (Aratako)", "https://github.com/nyosegawa/speech.cpp", "------- ggml -------", "The ggml authors", "NovelSpeaker アイコン"] {
+        for expected in [irodoriHeading, "Irodori-TTS (Aratako)", "https://github.com/nyosegawa/speech.cpp", "------- ggml -------", "The ggml authors", "SZTextView"] {
             XCTAssertTrue(contents.contains(expected), expected)
         }
+        if english {
+            for translated in ["Source material in the icon:", "Page Turn Sound 1", "Open JTalk Dictionary"] { XCTAssertTrue(contents.contains(translated), translated) }
+            for untranslated in ["アイコン内素材", "本をめくる音", "Open JTalk 辞書"] { XCTAssertFalse(contents.contains(untranslated), untranslated) }
+            XCTAssertTrue(app.navigationBars["Copyrights"].exists)
+        }
+        XCTAssertTrue(text.isHittable)
+        text.swipeUp()
+        XCTAssertTrue(text.isHittable)
     }
 }
 
@@ -4965,11 +5092,10 @@ extension IntegratedDialogueUITests {
         XCTAssertTrue(nodes[2].label.contains("前後の文脈"))
         XCTAssertFalse(app.buttons["ManualDialogueGutter-0"].exists)
         XCTAssertTrue(first.label.contains("セリフ1"))
-        XCTAssertTrue(first.label.contains("候補が分かれています"))
+        XCTAssertTrue(first.label.contains("未割り当て"))
         XCTAssertTrue(first.label.contains("最初のセリフ"))
         XCTAssertTrue(first.label.contains("未選択"))
         first.tap()
-        app.buttons["セリフを選択する"].tap()
         let second = app.buttons["ManualDialogueCandidate-1"]
         second.tap()
         XCTAssertTrue(first.isSelected)
@@ -4997,14 +5123,12 @@ extension IntegratedDialogueUITests {
         let first = app.buttons["ManualDialogueCandidate-0"]
         XCTAssertTrue(first.waitForExistence(timeout: 20))
         let document = app.textViews["ManualDialogueDocument"]
-        XCTAssertTrue(first.label.contains("候補が分かれています"))
         XCTAssertTrue(first.label.contains(speaker))
         XCTAssertTrue(first.label.contains("最初のセリフ"))
         XCTAssertEqual(first.label.components(separatedBy: speaker).count - 1, 1)
         XCTAssertEqual(document.images.count, 0)
         XCTAssertFalse(app.buttons["ManualDialogueGutter-0"].exists)
         first.tap()
-        app.buttons["セリフを選択する"].tap()
         XCTAssertTrue(first.isSelected)
         app.buttons["ManualDialogueAssign"].tap()
         let destination = app.buttons[speaker]

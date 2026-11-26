@@ -2854,7 +2854,8 @@ final class SpeakerDisplayNameSyncObject: DurablePrivateSyncable {
         for value in values {
             var label=value.markedDisplayTitle(standardID:standardID)
             if let peers=grouped[label],peers.count > 1 {
-                label += "（同名\(peers.firstIndex(where:{$0.name == value.name})! + 1)）"
+                let duplicateNumber = peers.firstIndex(where: { $0.name == value.name }).map { $0 + 1 } ?? 1
+                label += String(format: NSLocalizedString("SpeakerSetting_DuplicateDisplayNameSuffix", comment: "Disambiguates settings sharing a displayed name"), duplicateNumber)
             }
             while used.contains(label) {label += "・"}
             used.insert(label);result[value.name]=label
