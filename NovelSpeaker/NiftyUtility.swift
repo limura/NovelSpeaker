@@ -129,6 +129,31 @@ class NiftyUtility: NSObject {
         return true
     }
     
+    @MainActor private static var supportRecipientLookup: Task<String, Never>?
+
+    @MainActor
+    static func presentSupportMail(_ picker: MFMailComposeViewController, on viewController: UIViewController, completion: (() -> Void)? = nil) {
+        Task { @MainActor [weak viewController] in
+            let lookup: Task<String, Never>
+            if let pending = supportRecipientLookup {
+                lookup = pending
+            } else {
+                lookup = Task { @MainActor in
+                    defer { supportRecipientLookup = nil }
+                    return await NovelSpeakerUtility.SupportRecipient.resolve(
+                        defaults: .standard, fetch: NovelSpeakerUtility.SupportRecipient.fetchConfig
+                    )
+                }
+                supportRecipientLookup = lookup
+            }
+            let recipient = await lookup.value
+            guard let viewController, viewController.viewIfLoaded?.window != nil,
+                  viewController.presentedViewController == nil else { return }
+            picker.setToRecipients([recipient])
+            viewController.present(picker, animated: true, completion: completion)
+        }
+    }
+
     static func checkUrlAndConifirmToUser_ErrorHandle(error:String, viewController:UIViewController, url: URL?, cookieString:String?, isNeedFallbackImportFromWebPageTab:Bool) {
         if isRecoverbleErrorString(error: error) && MFMailComposeViewController.canSendMail() {
             var errorMessage = error
@@ -145,7 +170,6 @@ class NiftyUtility: NSObject {
                         DispatchQueue.main.async {
                             let picker = MFMailComposeViewController()
                             //picker.mailComposeDelegate = self;
-                            picker.setToRecipients(["limuraproducts@gmail.com"])
                             picker.setSubject(NSLocalizedString("NiftyUtility_ImportError_SendProblemReport_Mail_Title", comment:"ことせかい 取り込み失敗レポート"))
                             let (preferredSiteInfoURLList,novelSpeakerSiteInfoURL,autopagerizeSiteInfoURL) = RealmUtil.RealmBlock { realm -> ([String], String, String) in
                                 guard let globalState = RealmGlobalState.GetInstanceWith(realm: realm) else { return ([], "", "") }
@@ -164,7 +188,7 @@ class NiftyUtility: NSObject {
                             picker.setMessageBody(messageBody, isHTML: false)
                             DummyMailComposeViewController.shared.currentViewController = viewController
                             picker.mailComposeDelegate = DummyMailComposeViewController.shared
-                            viewController.present(picker, animated: true, completion: nil)
+                            presentSupportMail(picker, on: viewController)
                         }
                     }
                 }

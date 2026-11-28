@@ -4580,6 +4580,7 @@ class NovelSpeakerUtility: NSObject {
         var irodoriModelCatalog:IrodoriRemoteCatalogPayload?
         var irodoriModelCatalogData:Data? {irodoriModelCatalog?.data}
     }
+    private static let novelSpeakerRemoteConfigURL = URL(string: "https://raw.githubusercontent.com/limura/NovelSpeaker/gh-pages/data/NovelSpeakerRemoteConfig.json")
     private static let novelSpeakerRemoteConfigCacheFileName = "NovelSpeakerRemoteConfigCache"
     private static func CreateDefaultNovelSpeakerRemoteConfig() -> NovelSpeakerRemoteConfig {
         return NovelSpeakerRemoteConfig(
@@ -4596,7 +4597,7 @@ class NovelSpeakerUtility: NSObject {
     }
     private static func GetNovelSpeakerRemoteConfigFromCache() -> NovelSpeakerRemoteConfig {
         let defaultSetting = CreateDefaultNovelSpeakerRemoteConfig()
-        guard let url = URL(string: "https://raw.githubusercontent.com/limura/NovelSpeaker/gh-pages/data/NovelSpeakerRemoteConfig.json") else {
+        guard let url = novelSpeakerRemoteConfigURL else {
             return defaultSetting
         }
         let decoder = JSONDecoder()
@@ -4606,6 +4607,58 @@ class NovelSpeakerUtility: NSObject {
         }
         return OverrideDefaultSettingForNovelSpeakerRemoteConfig(cacheRemoteConfig)
     }
+    #if !os(watchOS)
+    // Keep support routing separate from the six-hour cache used by other settings.
+    // The fetch contains no report data; only Mail receives the draft and attachments.
+    enum SupportRecipient {
+        static let defaultAddress = "limuraproducts@gmail.com"
+        private static let cacheKey = "NovelSpeakerLastSupportEmailAddress"
+
+        private static func validatedAddress(_ value: Any?) -> String? {
+            guard let raw = value as? String,
+                  raw.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            let address = raw.trimmingCharacters(in: .whitespaces)
+            guard address.utf8.count <= 254 else { return nil }
+            let pattern = #"[A-Za-z0-9_+'%-]+(?:\.[A-Za-z0-9_+'%-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.[A-Za-z]{2,63}"#
+            guard address.range(of: pattern, options: .regularExpression) == address.startIndex..<address.endIndex,
+                  let at = address.firstIndex(of: "@"), address[..<at].utf8.count <= 64 else { return nil }
+            return address
+        }
+
+        static func resolve(defaults: UserDefaults, fetch: () async throws -> Data) async -> String {
+            do {
+                let data = try await fetch()
+                if let config = try JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let address = validatedAddress(config["supportEmailAddress"])
+                    // A successfully loaded config with no usable override restores the built-in destination.
+                    if let address { defaults.set(address, forKey: cacheKey) }
+                    else { defaults.removeObject(forKey: cacheKey) }
+                    return address ?? defaultAddress
+                }
+            } catch {
+                // The last valid destination remains available without a network connection.
+            }
+            return validatedAddress(defaults.string(forKey: cacheKey)) ?? defaultAddress
+        }
+
+        static func fetchConfig() async throws -> Data {
+            guard let url = NovelSpeakerUtility.novelSpeakerRemoteConfigURL else { throw URLError(.badURL) }
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.urlCache = nil
+            configuration.timeoutIntervalForRequest = 3
+            configuration.timeoutIntervalForResource = 3
+            let session = URLSession(configuration: configuration)
+            defer { session.finishTasksAndInvalidate() }
+            var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            let (data, response) = try await session.data(for: request)
+            guard let response = response as? HTTPURLResponse, response.statusCode == 200,
+                  response.url == url, data.count <= 1_048_576 else { throw URLError(.badServerResponse) }
+            return data
+        }
+    }
+    #endif
+
     static func GetNovelSpeakerRemoteConfigAsync() async -> NovelSpeakerRemoteConfig {
         return await withCheckedContinuation { continuation in
             GetNovelSpeakerRemoteConfig { config in
@@ -4615,7 +4668,7 @@ class NovelSpeakerUtility: NSObject {
     }
     static func GetNovelSpeakerRemoteConfig(completion: @escaping (NovelSpeakerRemoteConfig)->Void) {
         let defaultSetting = CreateDefaultNovelSpeakerRemoteConfig()
-        guard let url = URL(string: "https://raw.githubusercontent.com/limura/NovelSpeaker/gh-pages/data/NovelSpeakerRemoteConfig.json") else {
+        guard let url = novelSpeakerRemoteConfigURL else {
             completion(defaultSetting)
             return
         }

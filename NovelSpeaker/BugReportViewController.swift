@@ -773,7 +773,6 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
             picker.modalPresentationStyle = .automatic
         }
         picker.setSubject(NSLocalizedString("BugReportViewController_SendNewFeatureMailSubject", comment:"ことせかい 新機能等の提案"))
-        picker.setToRecipients(["limuraproducts@gmail.com"])
         let messageBody =
             description
             + NSLocalizedString("BugReportViewController_SendNewFeatureMailInformation", comment: "\n\n===============\nここより下の行は編集しないでください。\n\n")
@@ -788,7 +787,7 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
             + "\r\nautopagerizeSiteInfoURL: \(autopagerizeSiteInfoURL)"
             + additionalHint
         picker.setMessageBody(htmlBody(fromPlainText: messageBody), isHTML: true)
-        present(picker, animated: true, completion: nil)
+        NiftyUtility.presentSupportMail(picker, on: self)
         return true;
 
     }
@@ -850,7 +849,6 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
             picker.modalPresentationStyle = .automatic
         }
         picker.setSubject(NSLocalizedString("BugReportViewController_SendBugReportMailSubject", comment:"ことせかい 不都合報告"))
-        picker.setToRecipients(["limuraproducts@gmail.com"])
         let messageBody =
             NSLocalizedString("BugReportViewController_SendBugReportMailInformation", comment: "\n\n===============\nここより下の行は編集しないでください。\nなお、問題の発生している場面のスクリーンショットなどを添付して頂けると、より対応しやすくなるかと思われます。")
             + "\r\n"
@@ -919,14 +917,14 @@ class BugReportViewController: FormViewController, MFMailComposeViewControllerDe
                     DispatchQueue.main.async {
                         dialog.dismiss(animated: false) {
                             DispatchQueue.main.async {
-                                self.present(picker, animated: true, completion: completion)
+                                NiftyUtility.presentSupportMail(picker, on: self, completion: completion)
                             }
                         }
                     }
                 }
             }
         }else{
-            present(picker, animated: true, completion: completion)
+            NiftyUtility.presentSupportMail(picker, on: self, completion: completion)
         }
         return true;
     }

@@ -233,6 +233,7 @@
 		2C9F5918E9F2FD8DC21C237D /* RubyNotationSpeechModCreateViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAC31D4537E36A4471843DE8 /* RubyNotationSpeechModCreateViewController.swift */; };
 		2DBE741BE2225C73ADE563E6 /* Pods_NovelSpeakerTests.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = AF0DDF48D7FF3E1F2B5F6ECA /* Pods_NovelSpeakerTests.framework */; };
 		2F633CC42C4298E9922FAE1A /* NiftyUtilityRubyTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 472A1C58C9BB83466543CE75 /* NiftyUtilityRubyTest.swift */; };
+		253B77295DAA45698D8E6871 /* SupportRecipientTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 66E786250CE743C2A9898AD7 /* SupportRecipientTests.swift */; };
 		314871F0CA138073EC18AAD9 /* RubyNotationExtractor.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9D9E7872072721F56DE3624E /* RubyNotationExtractor.swift */; };
 		3172DFE2EBC056A02058CDF4 /* VoicevoxVoiceModelStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20EDDB5209971DFBEF95BC4C /* VoicevoxVoiceModelStore.swift */; };
 		31F3E2183F94401DBC80B3B7 /* AIConnectionSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA1EE513A4994137A1B9CF57 /* AIConnectionSettingsView.swift */; };
@@ -828,6 +829,7 @@
 		46936178FF73421D7A73B874 /* SpeechRuntime.xcframework */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = wrapper.xcframework; name = SpeechRuntime.xcframework; path = NovelSpeaker/Vendor/SpeechCpp/SpeechRuntime.xcframework; sourceTree = "<group>"; };
 		470C503436242F4F44D3E6F7 /* Pods_NovelSpeakerWatchApp_WatchKit_Extension.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Pods_NovelSpeakerWatchApp_WatchKit_Extension.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		472A1C58C9BB83466543CE75 /* NiftyUtilityRubyTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = NiftyUtilityRubyTest.swift; sourceTree = "<group>"; };
+		66E786250CE743C2A9898AD7 /* SupportRecipientTests.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = SupportRecipientTests.swift; sourceTree = "<group>"; };
 		48346311A7698E847114D2D6 /* VoicevoxAudioCompressorTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxAudioCompressorTest.swift; sourceTree = "<group>"; };
 		4BDE9E4554584A95B2006A25 /* AIInferenceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIInferenceTest.swift; sourceTree = "<group>"; };
 		59F59DE1630348A6B4106B64 /* AIReviewCloudBoundaryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIReviewCloudBoundaryTests.swift; sourceTree = "<group>"; };
@@ -1514,6 +1516,7 @@
 				062FAB1C5C7A8DFB5D0EC781 /* VoicevoxPrefetchTest.swift */,
 				958DCEB3268F9B089A8BF27B /* SpeechBlockSpeakerVoicevoxTest.swift */,
 				472A1C58C9BB83466543CE75 /* NiftyUtilityRubyTest.swift */,
+				66E786250CE743C2A9898AD7 /* SupportRecipientTests.swift */,
 				13F2CDCDF8C81C79ACE6686E /* VoicevoxBlockSplitReproTest.swift */,
 				A15BD0C4E7F2A9310DDE41AB /* AVSpeechModDelayBlockSplitTest.swift */,
 				4C3ED71F9D6BC0F10D8A1784 /* VoicevoxPrefetchThrottleTest.swift */,
@@ -2478,6 +2481,7 @@
 				C2A2E6FEDE90E092AEFFFD65 /* VoicevoxPrefetchTest.swift in Sources */,
 				426B899FD8E420FD3DB5B5AD /* SpeechBlockSpeakerVoicevoxTest.swift in Sources */,
 				2F633CC42C4298E9922FAE1A /* NiftyUtilityRubyTest.swift in Sources */,
+				253B77295DAA45698D8E6871 /* SupportRecipientTests.swift in Sources */,
 				0613A55AAEA3E316EF451788 /* VoicevoxBlockSplitReproTest.swift in Sources */,
 				A15BD0C4E7F2A9310DDE41AA /* AVSpeechModDelayBlockSplitTest.swift in Sources */,
 				B8775A68DCE0CF19D6174BD8 /* VoicevoxPrefetchThrottleTest.swift in Sources */,
