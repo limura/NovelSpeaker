@@ -3050,6 +3050,8 @@ First release.
 "IrodoriDelete_Cancel" = "Cancel";
 
 "IrodoriVoice_GenerateAndPreview" = "Generate and Preview";
+"IrodoriVoice_ChooseImportFile" = "Choose a File to Import…";
+"IrodoriVoice_LibraryOperationFailed" = "Could Not Complete the Voice Operation";
 "IrodoriShare_Title" = "Export Voice";
 "IrodoriShare_Content" = "Export voice.gguf, its name and compatibility metadata. Original audio is included as a WAV file when selected. The export filename does not use the original recording filename.";
 "IrodoriShare_IncludeOriginal" = "Include Original Audio";
@@ -3059,7 +3061,6 @@ First release.
 "IrodoriShare_Export" = "Export and Share";
 "IrodoriShare_Preparing" = "Preparing voice export…";
 "IrodoriShare_Ready" = "The export is ready. Choose where to share it.";
-"IrodoriShare_Import" = "Import an Exported Voice";
 "IrodoriShare_Imported" = "Voice imported. Choose it from the list to use it.";
 
 "IrodoriShare_ImportedTitle" = "Voice Imported";
@@ -3795,7 +3796,6 @@ First release.
 "IrodoriL10n_Preview_stopped" = "Preview stopped";
 "IrodoriL10n_Create_or_import_voice" = "Create or import voice";
 "IrodoriL10n_Artificial_audio_for_UI_testing_Native_generation_is_tested_separate" = "Artificial audio for UI testing. Native generation is tested separately.";
-"IrodoriL10n_Import_audio_video_or_voice_file" = "Import audio, video, or voice file";
 "IrodoriL10n_Saving" = "Saving…";
 "IrodoriL10n_Preparing" = "Preparing…";
 "IrodoriL10n_Stop_preview" = "Stop preview";
@@ -3818,7 +3818,7 @@ First release.
 "IrodoriL10n_Create_voice_from_this_range" = "Create voice from this range";
 "IrodoriL10n_Cancel_import" = "Cancel import";
 "IrodoriL10n_Create_voice_from_description" = "Create voice from description";
-"IrodoriL10n_Voice_description_strength" = "Voice description strength: %@";
+"IrodoriVoice_DescriptionStrength" = "Voice description strength";
 "IrodoriL10n_Reset_generation_settings_to_defaults" = "Reset generation settings to defaults";
 "IrodoriL10n_Add_voice" = "Add voice";
 "IrodoriL10n_Current_voice" = "Current voice";
@@ -4475,8 +4475,6 @@ First release.
 "Dialogue_AIReviewPendingSelection" = "Pages to review: %d of %d";
 "Dialogue_AIReviewAllPending" = "Select all unconfirmed pages";
 
-"Dialogue_AIReviewStepBack" = "Decrease %@ by one page";
-"Dialogue_AIReviewStepForward" = "Increase %@ by one page";
 
 "AIBatch_ConsentSentPagesHeading" = "Pages to analyze with AI";
 

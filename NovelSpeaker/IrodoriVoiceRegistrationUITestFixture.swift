@@ -104,6 +104,9 @@ enum IrodoriVoiceRegistrationUITestFixture {
             return .init(directory: directory, voice: voice, originalPackage: package, audition: wav)
         }
         func audition(voice: URL?, identifier: String?, text: String) async throws -> Data {
+            if ProcessInfo.processInfo.arguments.contains("-IrodoriLibraryPreviewFailureTesting") {
+                throw IrodoriAssetFailure(code: "format")
+            }
             if delay > 0 { try await Task.sleep(nanoseconds: delay) }
             try Task.checkCancellation()
             return try IrodoriRuntime.wav((0..<9600).map { Float(Darwin.sin(Double($0) * 440.0 * 2.0 * Double.pi / 48000.0) * 0.1) }, rate: 48000)

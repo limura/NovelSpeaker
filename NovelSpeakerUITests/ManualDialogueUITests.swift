@@ -515,6 +515,7 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         let entry = app.cells["IrodoriVoiceEntry"]
         reveal(entry, in: app); entry.tap()
         XCTAssertTrue(app.navigationBars["登録済みの声"].waitForExistence(timeout: 10))
+        XCTAssertFalse(app.buttons["IrodoriSharedVoiceImport"].exists)
         let isFile = app.launchArguments.contains("-IrodoriVoiceRegistrationMediaTesting")
         let method = app.buttons[isFile ? "IrodoriStartFileImport" : "IrodoriStartGeneration"]
         XCTAssertTrue(method.waitForExistence(timeout: 5)); method.tap()
@@ -603,10 +604,10 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         let existingA = app.collectionViews.element(boundBy: app.collectionViews.count - 1).cells.containing(.staticText, identifier: "登録済みの声A").firstMatch
         let selectA = registeredVoiceRow("登録済みの声A", in: app).buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriSelect-")).firstMatch
         reveal(selectA, in: app, upward: false); selectA.tap()
-        let plus = app.buttons["IrodoriSeedPlus"]
+        let plus = app.steppers["IrodoriSeedStepper"].buttons.element(boundBy: 1)
         reveal(plus,in:app); plus.tap()
         XCTAssertEqual(app.textFields["IrodoriGenerationSeed"].value as? String,"2")
-        app.buttons["IrodoriSeedMinus"].tap()
+        app.steppers["IrodoriSeedStepper"].buttons.element(boundBy: 0).tap()
         let generate = app.buttons["IrodoriGenerateVoice"]
         reveal(generate, in: app); XCTAssertTrue(generate.isEnabled); generate.tap()
         let audition = app.buttons["IrodoriAuditionCandidate"]
@@ -1727,13 +1728,32 @@ extension IrodoriVoiceRegistrationUITests {
         XCTAssertTrue(file.waitForNonExistence(timeout: 5))
         XCTAssertTrue(details.waitForExistence(timeout: 5)); XCTAssertTrue(details.isHittable)
     }
+    func testGenerationSeedStepperKeepsDirectEntry() {
+        let app = launch(); open(app)
+        let seed = app.textFields["IrodoriGenerationSeed"]
+        let seedStepper = app.steppers["IrodoriSeedStepper"]
+        let minus = seedStepper.buttons.element(boundBy: 0)
+        let plus = seedStepper.buttons.element(boundBy: 1)
+        reveal(seed, in: app)
+        screenshot("generation-seed-and-steps")
+        XCTAssertTrue(minus.isHittable && plus.isHittable)
+        XCTAssertLessThan(seed.frame.maxX, minus.frame.midX)
+        plus.tap()
+        XCTAssertEqual(seed.value as? String, "2")
+        minus.tap()
+        XCTAssertEqual(seed.value as? String, "1")
+        seed.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.5)).tap()
+        seed.typeText(XCUIKeyboardKey.delete.rawValue + "7")
+        XCTAssertEqual(seed.value as? String, "7")
+    }
+
     func testRepeatedGenerationDoesNotJumpAwayFromGenerationControls() {
         let app = launch(); open(app)
         let generate = app.buttons["IrodoriGenerateVoice"]
         reveal(generate, in: app); XCTAssertEqual(generate.label, "生成して試聴する"); generate.tap()
         reveal(app.buttons["IrodoriAuditionCandidate"], in: app); XCTAssertTrue(app.buttons["IrodoriAuditionCandidate"].waitForExistence(timeout: 10))
         let seed = app.textFields["IrodoriGenerationSeed"]
-        reveal(seed, in: app, upward: false); app.buttons["IrodoriSeedPlus"].tap()
+        reveal(seed, in: app, upward: false); app.steppers["IrodoriSeedStepper"].buttons.element(boundBy: 1).tap()
         reveal(generate, in: app)
         let oldY = generate.frame.midY
         generate.tap()
@@ -1830,13 +1850,43 @@ extension IrodoriVoiceRegistrationUITests {
 }
 
 extension IrodoriVoiceRegistrationUITests {
-    func testCreatorMethodsKeepIndependentDraftsAcrossBackAndSwitch() {
+    func testLibraryPreviewFailureShowsAcknowledgmentWithoutScrolling() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-IrodoriLibraryPreviewFailureTesting", "-AppleLanguages", "(ja)"]
+        app.launch()
+        let entry = app.cells["IrodoriVoiceEntry"]
+        reveal(entry, in: app); entry.tap()
+        let preview = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriAudition-")).firstMatch
+        reveal(preview, in: app); preview.tap()
+        let alert = app.alerts.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 8))
+        XCTAssertTrue(alert.staticTexts["声の操作を完了できませんでした"].exists)
+        alert.buttons["OK"].tap()
+        XCTAssertFalse(alert.exists)
+        XCTAssertTrue(preview.exists)
+    }
+
+    func testCreatorRetainsGenerationInputsButNotCandidateAcrossBackAndSwitch() {
         let app=launch();open(app)
         XCTAssertFalse(app.buttons["IrodoriImportVoice"].exists)
         let caption=app.descendants(matching:.any).matching(identifier:"IrodoriGenerationCaption").firstMatch
+        let sample=app.descendants(matching:.any).matching(identifier:"IrodoriSampleText").firstMatch
         reveal(caption,in:app);caption.tap();caption.typeText("保持する説明")
         app.buttons["IrodoriDismissKeyboard"].tap()
-        let savedCaption=caption.value as? String
+        reveal(sample,in:app);sample.tap();sample.typeText("保持する試聴文")
+        app.buttons["IrodoriDismissKeyboard"].tap()
+        let savedCaption=caption.value as? String, savedSample=sample.value as? String
+        XCTAssertTrue(savedCaption?.contains("保持する説明") == true)
+        XCTAssertTrue(savedSample?.contains("保持する試聴文") == true)
+        let seed=app.textFields["IrodoriGenerationSeed"]
+        reveal(seed,in:app)
+        app.buttons["IrodoriSeedStepper-Increment"].tap()
+        XCTAssertEqual(seed.value as? String,"2")
+        let steps=app.steppers["IrodoriStepsStepper"]
+        let increment=app.buttons["IrodoriStepsStepper-Increment"]
+        reveal(increment,in:app);increment.tap()
+        XCTAssertEqual(steps.value as? String,"5")
         let generate=app.buttons["IrodoriGenerateVoice"];reveal(generate,in:app);generate.tap()
         screenshot("creator-after-generation-before-scroll"); let name=app.textFields["IrodoriVoiceName"];reveal(name,in:app);XCTAssertTrue(name.waitForExistence(timeout:10))
         replace(name,text:"保持する候補");app.buttons["IrodoriDismissKeyboard"].tap()
@@ -1850,12 +1900,20 @@ extension IrodoriVoiceRegistrationUITests {
         creatorBack(app, title: "ファイルから声を取り込む")
         app.buttons["IrodoriStartGeneration"].tap()
         reveal(caption,in:app);XCTAssertEqual(caption.value as? String,savedCaption)
-        reveal(name,in:app);XCTAssertEqual(name.value as? String,"保持する候補")
-        XCTAssertTrue(app.buttons["IrodoriAuditionSource"].exists)
-        screenshot("creator-draft-retained-after-switch")
+        reveal(sample,in:app);XCTAssertEqual(sample.value as? String,savedSample)
+        reveal(seed,in:app);XCTAssertEqual(seed.value as? String,"2")
+        XCTAssertEqual(steps.value as? String,"5")
+        XCTAssertFalse(name.exists)
+        XCTAssertFalse(app.buttons["IrodoriAuditionSource"].exists)
+        screenshot("creator-inputs-retained-after-switch")
         closeCreator(app);closeLibrary(app);open(app)
+        reveal(caption,in:app);XCTAssertEqual(caption.value as? String,savedCaption)
         XCTAssertFalse(app.buttons["IrodoriAdoptVoice"].exists)
-        XCTAssertTrue(app.staticTexts["IrodoriSelectedVoice"].label.contains("登録済みの声A"))
+        app.terminate()
+        app.launch()
+        open(app)
+        reveal(caption,in:app);XCTAssertNotEqual(caption.value as? String,savedCaption)
+        reveal(seed,in:app);XCTAssertEqual(seed.value as? String,"1")
     }
 }
 
@@ -1888,7 +1946,9 @@ extension IrodoriVoiceRegistrationUITests {
         let start = app.textFields["IrodoriClipStart"]
         reveal(start, in: app); XCTAssertTrue(start.waitForExistence(timeout: 5))
         let before = start.value as? String
-        let load = app.buttons["IrodoriImportVoice"]; reveal(load, in: app, upward: false); load.tap()
+        let load = app.buttons["IrodoriImportVoice"]; reveal(load, in: app, upward: false)
+        XCTAssertEqual(load.label, "取り込むファイルを選択…")
+        load.tap()
         let cancel = app.buttons.matching(NSPredicate(format: "label IN %@", ["キャンセル", "Cancel"])).firstMatch
         XCTAssertTrue(cancel.waitForExistence(timeout: 8)); cancel.tap()
         reveal(start, in: app); XCTAssertEqual(start.value as? String, before)
@@ -5575,11 +5635,11 @@ extension IntegratedDialogueUITests {
         XCTAssertEqual(startPage.value as? String,"1")
         XCTAssertTrue(app.sliders["ManualDialogueAIReviewFirstSlider"].exists)
         let last=app.textFields["ManualDialogueAIReviewLast"]
-        let plus=app.buttons["ManualDialogueAIReviewLastPlus"]
+        let plus=app.buttons["ManualDialogueAIReviewLastStepper-Increment"]
         for _ in 0..<3 where !plus.isHittable { app.swipeUp() }
         XCTAssertTrue(plus.isHittable);plus.tap()
         XCTAssertEqual(last.value as? String,"2")
-        app.buttons["ManualDialogueAIReviewLastMinus"].tap()
+        app.buttons["ManualDialogueAIReviewLastStepper-Decrement"].tap()
         XCTAssertEqual(last.value as? String,"1")
         let all=app.switches["ManualDialogueAIReviewAll"]
         for _ in 0..<3 where !all.isHittable { app.swipeDown() }

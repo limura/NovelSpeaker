@@ -2693,8 +2693,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 currentTitle:reviewText("CurrentPage","This page"),allTitle:reviewText("AllPending","Select all unconfirmed pages"),
                 invalid:reviewText("InvalidRange","Enter a valid page range."),
                 empty:reviewText("Empty","No unconfirmed AI results in this range."),
-                next:reviewText("Preview","Continue"),done:NSLocalizedString("AIBatch_RangeInputDone",comment:""),
-                stepBack:reviewText("StepBack","Decrease %@ by one page"),stepForward:reviewText("StepForward","Increase %@ by one page")) {[weak self,weak navigation] chapters in
+                next:reviewText("Preview","Continue"),done:NSLocalizedString("AIBatch_RangeInputDone",comment:"")) {[weak self,weak navigation] chapters in
                 guard let self,let navigation,navigation.topViewController is UIHostingController<ManualDialogueAIReviewRangeForm> else{return}
                 navigation.popViewController(animated:false)
                 self.previewAIReview(chapters)
@@ -4349,7 +4348,6 @@ final class ManualDialogueRuleViewController: UITableViewController {
     let initial:Int,available:ClosedRange<Int>,pending:[Int]
     let title:String,firstLabel:String,lastLabel:String,instruction:String,pendingTitle:String,selectionFormat:String
     let currentTitle:String,allTitle:String,invalid:String,empty:String,next:String,done:String
-    let stepBack:String,stepForward:String
     let proceed:(ClosedRange<Int>)->Void
     @State private var first=""
     @State private var last=""
@@ -4397,16 +4395,18 @@ final class ManualDialogueRuleViewController: UITableViewController {
                 TextField(label,text:text).textFieldStyle(.roundedBorder).keyboardType(.numberPad)
                     .multilineTextAlignment(.trailing).focused($editing,equals:field)
                     .accessibilityIdentifier(id)
-                Button {
-                    editing=nil;change(field,to:number(field)==nil ? value : value-1)
-                } label: {Image(systemName:"minus").frame(minWidth:28,minHeight:30)}
-                .buttonStyle(.bordered).disabled(number(field) != nil && value<=available.lowerBound)
-                .accessibilityLabel(Text(String(format:stepBack,label))).accessibilityIdentifier(id+"Minus")
-                Button {
-                    editing=nil;change(field,to:number(field)==nil ? value : value+1)
-                } label: {Image(systemName:"plus").frame(minWidth:28,minHeight:30)}
-                .buttonStyle(.bordered).disabled(number(field) != nil && value>=available.upperBound)
-                .accessibilityLabel(Text(String(format:stepForward,label))).accessibilityIdentifier(id+"Plus")
+                Stepper(
+                    onIncrement: number(field) == nil || value < available.upperBound ? {
+                        editing = nil
+                        change(field, to: number(field) == nil ? value : value + 1)
+                    } : nil,
+                    onDecrement: number(field) == nil || value > available.lowerBound ? {
+                        editing = nil
+                        change(field, to: number(field) == nil ? value : value - 1)
+                    } : nil
+                ) { Text(label) }
+                    .labelsHidden()
+                    .accessibilityIdentifier(id + "Stepper")
             }
             Slider(value:Binding(get:{Double(value)},set:{change(field,to:Int($0.rounded()))}),
                    in:Double(available.lowerBound)...Double(available.upperBound),step:1,

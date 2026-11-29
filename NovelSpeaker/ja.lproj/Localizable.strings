@@ -3091,6 +3091,8 @@ Version 2.6.3
 "IrodoriDelete_Cancel" = "キャンセル";
 
 "IrodoriVoice_GenerateAndPreview" = "生成して試聴する";
+"IrodoriVoice_ChooseImportFile" = "取り込むファイルを選択…";
+"IrodoriVoice_LibraryOperationFailed" = "声の操作を完了できませんでした";
 "IrodoriShare_Title" = "声を書き出す";
 "IrodoriShare_Content" = "声ファイル（voice.gguf）と名前・互換情報を書き出します。元音声を含める場合はWAVで同梱します。書き出すファイル名には、元の録音ファイル名を使いません。";
 "IrodoriShare_IncludeOriginal" = "元音声を含める";
@@ -3100,7 +3102,6 @@ Version 2.6.3
 "IrodoriShare_Export" = "書き出して共有";
 "IrodoriShare_Preparing" = "書き出す声を準備中…";
 "IrodoriShare_Ready" = "書き出す声を準備しました。共有先を選択してください。";
-"IrodoriShare_Import" = "書き出した声を取り込む";
 "IrodoriShare_Imported" = "声を取り込みました。使う声は一覧から選んでください。";
 
 "IrodoriShare_ImportedTitle" = "声を取り込みました";
@@ -3834,7 +3835,6 @@ Version 2.6.3
 "IrodoriL10n_Preview_stopped" = "試聴を終了しました";
 "IrodoriL10n_Create_or_import_voice" = "声の作成・取り込み";
 "IrodoriL10n_Artificial_audio_for_UI_testing_Native_generation_is_tested_separate" = "UI検証用の人工音声。native生成は別試験です。";
-"IrodoriL10n_Import_audio_video_or_voice_file" = "音声・動画・声ファイルを取り込む";
 "IrodoriL10n_Saving" = "保存中…";
 "IrodoriL10n_Preparing" = "準備中…";
 "IrodoriL10n_Stop_preview" = "試聴を停止";
@@ -3857,7 +3857,7 @@ Version 2.6.3
 "IrodoriL10n_Create_voice_from_this_range" = "この範囲から声を作る";
 "IrodoriL10n_Cancel_import" = "取り込みを取り消す";
 "IrodoriL10n_Create_voice_from_description" = "説明から声を作る";
-"IrodoriL10n_Voice_description_strength" = "声の説明の強さ: %@";
+"IrodoriVoice_DescriptionStrength" = "声の説明の強さ";
 "IrodoriL10n_Reset_generation_settings_to_defaults" = "生成設定を既定値に戻す";
 "IrodoriL10n_Add_voice" = "声を追加";
 "IrodoriL10n_Current_voice" = "現在の声";
@@ -4546,8 +4546,6 @@ Version 2.6.3
 "Dialogue_AIReviewPendingSelection" = "確認するページ：%d / %dページ";
 "Dialogue_AIReviewAllPending" = "未確定の全ページを選択";
 
-"Dialogue_AIReviewStepBack" = "%@を1ページ戻す";
-"Dialogue_AIReviewStepForward" = "%@を1ページ進める";
 
 "AIBatch_ConsentSentPagesHeading" = "AI推測に使われるページ";
 
