@@ -4849,4 +4849,78 @@ Bug Fixes
 - Fixed an issue where some buttons in the upper-right corner of the novel reading screen did not update their icons correctly.
 
 
+# Version 2.15.0
 
+インタフェース・内部動作の変更
+
+- 小説に出てくるセリフに個別に話者(声)を割り当てられるように
+- Irodori-TTSを導入
+- AIで登場人物を抽出し、セリフの話者を推測できるように
+- 「設定タブ」→「発話設定」の「読み上げエンジン」を言語によって絞ります
+- 「設定タブ」→「発話設定」の動作を少し変更
+- バックアップファイルの拡張子を .novelspeaker-backup-zip に変更
+
+問題の修正
+
+- SiteInfoに書かれている scrollTo をサニタイズせずに使っていた問題を修正
+- 「設定タブ」→「標準の読み替え辞書と同じものを読み替え辞書から削除」がうまく動かない場合があった問題を修正
+- 章削除後に古い本文を参照してしまう問題を修正
+- iCloud同期の開始時に、アプリが強制終了することがある問題を修正
+
+以下にざっくりと解説します。
+
+
+- 小説に出てくるセリフに個別に話者(声)を割り当てられるように
+- Irodori-TTSを導入
+- AIで登場人物を抽出し、セリフの話者を推測できるように
+
+これらはそれぞれ独立ですが、まとめて解説したものを「はじめに(ことせかい の使い方)」の18ページ目
+https://limura.github.io/NovelSpeaker/topics/jp/00018.html
+として公開しましたのでそちらをご参照ください。
+
+- 「設定タブ」→「発話設定」の「読み上げエンジン」を言語によって絞ります
+
+VOICEVOX や Irodori-TTS は日本語しか発話できないので他の言語では選択肢として出ないようにしました。
+
+- 「設定タブ」→「発話設定」の動作を少し変更
+
+セリフに話者を割り当てる時に多くの「声(発話設定)」が必要となるため、「発話設定」の項目が大量になることから、表示周りをシンプルなものを基本として、タップすると開いて編集できるようにしたり、検索できるようにしたりしています。
+
+- バックアップファイルの拡張子を .novelspeaker-backup-zip に変更
+
+いつの間にか「ファイル」アプリで .novelspeaker-backup+zip (ことせかい のバックアップファイルの拡張子)をタップすると ことせかい にシェアするのではなく zip　ファイルを展開してしまうようになっていたので、ことせかい にシェアしてもらえるように .novelspeaker-backup-zip に変更しました。
+
+- SiteInfoに書かれている scrollTo をサニタイズせずに使っていた問題を修正
+
+SiteInfo(Webサイト毎に「本文がどこか」と言った情報を保存しているデータ)にある情報がそのまま ことせかい 内で動く JavaScript に与えられる場合があった問題を修正しています。
+
+- 「設定タブ」→「標準の読み替え辞書と同じものを読み替え辞書から削除」がうまく動かない場合があった問題を修正
+
+これはそのままで、うまく動いていませんでした。理由としては、VOICEVOX 対応を入れた時に「標準の読み替え辞書と同じかどうか」の判定が狂ってしまったという問題でした。
+
+- 章削除後に古い本文を参照してしまう問題を修正
+
+「小説の編集」画面で章を削除したときに誤動作していた問題が修正されます
+
+- iCloud同期の開始時に、アプリが強制終了することがある問題を修正
+
+こちらも起動時などに強制終了していた問題が修正されました
+
+
+# Version 2.15.0
+
+Changes to the interface and behavior
+
+- You can now assign a speaker (voice) to individual lines of dialogue in a novel.
+- Added Irodori-TTS for Japanese speech synthesis on supported devices.
+- Added AI-assisted character extraction and speaker assignment for dialogue.
+- In Settings → Speaker settings, the Speech Engine list now shows only engines available for the selected language.
+- In Speaker settings, you can now search your settings and tap an entry to expand it for editing.
+- New backup archives use the .novelspeaker-backup-zip extension. Existing backup files can still be restored.
+
+Bug fixes
+
+- Fixed an issue where SiteInfo’s scrollTo value was used without validation.
+- Fixed an issue where the Settings option “The same as the standard reading correction is deleted from the dictionary replacement registration” sometimes failed to remove entries that matched the default dictionary.
+- Fixed an issue where outdated chapter text could still be used after a chapter was deleted.
+- Fixed a crash that could occur when iCloud sync started.

@@ -1422,16 +1422,41 @@
 "SettingsViewController_Section_Buttons" = "Buttons on the screen";
 "SettingsViewController_Section_About" = "About this app";
 
-"BookShelfTableViewController_AnnounceNewVersionMessage" = "Version 2.14.3
+"BookShelfTableViewController_AnnounceNewVersionMessage" = "Version 2.15.0
 
-- Fixed an issue where a hidden browser was accessible to VoiceOver.
-- Fixed an issue where the indicator in the upper-right corner no longer appeared during update checks and other operations.
-- Fixed an issue where some settings were not restored correctly from a backup file.
-- Fixed an issue where some buttons in the upper-right corner of the novel reading screen did not update their icons correctly.
+- You can now assign a speaker (voice) to individual lines of dialogue in a novel.
+- Added Irodori-TTS for Japanese speech synthesis on supported devices.
+- Added AI-assisted character extraction and speaker assignment for dialogue.
+- In Settings → Speaker settings, the Speech Engine list now shows only engines available for the selected language.
+- In Speaker settings, you can now search your settings and tap an entry to expand it for editing.
+- New backup archives use the .novelspeaker-backup-zip extension. Existing backup files can still be restored.
+- Fixed an issue where SiteInfo’s scrollTo value was used without validation.
+- Fixed an issue where the Settings option “The same as the standard reading correction is deleted from the dictionary replacement registration” sometimes failed to remove entries that matched the default dictionary.
+- Fixed an issue where outdated chapter text could still be used after a chapter was deleted.
+- Fixed a crash that could occur when iCloud sync started.
 
 Please refer to \"the update history\" of the \"setting\" tab for the detailed information about the update to date.";
 
 "UpdateLogViewController_UpdateLog" = "
+Version 2.15.0
+
+Changes to the interface and behavior
+
+- You can now assign a speaker (voice) to individual lines of dialogue in a novel.
+- Added Irodori-TTS for Japanese speech synthesis on supported devices.
+- Added AI-assisted character extraction and speaker assignment for dialogue.
+- In Settings → Speaker settings, the Speech Engine list now shows only engines available for the selected language.
+- In Speaker settings, you can now search your settings and tap an entry to expand it for editing.
+- New backup archives use the .novelspeaker-backup-zip extension. Existing backup files can still be restored.
+
+Bug fixes
+
+- Fixed an issue where SiteInfo’s scrollTo value was used without validation.
+- Fixed an issue where the Settings option “The same as the standard reading correction is deleted from the dictionary replacement registration” sometimes failed to remove entries that matched the default dictionary.
+- Fixed an issue where outdated chapter text could still be used after a chapter was deleted.
+- Fixed a crash that could occur when iCloud sync started.
+
+
 Version 2.14.3
 
 Bug Fixes
