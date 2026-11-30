@@ -38,6 +38,8 @@ vendor は red-green 証拠・source-lock・VOICEVOX artifact SHA・speech公開
 ## speech.cpp 0.11.0 の単独更新
 
 `build-speechcpp` は speech.cpp / ggml だけを準備・ビルドし、VOICEVOX や旧作業場を変更しません。
+iOS 向け静的ライブラリのビルド下限はアプリと同じ 15.0 です。Irodori-TTS の利用条件は変わりません。
+組み込み時に iOS 15 にない Objective-C の retain/release シンボルへの参照を検査します。
 診断 hooks / model memory mark / Metal host counters は適用・リンクしません。残る patch は
 `metal-partial-allocation-cleanup.patch` のみで、上流で未修正の所有バッファ生成失敗と residency set 初期化失敗の2経路だけを後始末します。成功時の処理は変えず、失敗時は従来どおり NULL を返します。
 過去の診断 patch / overlay は履歴資料として残していますが、現在の lock の overlays は空です。

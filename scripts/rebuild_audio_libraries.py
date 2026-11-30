@@ -3,6 +3,7 @@
 import argparse, hashlib, json, os, pathlib, re, shutil, subprocess, sys, resource, struct, zipfile, urllib.request, tarfile, io
 from audio_library_patches import apply, ROOT, LOCK
 META=json.loads(LOCK.read_text())
+SPEECHCPP_IOS_MIN='15.0'
 def run(args,**kw): subprocess.run([str(x) for x in args],check=True,**kw)
 def sha(p):return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
 def output(args,**kw):return subprocess.check_output([str(x) for x in args],text=True,**kw).strip()
@@ -78,10 +79,10 @@ def build_voicevox(work,cmake,jobs):
     record={'version':'0.17.0','source_commit':META['components']['voicevox']['commit'],'source_lock_sha256':sha(LOCK),'patches':[p['sha256'] for p in META['components']['voicevox']['patches']],'ort_version':'1.23.2','platforms_patched':['ios-arm64','ios-arm64_x86_64-simulator'],'macos_slice':'preserved upstream; not used by this iOS app','binaries':{s:sha(stage/s/'voicevox_core.framework/voicevox_core') for s in ['ios-arm64','ios-arm64_x86_64-simulator']}}
     (work/'Frameworks/voicevox-source-lock.json').write_text(json.dumps(record,indent=2)+'\n')
 def build_speechcpp(work,cmake,jobs):
-    prepare_speechcpp(work);env=env_for(work,cmake);lab=work/'speech-lab';source=lab/'Vendor/speech.cpp';headers=lab/'build/headers';headers.mkdir(parents=True,exist_ok=True);shutil.copyfile(source/'include/speech.h',headers/'speech.h')
+    prepare_speechcpp(work);env=env_for(work,cmake);env['IPHONEOS_DEPLOYMENT_TARGET']=SPEECHCPP_IOS_MIN;lab=work/'speech-lab';source=lab/'Vendor/speech.cpp';headers=lab/'build/headers';headers.mkdir(parents=True,exist_ok=True);shutil.copyfile(source/'include/speech.h',headers/'speech.h')
     for sdk in ['iphoneos','iphonesimulator']:
         build=lab/'build'/sdk
-        run([cmake,'-S',source,'-B',build,'-DCMAKE_SYSTEM_NAME=iOS','-DCMAKE_OSX_SYSROOT='+sdk,'-DCMAKE_OSX_ARCHITECTURES=arm64','-DCMAKE_OSX_DEPLOYMENT_TARGET=16.0','-DCMAKE_BUILD_TYPE=Release','-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY','-DGGML_METAL=ON','-DGGML_METAL_TARGET_OS=ios','-DGGML_METAL_EMBED_LIBRARY=OFF','-DGGML_OPENMP=OFF','-DGGML_NATIVE=OFF'],env=env)
+        run([cmake,'-S',source,'-B',build,'-DCMAKE_SYSTEM_NAME=iOS','-DCMAKE_OSX_SYSROOT='+sdk,'-DCMAKE_OSX_ARCHITECTURES=arm64','-DCMAKE_OSX_DEPLOYMENT_TARGET='+SPEECHCPP_IOS_MIN,'-DCMAKE_BUILD_TYPE=Release','-DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY','-DGGML_METAL=ON','-DGGML_METAL_TARGET_OS=ios','-DGGML_METAL_EMBED_LIBRARY=OFF','-DGGML_OPENMP=OFF','-DGGML_NATIVE=OFF'],env=env)
         run([cmake,'--build',build,'--target','speech-static','ggml-metal-lib','-j',jobs],env=env)
         libs=sorted(p for p in build.rglob('*.a') if p.name!='libSpeechRuntime.a');run(['xcrun','libtool','-static','-o',build/'libSpeechRuntime.a',*libs],env=env)
         dst=lab/'MetalResources'/sdk;dst.mkdir(parents=True,exist_ok=True)

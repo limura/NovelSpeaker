@@ -10,6 +10,12 @@ test -f "$LAB/MetalResources/iphoneos/default.metallib"
 test -f "$LAB/MetalResources/iphonesimulator/default.metallib"
 # The checked-in API header must match the binaries before importing them.
 cmp "$ROOT/NovelSpeaker/IrodoriSpeech.h" "$LAB/Vendor/speech.cpp/include/speech.h"
+# iOS 15 cannot load the register-specific ARC entry points emitted for iOS 16+.
+imports=$(xcrun nm -u "$LAB/Frameworks/SpeechRuntime.xcframework/ios-arm64/libSpeechRuntime.a")
+if grep -Eq '(^|[[:space:]])_objc_(retain|release)_x[0-9]+([[:space:]]|$)' <<< "$imports"; then
+    echo "SpeechRuntime references Objective-C ARC entry points unavailable on iOS 15" >&2
+    exit 1
+fi
 mkdir -p "$DEST"
 rm -rf "$DEST/SpeechRuntime.xcframework"
 cp -R "$LAB/Frameworks/SpeechRuntime.xcframework" "$DEST/"
