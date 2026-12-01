@@ -708,7 +708,7 @@
 "NovelDownloader_DiagnosticMail_Action" = "Help investigate by emailing diagnostic information";
 "NovelDownloader_DiagnosticMail_Help" = "Only diagnostics for this update error are attached. They do not include the novel text, its URL, or information about other books. Thank you for helping. We do not send individual replies to these reports.";
 "NovelDownloader_DiagnosticMail_Subject" = "NovelSpeaker: Novel update error diagnostic report";
-"NovelDownloader_DiagnosticMail_Body" = "I am attaching diagnostic information for an error that occurred while updating a novel. No reply is needed.";
+"NovelDownloader_DiagnosticMail_Body" = "This email contains attached diagnostic information about an error that occurred while updating a novel.\nThe developer does not reply to these emails.";
 "NovelDownloader_DiagnosticMail_NoMail" = "To create an email with the diagnostic attachment, set up a sending account in the Apple Mail app.";
 "NovelDownloader_DiagnosticMail_Invalid" = "The diagnostic information for this notice could not be read.";
 "NovelDownloader_htmlStoryIsNil" = "Novel download failed.";
