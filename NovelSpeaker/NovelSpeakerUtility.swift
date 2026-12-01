@@ -3549,7 +3549,10 @@ class NovelSpeakerUtility: NSObject {
     #endif
     
     static func CheckAndRecoverStoryCountWith(realm:Realm, novel:RealmNovel) {
-        let (storyCount, lastStoryChapterNumber, _) = RealmStoryBulk.CountStoryFor(realm: realm, novelID: novel.novelID)
+        let status = RealmStoryBulk.AnalyzeStorySequenceFor(realm: realm, novelID: novel.novelID)
+        guard status.unreadableBulkFirstChapter == nil else { return }
+        let storyCount = status.count
+        let lastStoryChapterNumber = status.lastChapterNumber
         let lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novel.novelID, chapterNumber: storyCount)
         if novel.m_lastChapterStoryID != lastChapterStoryID && RealmStoryBulk.CreateUniqueID(novelID: novel.novelID, chapterNumber: lastStoryChapterNumber) == lastChapterStoryID {
             RealmUtil.WriteWith(realm: realm) { (realm) in

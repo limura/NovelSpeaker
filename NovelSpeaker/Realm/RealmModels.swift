@@ -991,6 +991,13 @@ final class MemoryTraceLogger {
         return result
     }
 
+    /// 保存に失敗したときにダウンロードを続行しないための書き込み。
+    static func writeChecked(realm: Realm, block: () throws -> Void) throws {
+        try realm.write(block)
+        writeCount += 1
+        if writeCount % writeCountPullInterval == 0 && IsUseCloudRealm() { CloudPull() }
+    }
+
     static func Write(block:((_ realm:Realm)->Void)) {
         RealmBlock { (realm) in
             WriteWith(realm: realm, withoutNotifying: [], block: block)
@@ -1435,16 +1442,82 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
     func OverrideCreamAssetBinary(data: Data) {
         self.storyListAsset = CreamAsset.create(object: self, propName: "", data: data)
     }
-    func OverrideStoryListAsset(storyArray:[Story]) {
-        guard let data = try? JSONEncoder().encode(storyArray) else {
-            print("WARN: [Story] の JSONEncode に失敗")
-            return
+    @discardableResult
+    func OverrideStoryListAsset(storyArray:[Story]) -> Bool {
+        guard let data = try? JSONEncoder().encode(storyArray),
+              let zipedData = NiftyUtility.compress(data: data),
+              let asset = CreamAsset.create(object: self, propName: "", data: zipedData) else {
+            print("WARN: [Story] の本文ファイルの保存に失敗した")
+            return false
         }
-        guard let zipedData = NiftyUtility.compress(data: data) else {
-            print("WARN: [Story] を JSON に変換した後、compress で失敗した")
-            return
+        self.storyListAsset = asset
+        return true
+    }
+
+    enum DownloadWriteError: Error {
+        case unreadableBulk(firstChapter: Int)
+        case missingPredecessor(Int)
+        case assetWriteFailed(firstChapter: Int)
+        case novelMissing
+    }
+
+    /// 既存の欠番は埋められるが、新しい欠番は作らない。全件を検証してから本文に触る。
+    static func appendDownloadedStories(realm: Realm, novelID: String, stories: [Story]) throws -> [Story] {
+        let groups = Dictionary(grouping: stories) { CalcBulkChapterNumber(chapterNumber: $0.chapterNumber) }
+        var loaded: [Int: [Int: Story]] = [:]
+        func contents(base: Int) throws -> [Int: Story] {
+            if let cached = loaded[base] { return cached }
+            var result: [Int: Story] = [:]
+            if let bulk = SearchStoryBulkWith(realm: realm, novelID: novelID, chapterNumber: base + 1) {
+                // 保存判断では読み上げ用のメモではなくアセット自体を読む。
+                guard let asset = bulk.storyListAsset,
+                      let entries = StoryCreamAssetToStoryArray(asset: asset) else {
+                    throw DownloadWriteError.unreadableBulk(firstChapter: base + 1)
+                }
+                for entry in entries { result[entry.chapterNumber] = entry }
+            }
+            loaded[base] = result
+            return result
         }
-        self.storyListAsset = CreamAsset.create(object: self, propName: "", data: zipedData)
+        var writes: [(Int, [Int: Story])] = []
+        var added: [Story] = []
+        for base in groups.keys.sorted() {
+            guard let group = groups[base] else { continue }
+            var entries = try contents(base: base)
+            let startCount = entries.count
+            for story in group.sorted(by: { $0.chapterNumber < $1.chapterNumber }) {
+                let number = story.chapterNumber
+                if entries[number] != nil { continue }
+                if number > 1 {
+                    let previous = number - 1
+                    let previousBase = CalcBulkChapterNumber(chapterNumber: previous)
+                    let previousEntries = try previousBase == base ? entries : contents(base: previousBase)
+                    guard previousEntries[previous] != nil else {
+                        throw DownloadWriteError.missingPredecessor(previous)
+                    }
+                }
+                entries[number] = story
+                added.append(story)
+            }
+            loaded[base] = entries
+            if entries.count > startCount { writes.append((base, entries)) }
+        }
+        for (base, entries) in writes {
+            let bulk = SearchStoryBulkWith(realm: realm, novelID: novelID, chapterNumber: base + 1) ?? RealmStoryBulk()
+            if bulk.realm == nil {
+                bulk.id = CreateUniqueID(novelID: novelID, chapterNumber: base)
+                bulk.novelID = novelID
+                bulk.chapterNumber = base
+            }
+            guard bulk.OverrideStoryListAsset(storyArray: entries.values.sorted(by: { $0.chapterNumber < $1.chapterNumber })) else {
+                throw DownloadWriteError.assetWriteFailed(firstChapter: base + 1)
+            }
+            bulkStoryArrayCacheID = nil
+            bulkStoryArrayCache = nil
+            storyCache = nil
+            realm.add(bulk, update: .modified)
+        }
+        return added
     }
     #if false
     // 複数同時に登録する奴がチェックをサボっているために壊れたデータを生成してしまう可能性があるのでそれをチェックしながら追加するようなものを作ろうと思ったけれど、うまく作れていない物の残骸
@@ -2110,9 +2183,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         return AnalyzeStorySequenceFor(realm: realm, novelID: novelID).continuousLastStory
     }
 
-    static func AnalyzeStorySequenceFor(realm:Realm, novelID:String) -> (count: Int, lastChapterNumber: Int, overallLastStory: Story?, continuousLastStory: Story?) {
+    static func AnalyzeStorySequenceFor(realm:Realm, novelID:String) -> (count: Int, lastChapterNumber: Int, overallLastStory: Story?, continuousLastStory: Story?, unreadableBulkFirstChapter: Int?) {
         guard let bulkList = SearchStoryBulkWith(realm: realm, novelID: novelID) else {
-            return (0, -1, nil, nil)
+            return (0, -1, nil, nil, nil)
         }
         var count:Int = 0
         var lastChapterNumber:Int = -1
@@ -2120,11 +2193,13 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         var continuousLastStory:Story? = nil
         var prevChapter:Int? = nil
         var foundMissingChapter = false
+        var unreadableBulkFirstChapter: Int?
 
         for bulk in bulkList {
             var shouldStop = false
             autoreleasepool {
                 guard let storyArray = bulk.LoadStoryArray() else {
+                    unreadableBulkFirstChapter = bulk.chapterNumber + 1
                     shouldStop = true
                     return
                 }
@@ -2134,7 +2209,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
                     lastChapterNumber = currentLastStory.chapterNumber
                 }
                 for story in storyArray {
-                    if let prevChapter = prevChapter, story.chapterNumber != prevChapter + 1 {
+                    if story.chapterNumber != (prevChapter ?? 0) + 1 {
                         foundMissingChapter = true
                         shouldStop = true
                         break
@@ -2149,7 +2224,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
                 break
             }
         }
-        return (count, lastChapterNumber, overallLastStory, continuousLastStory)
+        return (count, lastChapterNumber, overallLastStory, continuousLastStory, unreadableBulkFirstChapter)
     }
     
     // 対象の小説について保存されている Story の個数と最後のStoryの chapterNumber のタプルを返します

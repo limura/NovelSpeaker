@@ -170,9 +170,10 @@ final class NovelDownloaderMissingChapterTests: XCTestCase {
         }
 
         // アクセスされたURLが期待範囲内であることを確認
-        let expectedChapterSet = Set(([3, 4, 5] + Array(7...18)).map({ self.chapterUrl($0) }))
+        let expectedChapterSet = Set(([3, 4, 5] + Array(7...17)).map { self.chapterUrl($0) })
         let accessedSet = Set(accessedUrls)
-        let unexpected = accessedSet.subtracting(expectedChapterSet).sorted()
+        // 公開ガイドの17話に次へのリンクがある時だけ、18話への探索リクエストが発生する。
+        let unexpected = accessedSet.subtracting(expectedChapterSet.union([chapterUrl(18)])).sorted()
         let missing = expectedChapterSet.subtracting(accessedSet).sorted()
         XCTAssertTrue(unexpected.isEmpty, "unexpected accesses: \(unexpected)")
         XCTAssertTrue(missing.isEmpty, "missing accesses: \(missing)")
@@ -223,6 +224,165 @@ final class NovelDownloaderMissingChapterTests: XCTestCase {
             // 件数と内容が 1〜17 のままか
             XCTAssertEqual(all.count, self.testChapterRange.count)
             XCTAssertEqual(all.sorted(), Array(self.testChapterRange))
+        }
+    }
+}
+
+/// 取得済み本文を使う保存ガード。WebやCloudKitに接続しない。
+final class NovelDownloadAppendGuardTests: XCTestCase {
+    private func story(_ chapter: Int, _ id: String, content: String? = nil) -> NovelSpeaker.Story {
+        var result = NovelSpeaker.Story()
+        result.novelID = id
+        result.chapterNumber = chapter
+        result.content = content ?? "fixture \(chapter)"
+        result.url = "\(id)/\(chapter)"
+        return result
+    }
+
+    private func withFixture(_ body: (Realm, RealmNovel, String) throws -> Void) throws {
+        let unique = UUID().uuidString
+        let config = Realm.Configuration(inMemoryIdentifier: unique)
+        let id = "https://example.invalid/\(unique)"
+        try RealmUtil.withTemporaryRealmForTesting(configuration: config) {
+            let realm = try Realm(configuration: config)
+            let novel = RealmNovel()
+            novel.novelID = id
+            novel.url = id
+            try realm.write { realm.add(novel) }
+            defer {
+                RealmStoryBulk.SearchAllStoryBulkFor(realm: realm, novelID: id) { bulk in
+                    if let path = bulk.storyListAsset?.filePath { try? FileManager.default.removeItem(at: path) }
+                }
+            }
+            try body(realm, novel, id)
+        }
+    }
+
+    func testDiagnosticActionAttachesOnlyTheSavedIncident() throws {
+        let id = "https://example.invalid/private-title?token=secret-example"
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        let diagnostic = NovelDownloadWriteDiagnostic(error: RealmStoryBulk.DownloadWriteError.missingPredecessor(100),
+            novelID: id, occurredAt: date)
+        let action = try XCTUnwrap(diagnostic.logAction())
+        let saved = try JSONDecoder().decode(AppInformationLogAction.self, from: JSONEncoder().encode(action))
+        let decoded = try XCTUnwrap(NovelDownloadWriteDiagnostic.from(action: saved))
+        XCTAssertEqual(decoded, diagnostic)
+        XCTAssertNotNil(saved.helpText)
+        XCTAssertEqual(decoded.chapter, 100)
+        let attachment = try decoded.attachment()
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: attachment) as? [String: Any])
+        XCTAssertEqual(Set(json.keys), Set(["formatVersion", "occurredAt", "appVersion", "appBuild", "osVersion",
+                                           "iCloudSyncEnabled", "novelFingerprint", "reason", "chapter"]))
+        XCTAssertEqual(decoded.novelFingerprint.count, 64)
+        XCTAssertFalse(String(decoding: attachment, as: UTF8.self).contains("secret-example"))
+        XCTAssertFalse(String(decoding: attachment, as: UTF8.self).contains("example.invalid"))
+
+        let rawError = NSError(domain: "private-path-example", code: 42,
+                               userInfo: [NSLocalizedDescriptionKey: "private body"])
+        let failure = NovelDownloadWriteDiagnostic(error: rawError, novelID: id)
+        let safe = String(decoding: try failure.attachment(), as: UTF8.self)
+        XCTAssertEqual(failure.errorCode, 42)
+        XCTAssertFalse(safe.contains("private-path-example"))
+        XCTAssertFalse(safe.contains("private body"))
+    }
+
+    func testLegacyLogActionDecodesWithoutHelpText() throws {
+        let json = Data(#"{"title":"Earlier action","actionType":"openNovelImportSetting","payload":{"siteInfoId":"fixture"}}"#.utf8)
+        let action = try JSONDecoder().decode(AppInformationLogAction.self, from: json)
+        XCTAssertNil(action.helpText)
+        XCTAssertNil(NovelDownloadWriteDiagnostic.from(action: action))
+    }
+
+    func testReadableBoundaryAndBufferedPredecessor() throws {
+        try withFixture { realm, _, id in
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id,
+                    storyArray: (1...99).map { story($0, id) })
+                let added = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: id,
+                    stories: [story(101, id), story(100, id)])
+                XCTAssertEqual(added.map(\.chapterNumber), [100, 101])
+            }
+            XCTAssertEqual(RealmStoryBulk.GetAllChapterNumberFor(realm: realm, novelID: id).flatMap { $0 }, Array(1...101))
+        }
+    }
+
+    func testMissingPredecessorDoesNotWriteAnyOfTheBatch() throws {
+        try withFixture { realm, _, id in
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id, storyArray: (1...98).map { story($0, id) })
+            }
+            XCTAssertThrowsError(try realm.write {
+                _ = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: id,
+                    stories: [story(99, id), story(101, id)])
+            }) { error in
+                guard case RealmStoryBulk.DownloadWriteError.missingPredecessor(100) = error else {
+                    return XCTFail("Unexpected error: \(error)")
+                }
+            }
+            XCTAssertEqual(RealmStoryBulk.GetAllChapterNumberFor(realm: realm, novelID: id).flatMap { $0 }, Array(1...98))
+        }
+    }
+
+    func testFillReadableGapAndKeepExistingContent() throws {
+        try withFixture { realm, _, id in
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id,
+                    storyArray: [1, 2, 3, 6].map { story($0, id) })
+                let added = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: id,
+                    stories: [story(4, id), story(5, id), story(6, id, content: "replacement"), story(7, id)])
+                XCTAssertEqual(added.map(\.chapterNumber), [4, 5, 7])
+            }
+            XCTAssertEqual(RealmStoryBulk.GetAllChapterNumberFor(realm: realm, novelID: id).flatMap { $0 }, Array(1...7))
+            XCTAssertEqual(RealmStoryBulk.SearchStoryWith(realm: realm, novelID: id, chapterNumber: 6)?.content, "fixture 6")
+        }
+    }
+
+    func testUnreadableTailStopsUpdateWithoutResettingMetadataAndCanRetry() throws {
+        try withFixture { realm, novel, id in
+            let previousDate = Date(timeIntervalSince1970: 1_700_000_000)
+            try realm.write {
+                let stories = (1...200).map { story($0, id) }
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id, storyArray: stories)
+                novel.m_lastChapterStoryID = stories.last!.storyID
+                novel.lastDownloadDate = previousDate
+            }
+            let bulk = try XCTUnwrap(RealmStoryBulk.SearchStoryBulkWith(realm: realm, novelID: id, chapterNumber: 200))
+            let file = try XCTUnwrap(bulk.storyListAsset?.filePath)
+            let original = try Data(contentsOf: file)
+            let corrupt = Data([0xFF])
+            try corrupt.write(to: file)
+            defer { try? original.write(to: file) }
+
+            NovelSpeakerUtility.CheckAndRecoverStoryCountWith(realm: realm, novel: novel)
+            let wasStopped = NovelDownloadQueue.shared.isDownloadStop
+            NovelDownloadQueue.shared.isDownloadStop = false
+            defer { NovelDownloadQueue.shared.isDownloadStop = wasStopped }
+            var failure: String?
+            NovelDownloader.startDownload(novelID: id, fetcher: StoryFetcher(),
+                successAction: { _, _ in XCTFail("Update reported success for unreadable tail") },
+                failedAction: { _, _, message in failure = message })
+            XCTAssertNotNil(failure)
+            XCTAssertEqual(novel.lastChapterNumber, 200)
+            XCTAssertEqual(novel.lastDownloadDate, previousDate)
+            XCTAssertTrue(novel.downloadDateArray.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: file), corrupt)
+
+            // 同じバルクへの保存でも、読めない本文を新しい1話で上書きしない。
+            XCTAssertThrowsError(try realm.write {
+                _ = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: id, stories: [story(199, id)])
+            })
+            XCTAssertEqual(try Data(contentsOf: file), corrupt)
+            let pool = StoryBulkWritePool(novelID: id)
+            pool.storyArray = [story(201, id)]
+            XCTAssertThrowsError(try pool.Flush())
+            XCTAssertEqual(novel.lastChapterNumber, 200)
+            XCTAssertEqual(novel.lastDownloadDate, previousDate)
+            XCTAssertTrue(novel.downloadDateArray.isEmpty)
+
+            try original.write(to: file)
+            try pool.Flush()
+            XCTAssertEqual(novel.lastChapterNumber, 201)
+            XCTAssertEqual(RealmStoryBulk.GetAllChapterNumberFor(realm: realm, novelID: id).flatMap { $0 }, Array(1...201))
         }
     }
 }

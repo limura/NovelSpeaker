@@ -129,6 +129,14 @@ struct AppInformationLogAction: Codable, Equatable {
     let title:String
     let actionType:String
     let payload:[String:AnyCodable]
+    let helpText: String?
+
+    init(title: String, actionType: String, payload: [String: AnyCodable], helpText: String? = nil) {
+        self.title = title
+        self.actionType = actionType
+        self.payload = payload
+        self.helpText = helpText
+    }
 }
 
 struct AppInformationLog: Codable, CustomStringConvertible {
@@ -430,6 +438,11 @@ struct AppInformationLogListSwiftUIView: View {
                     }
                     if let actions = log.actions {
                         ForEach(actions, id: \.title) { action in
+                            if let helpText = action.helpText {
+                                Text(helpText)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
                             Button(action.title) {
                                 actionHandler(action)
                             }
@@ -450,6 +463,22 @@ struct AppInformationLogListSwiftUIView: View {
         logs = Array(AppInformationLogger.LoadLogObjectArray(isIncludeDebugLog: isIncludeDebugLog)
             .filter { isIncludeDebugLog || !$0.isForDebug }
             .reversed())
+        #if DEBUG
+        // 実機でメール作成画面を確認するための表示専用データ。実際のお知らせには保存しない。
+        if ProcessInfo.processInfo.arguments.contains("-NovelDownloadDiagnosticMailPreview") {
+            let now = Date()
+            let diagnostic = NovelDownloadWriteDiagnostic(
+                error: RealmStoryBulk.DownloadWriteError.missingPredecessor(100),
+                novelID: "novel-download-diagnostic-preview", occurredAt: now)
+            if let action = diagnostic.logAction() {
+                let message = NSLocalizedString("NovelDownloader_ChapterWriteStopped", comment: "")
+                let label = NSLocalizedString("NovelDownloader_DiagnosticMail_Preview", comment: "")
+                logs.insert(AppInformationLog(message: "\(label)\n\(message)", date: now, appendix: [:],
+                                              isForDebug: true, file: #file, line: #line, function: #function,
+                                              actions: [action]), at: 0)
+            }
+        }
+        #endif
     }
 
     private func sortedAppendixKeys(log: AppInformationLog) -> [String] {

@@ -87,6 +87,10 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     }
     
     func handleAppInformationLogAction(action: AppInformationLogAction) {
+        if action.actionType == NovelDownloadWriteDiagnostic.actionType {
+            presentNovelDownloadDiagnosticMail(action: action)
+            return
+        }
         // 音声モデルが無いまま読み上げた時のお知らせから、取得画面へ。
         if let styleId = VoicevoxMissingModelNotice.styleId(from: action) {
             let manageViewController = VoicevoxVoiceModelManageViewController()
@@ -112,6 +116,32 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
         }
         let hostingController = UIHostingController(rootView: swiftUIView)
         self.navigationController?.pushViewController(hostingController, animated: true)
+    }
+
+    private func presentNovelDownloadDiagnosticMail(action: AppInformationLogAction) {
+        let presenter = navigationController?.topViewController ?? self
+        guard MFMailComposeViewController.canSendMail() else {
+            NiftyUtility.EasyDialogOneButton(viewController: presenter,
+                title: NSLocalizedString("BugReportViewController_NoEMailApp_Title", comment: ""),
+                message: NSLocalizedString("NovelDownloader_DiagnosticMail_NoMail", comment: ""),
+                buttonTitle: nil, buttonAction: nil)
+            return
+        }
+        guard let diagnostic = NovelDownloadWriteDiagnostic.from(action: action),
+              let attachment = try? diagnostic.attachment() else {
+            NiftyUtility.EasyDialogOneButton(viewController: presenter,
+                title: NSLocalizedString("BugReportViewController_NoEMailApp_Title", comment: ""),
+                message: NSLocalizedString("NovelDownloader_DiagnosticMail_Invalid", comment: ""),
+                buttonTitle: nil, buttonAction: nil)
+            return
+        }
+        let picker = MFMailComposeViewController()
+        picker.mailComposeDelegate = self
+        picker.setSubject(NSLocalizedString("NovelDownloader_DiagnosticMail_Subject", comment: ""))
+        picker.setMessageBody(NSLocalizedString("NovelDownloader_DiagnosticMail_Body", comment: ""), isHTML: false)
+        picker.addAttachmentData(attachment, mimeType: "application/json",
+                                 fileName: NovelDownloadWriteDiagnostic.attachmentName)
+        NiftyUtility.presentSupportMail(picker, on: presenter)
     }
 
     override func viewDidDisappear(_ animated: Bool) {

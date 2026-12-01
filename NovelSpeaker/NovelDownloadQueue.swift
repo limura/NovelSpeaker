@@ -8,6 +8,7 @@
 
 import UIKit
 import RealmSwift
+import CryptoKit
 import UserNotifications
 #if !os(watchOS)
 import FTLinearActivityIndicator
@@ -277,6 +278,85 @@ enum NovelDownloadThrottlePolicy {
     }
 }
 
+/// 更新を止めた瞬間の診断。添付用の項目を限定し、本文・URL・エラーの生文字列は持たない。
+struct NovelDownloadWriteDiagnostic: Codable, Equatable {
+    static let actionType = "mailNovelDownloadWriteDiagnostic"
+    static let attachmentName = "novel-download-diagnostic.json"
+
+    let formatVersion: Int
+    let occurredAt: Date
+    let appVersion: String
+    let appBuild: String
+    let osVersion: String
+    let iCloudSyncEnabled: Bool
+    let novelFingerprint: String
+    let reason: String
+    let chapter: Int?
+    let firstChapterOfBulk: Int?
+    let errorCode: Int?
+
+    init(error: Error, novelID: String, occurredAt: Date = Date()) {
+        formatVersion = 1
+        self.occurredAt = occurredAt
+        appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        osVersion = ProcessInfo.processInfo.operatingSystemVersionString
+        iCloudSyncEnabled = RealmUtil.IsUseCloudRealm()
+        novelFingerprint = SHA256.hash(data: Data(novelID.utf8)).map { String(format: "%02x", $0) }.joined()
+
+        let knownError = error as? RealmStoryBulk.DownloadWriteError
+        errorCode = knownError == nil ? (error as NSError).code : nil
+        switch knownError {
+        case .unreadableBulk(let first):
+            reason = "unreadableBulk"
+            chapter = nil
+            firstChapterOfBulk = first
+        case .missingPredecessor(let previous):
+            reason = "missingPredecessor"
+            chapter = previous
+            firstChapterOfBulk = nil
+        case .assetWriteFailed(let first):
+            reason = "assetWriteFailed"
+            chapter = nil
+            firstChapterOfBulk = first
+        case .novelMissing:
+            reason = "novelMissing"
+            chapter = nil
+            firstChapterOfBulk = nil
+        case nil:
+            reason = "storageError"
+            chapter = nil
+            firstChapterOfBulk = nil
+        }
+    }
+
+    func attachment() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(self)
+    }
+
+    func logAction() -> AppInformationLogAction? {
+        guard let data = try? attachment() else { return nil }
+        return AppInformationLogAction(
+            title: NSLocalizedString("NovelDownloader_DiagnosticMail_Action", comment: ""),
+            actionType: Self.actionType,
+            payload: ["diagnostic": AnyCodable(String(decoding: data, as: UTF8.self))],
+            helpText: NSLocalizedString("NovelDownloader_DiagnosticMail_Help", comment: ""))
+    }
+
+    static func from(action: AppInformationLogAction) -> Self? {
+        guard action.actionType == actionType,
+              let json = action.payload["diagnostic"]?.value as? String else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let diagnostic = try? decoder.decode(Self.self, from: Data(json.utf8)),
+              diagnostic.formatVersion == 1 else { return nil }
+        return diagnostic
+    }
+}
+
 // RealmStoryBulk を使う時に、Bulk で分割される分のStoryを「ちょうどよく」Writeするために write を保留するclass
 class StoryBulkWritePool {
     let lock = NSLock()
@@ -287,73 +367,36 @@ class StoryBulkWritePool {
         self.novelID = novelID
     }
     
-    public func Flush() {
+    public func Flush() throws {
         lock.lock()
         defer { lock.unlock() }
-        RealmUtil.Write { (realm) in
-            if let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) {
-                let lastStory = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: novelID, storyArray: storyArray)
-                if let lastStory = lastStory {
+        guard !storyArray.isEmpty else { return }
+        let realm = try RealmUtil.GetRealm()
+        try RealmUtil.writeChecked(realm: realm) {
+            guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else {
+                throw RealmStoryBulk.DownloadWriteError.novelMissing
+            }
+            let added = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: novelID, stories: storyArray)
+            if let lastStory = added.last {
+                if lastStory.chapterNumber > (novel.lastChapterNumber ?? 0) {
                     novel.m_lastChapterStoryID = lastStory.storyID
-                    novel.lastDownloadDate = lastStory.downloadDate
                 }
-                /*
-                if let firstStory = storyArray.first, firstStory.chapterNumber == 1 {
-                    novel.m_readingChapterStoryID = firstStory.storyID
-                }
-                */
-                novel.AppendDownloadDate(realm: realm, dateArray: storyArray.map({$0.downloadDate}))
-                realm.add(novel, update: .modified)
+                novel.lastDownloadDate = max(novel.lastDownloadDate, lastStory.downloadDate)
+                novel.AppendDownloadDate(realm: realm, dateArray: added.map { $0.downloadDate })
             }
         }
         storyArray.removeAll()
     }
-    
-    public func AddStory(story:Story) {
-        /* // 同じStoryが登録されていても無視して古いのを優先して保存するようにしたのでチェックは外します
-        // TODO: 同じStoryが登録されている場合があるのでチェックしています。
-        // 本来ならこの操作は必要無いはずです。
-        if storyArray.count <= 0 {
-            if RealmUtil.RealmBlock(block: { (realm) -> Bool in
-                let (_, lastChapterNumber, _) = RealmStoryBulk.CountStoryFor(realm: realm, novelID: story.novelID)
-                print("novel.lastChapterNumber: \(lastChapterNumber), story.chapterNumber: \(story.chapterNumber)")
-                if story.chapterNumber != (lastChapterNumber + 1) {
-                    AppInformationLogger.AddLog(message: "StoryBulkWritePool.AddStory() で不正なchapterNumberのStoryが登録されようとしている", appendix: [
-                        "StoryID": story.storyID,
-                        "novel.lastChapterNumber +1 != story.chapterNumber": "\(lastChapterNumber) +1 != \(story.chapterNumber)",
-                        "既に writePool に保存されている Story の数": "なし",
-                        "stackTrace": NiftyUtility.GetStackTrace(),
-                    ], isForDebug: true)
-                    if story.chapterNumber == lastChapterNumber {
-                        return true
-                    }
-                }
-                return false
-            }) {
-                AppInformationLogger.AddLog(message: "リカバリできそうなのでこの Story は無視します。", appendix: ["StoryID": story.storyID], isForDebug: true)
-                return
-            }
-        }else if let lastChapterNumber = storyArray.last?.chapterNumber, story.chapterNumber != (lastChapterNumber + 1) {
-            AppInformationLogger.AddLog(message: "StoryBulkWritePool.AddStory() で不正なchapterNumberのStoryが登録されようとしている", appendix: [
-                "StoryID": story.storyID,
-                "novel.lastChapterNumber": "\(lastChapterNumber)",
-                "既に writePool に保存されている Story の数": "\(storyArray.count)",
-                "stackTrace": NiftyUtility.GetStackTrace(),
-            ], isForDebug: true)
-            if story.chapterNumber == lastChapterNumber {
-                AppInformationLogger.AddLog(message: "リカバリできそうなのでこの Story は無視します。", appendix: ["StoryID": story.storyID], isForDebug: true)
-                return
-            }
-        }
-         */
+
+    public func AddStory(story:Story) throws {
         lock.lock()
         storyArray.append(story)
-        let storyArrayCount:Int = storyArray.count
+        let storyArrayCount = storyArray.count
         lock.unlock()
         let chapterNumber = story.chapterNumber
         let maxLength = RealmStoryBulk.bulkCount - ((chapterNumber - 1) % RealmStoryBulk.bulkCount)
         if NovelDownloadQueue.shared.currentDownloadingNovelCount <= 1 || storyArrayCount >= maxLength || RealmStoryBulk.StoryIDToNovelID(storyID: StorySpeaker.shared.storyID) == novelID {
-            Flush()
+            try Flush()
         }
     }
 }
@@ -375,92 +418,100 @@ class NovelDownloader : NSObject {
     static var writePool:[String:StoryBulkWritePool] = [:]
     static func FlushAllWritePool() {
         writePoolLock.lock()
-        for (_, pool) in writePool {
-            pool.Flush()
+        defer { writePoolLock.unlock() }
+        for (novelID, pool) in writePool {
+            do { try pool.Flush() }
+            catch { reportWriteFailure(error, novelID: novelID) }
         }
         writePool.removeAll()
-        writePoolLock.unlock()
     }
     static let writePoolLock = NSLock()
-    static func addWritePool(novelID:String, story:Story) {
+    static func addWritePool(novelID:String, story:Story) throws {
         writePoolLock.lock()
         defer { writePoolLock.unlock() }
-        if let pool = writePool[novelID] {
-            pool.AddStory(story: story)
-        }else{
-            let pool = StoryBulkWritePool(novelID: novelID)
-            pool.AddStory(story: story)
+        let pool = writePool[novelID] ?? StoryBulkWritePool(novelID: novelID)
+        do {
+            try pool.AddStory(story: story)
             writePool[novelID] = pool
+        } catch {
+            writePool.removeValue(forKey: novelID)
+            throw error
         }
     }
     @discardableResult
-    static func flushWritePool(novelID:String) -> Bool {
+    static func flushWritePool(novelID:String) -> Error? {
         writePoolLock.lock()
         defer { writePoolLock.unlock() }
-        if let pool = writePool.removeValue(forKey: novelID) {
-            pool.Flush()
-            return true
+        do {
+            try writePool.removeValue(forKey: novelID)?.Flush()
+            return nil
+        } catch {
+            return error
         }
-        return false
     }
-    
+
+    @discardableResult
+    static func reportWriteFailure(_ error: Error, novelID: String) -> String {
+        let message = NSLocalizedString("NovelDownloader_ChapterWriteStopped", comment: "小説の本文を安全に保存できなかったため、更新を中止しました。")
+        BehaviorLogger.AddLogSimple(description: "\(message) (novelID: \(novelID), error: \(error))")
+        let diagnostic = NovelDownloadWriteDiagnostic(error: error, novelID: novelID)
+        let key = "novel-chapter-write-diagnostic-v1|\(diagnostic.novelFingerprint)|\(diagnostic.appBuild)|\(diagnostic.iCloudSyncEnabled)|\(diagnostic.reason)|\(diagnostic.chapter ?? 0)|\(diagnostic.firstChapterOfBulk ?? 0)|\(diagnostic.errorCode ?? 0)"
+        AppInformationLogger.AddLogWithStruct(message: message,
+            appendix: ["novelID": AnyCodable(novelID), "reason": AnyCodable(String(describing: error))],
+            isForDebug: false, dedupeKey: key, actions: diagnostic.logAction().map { [$0] })
+        return message
+    }
+
     static func startDownload(novelID:String, fetcher:StoryFetcher, currentState:StoryState? = nil, chapterNumber:Int = 0, downloadCount:Int = 0, successAction:@escaping ((_ novelID:String, _ downloadCount:Int)->Void), failedAction:@escaping ((_ novelID: String, _ downloadCount:Int, _ errorDescription:String)->Void)) {
         BehaviorLogger.AddLogSimple(description: "startDownload: \(novelID), chapter: \(chapterNumber)")
+        func failWrite(_ error: Error) {
+            failedAction(novelID, 0, reportWriteFailure(error, novelID: novelID))
+        }
+        func flushBeforeCompletion() -> Bool {
+            guard let error = flushWritePool(novelID: novelID) else { return true }
+            failWrite(error)
+            return false
+        }
+        func finish(_ count: Int, reconcile: Bool = true) {
+            guard flushBeforeCompletion() else { return }
+            if reconcile {
+                // 欠番の後ろに保存済みの章があり、新規保存が手前で終わった場合も末尾を揃える。
+                RealmUtil.RealmBlock { realm in
+                    NovelSpeakerUtility.CheckAndRecoverStoryCountWith(realm: realm, novelID: novelID)
+                }
+            }
+            successAction(novelID, count)
+        }
         if isDownloadStop {
-            flushWritePool(novelID: novelID)
-            BehaviorLogger.AddLogSimple(description: "NovelDownloader.downloadOnce(): isDownloadStop が true であったのでダウンロードを終了します。novelID: \(novelID)")
-            successAction(novelID, 0)
+            finish(0, reconcile: false)
             return
         }
         if downloadCount > NovelDownloader.maxCount {
-            flushWritePool(novelID: novelID)
-            BehaviorLogger.AddLogSimple(description: "NovelDownloader.downloadOnce(): ダウンロード回数が規定値(\(NovelDownloader.maxCount))を超えたのでダウンロードを終了します。novelID: \(novelID)")
-            successAction(novelID, downloadCount)
+            finish(downloadCount)
             return
         }
         func failedSearchNovel(hint:String) {
-            flushWritePool(novelID: novelID)
-            let msg = NSLocalizedString("NovelDownloader_InvalidNovelID", comment: "小説のダウンロードに失敗しました。ダウンロードするためのデータ(URL等)を取得できずにダウンロードを開始できませんでした。小説データが保存されていないか削除された等の問題がありそうです。") + "\n(novelID: \"\(novelID)\", hint: \(hint))"
+            guard flushBeforeCompletion() else { return }
+            let msg = NSLocalizedString("NovelDownloader_InvalidNovelID", comment: "小説のダウンロードに失敗しました。") + "\n(novelID: \(novelID), hint: \(hint))"
             BehaviorLogger.AddLogSimple(description: msg)
             failedAction(novelID, 0, msg)
         }
-        var isNovelAlive:Bool = true
-        var lastChapter:Story? = nil
-        RealmUtil.RealmBlock { (realm) -> Void in
-            if let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) {
-                // novel.m_lastChapterStoryID は無視して StoryBulk 側のデータを使う事にします
-                let storySequenceStatus = RealmStoryBulk.AnalyzeStorySequenceFor(realm: realm, novelID: novel.novelID)
-                let lastChapterNumber = storySequenceStatus.lastChapterNumber
-                let overallLastStory = storySequenceStatus.overallLastStory
-                // 途中で chapterNumber が歯抜けになっている場合には、その一つ前の chapter から読み込みを再開できるようにします。
-                // chapterNumber == 0 の場合のみ(初回キック時のみ)ギャップ検出による再開位置の変更を行います。
-                if chapterNumber == 0,
-                   let continuousLastStory = storySequenceStatus.continuousLastStory,
-                   let overallLastStory = overallLastStory,
-                   continuousLastStory.chapterNumber < lastChapterNumber {
-                    // continuousLastStory.chapterNumber + 1 以降のどこかで欠番が発生していると判断できるので、
-                    // その一つ前の章 (continuousLastStory) から再読み込みを開始します。
-                    lastChapter = continuousLastStory
-                    BehaviorLogger.AddLogSimple(description: "startDownload: detected missing chapter. novelID: \(novelID), restartFromChapter: \(continuousLastStory.chapterNumber), lastChapterNumber: \(lastChapterNumber)")
-                }else{
-                    lastChapter = overallLastStory
-                }
-                // 一応 m_lastChapterStoryID が違うようであれば書き換えておきます。
-                if let lastStory = overallLastStory {
-                    if novel.m_lastChapterStoryID != RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: lastStory.chapterNumber) {
-                        RealmUtil.WriteWith(realm: realm) { realm in
-                            novel.m_lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: lastStory.chapterNumber)
-                            realm.add(novel, update: .modified)
-                        }
-                    }
-                }
-            }else{
-                isNovelAlive = false
+        var lastChapter: Story?
+        if chapterNumber == 0 {
+            let resume = RealmUtil.RealmBlock { realm -> (Bool, Story?, Int?) in
+                guard RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) != nil else { return (false, nil, nil) }
+                let status = RealmStoryBulk.AnalyzeStorySequenceFor(realm: realm, novelID: novelID)
+                return (true, status.continuousLastStory, status.unreadableBulkFirstChapter)
             }
-        }
-        if isNovelAlive == false {
-            failedSearchNovel(hint: "SearchNovelWith() failed.")
-            return
+            guard resume.0 else {
+                failedSearchNovel(hint: "SearchNovelWith() failed.")
+                return
+            }
+            if let firstChapter = resume.2 {
+                failWrite(RealmStoryBulk.DownloadWriteError.unreadableBulk(firstChapter: firstChapter))
+                return
+            }
+            lastChapter = resume.1
         }
         var chapterNumber = chapterNumber
         var lastDownloadURLTmp:URL? = nil
@@ -516,9 +567,7 @@ class NovelDownloader : NSObject {
         fetcher.novelIDForImportSetting = novelID
         fetcher.FetchNext(currentState: state, successAction: { (state) in
             if isDownloadStop {
-                flushWritePool(novelID: novelID)
-                BehaviorLogger.AddLogSimple(description: "NovelDownloader.downloadOnce(): isDownloadStop が true であったのでダウンロードを終了します(FetchNext完了時)。novelID: \(novelID)")
-                successAction(novelID, 0)
+                finish(0, reconcile: false)
                 return
             }
             RealmUtil.RealmBlock { (realm) -> Void in
@@ -567,7 +616,8 @@ class NovelDownloader : NSObject {
                         story.url = state.url.absoluteString
                         story.downloadDate = queuedDate
                         // storyの書き込み自体は writePool に突っ込んで後でやってもらうことにします。
-                        addWritePool(novelID: novelID, story: story)
+                        do { try addWritePool(novelID: novelID, story: story) }
+                        catch { failWrite(error); return }
                         nextChapterNumber += 1
                     }
                 } else {
@@ -577,17 +627,17 @@ class NovelDownloader : NSObject {
                 }
                 if !state.IsNextAlive {
                     //print("NovelDownloader.startDownload() IsNextAlive is false quit. \(state.url.absoluteString)")
-                    successAction(novelID, downloadCount)
+                    finish(downloadCount)
                     return
                 }
                 if let nextUrl = state.nextUrl, nextUrl == state.url {
                     //print("NovelDownloader.startDownload() IsNextAlive is true, but nextUrl is same current URL. then quit: \(state.url.absoluteString)")
-                    successAction(novelID, downloadCount)
+                    finish(downloadCount)
                     return
                 }
                 if let firstPageLink = state.firstPageLink, firstPageLink == state.url {
                     //print("NovelDownloader.startDownload() IsNextAlive is true, but firstPageLink is same current URL. then quit: \(state.url.absoluteString)")
-                    successAction(novelID, downloadCount)
+                    finish(downloadCount)
                     return
                 }
                 let dummyDate:Date
@@ -602,7 +652,7 @@ class NovelDownloader : NSObject {
                 })
             }
         }) { (url, errorString) in
-            flushWritePool(novelID: novelID)
+            guard flushBeforeCompletion() else { return }
             let msg = NSLocalizedString("NovelDownloader_htmlStoryIsNil", comment: "小説のダウンロードに失敗しました。") + "(novelID: \"\(novelID)\", url: \(url.absoluteString), errString: \(errorString))"
             BehaviorLogger.AddLogSimple(description: msg)
             failedAction(novelID, 0, msg)

@@ -3075,7 +3075,9 @@ class BookShelfTreeViewController:UITableViewController, RealmObserverResetDeleg
 
     // 次のビューに飛ばします。
     func pushNextView(novelID:String, isNeedSpeech: Bool, isNeedUpdateReadDate: Bool){
-        NovelDownloader.flushWritePool(novelID: novelID)
+        if let error = NovelDownloader.flushWritePool(novelID: novelID) {
+            NovelDownloader.reportWriteFailure(error, novelID: novelID)
+        }
         RealmUtil.RealmBlock { (realm) -> Void in
             guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else { return }
             guard let story = novel.readingChapterWith(realm: realm) ?? novel.firstChapterWith(realm: realm) else {
