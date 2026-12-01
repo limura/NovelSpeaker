@@ -1324,14 +1324,11 @@ struct AIBatchRunSummary: Equatable {
             }
             if flags.contains("-AIAnalysisTestingFailureQuota"){throw AIAnalysisFailureContext(underlying:AIAnalysisError.quota,resetDate:flags.contains("-AIAnalysisTestingResetDate") ? Date(timeIntervalSince1970:2_000_000_000) : nil)}
             if flags.contains("-AIAnalysisTestingFailureSafety"){throw AIPCCError.guardrailViolation}
-            if flags.contains("-AIAnalysisTestingFailureNetwork"){throw URLError(.notConnectedToInternet)}
             let body=try JSONSerialization.jsonObject(with:request.httpBody!) as! [String:Any]
             let messages=body["messages"] as! [[String:String]],input=try JSONSerialization.jsonObject(with:Data(messages.last!["content"]!.utf8)) as! [String:Any]
-            if flags.contains("-ManualDialogueBatchPauseAtSecond"),(input["page_text"] as? String)?.contains("ページを切り替えました")==true {throw AIAnalysisError.quota}
             var result:[String:Any]
             if let targets=input["targets"] as? [[String:Any]] {
                 var rows = targets.map { ["quote_id": $0["quote_id"] as! String, "person_id": flags.contains("-AIAnalysisTestingUnknown") ? "UNKNOWN" : "p-a"] }
-                if flags.contains("-ManualDialogueBatchMergeFixture"),let body=input["page_text"] as? String,let dictionary=input["dictionary"] as? [[String:Any]],let name=["次郎太","太次郎","次郎"].first(where:{body.contains($0+"が登場")}),let person=dictionary.first(where:{$0["name"] as? String==name})?["id"] as? String {rows=targets.map{["quote_id":$0["quote_id"] as! String,"person_id":person]}}
                 if flags.contains("-ManualDialogueAICompletion"), !flags.contains("-ManualDialogueBatchFixture"), let last = rows.last {
                     rows.append(["quote_id": last["quote_id"]!, "person_id": "p-b"])
                 }
@@ -1340,8 +1337,7 @@ struct AIBatchRunSummary: Equatable {
             else if flags.contains("-ManualDialogueAliasSuggestionFixture"){
                 result=["people":[],"alias_suggestions":[["person_id":"p-a","name":"エーさん","evidence":"Synthetic Aはエーさんと呼ばれていた。"]]]
             }
-            else if flags.contains("-ManualDialogueOnePagePeopleFixture"){result=["people":[["candidate_id":"p0","name":"Synthetic A","evidence":"Synthetic Aは答えた"]]]}
-            else if flags.contains("-ManualDialogueBatchFixture") {let names=flags.contains("-ManualDialogueBatchMergeFixture") ? ["次郎太","太次郎","次郎"]:["次郎"];let name=names.first{(input["page_text"] as? String ?? "").contains($0+"が登場")};result=["people":name.map{[["candidate_id":"p0","name":$0,"evidence":$0+"が登場"]]} ?? []]}
+            else if flags.contains("-ManualDialogueBatchFixture") {let evidence="次郎が登場";result=["people":(input["page_text"] as? String ?? "").contains(evidence) ? [["candidate_id":"p0","name":"次郎","evidence":evidence]] : []]}
             else if ProcessInfo.processInfo.arguments.contains("-AIAnalysisTestingMultiplePeople") {result=["people":[["candidate_id":"p0","name":"言った","evidence":"花子は言った"],["candidate_id":"p1","name":"答えた","evidence":"太郎は答えた"],["candidate_id":"p2","name":"笑った","evidence":"花子は笑った"]]]}
             else {let alias=ProcessInfo.processInfo.arguments.contains("-AIAnalysisTestingAliases");result=["people":[["candidate_id":"p0","name":alias ? "花ちゃん" : "花子","evidence":alias ? "花ちゃんは言った" : "花子は言った"]]]}
             if let voices=input["voice_candidates"] as? [[String:Any]],let id=voices.first?["candidate_id"] as? String,let people=result["people"] as? [[String:Any]] {

@@ -3925,13 +3925,11 @@ enum ManualDialogueUITestFixture {
                 RealmUtil.WriteWith(realm: realm) { realm in
                     let novel = RealmNovel(); novel.dialogueDetectionRuleRaw = ProcessInfo.processInfo.arguments.contains("-DialogueRuleTestingChoose") ? "choose" : "japanese"; novel.novelID = novelID; novel.title = "手動割り当て検証"; novel.type = .UserCreated
                     let id = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: 1)
-                    let mergeFixture=ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchMergeFixture")
                     let largeRangeFixture=ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchLargeRangeFixture")
-                    novel.m_lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: largeRangeFixture ? 102 : (mergeFixture ? 3 : 2))
+                    novel.m_lastChapterStoryID = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: largeRangeFixture ? 102 : 2)
                     novel.m_readingChapterStoryID = id
                     realm.add(novel)
                     let voice = RealmSpeakerSetting(); voice.name = "検証用システム音声"; voice.type = "AVSpeechSynthesizer"
-                    if mergeFixture || ProcessInfo.processInfo.arguments.contains("-ManualDialogueOnePagePeopleFixture") {voice.voiceIdentifier="";voice.aiVoiceCandidate=true;voice.aiVoiceFeatures="合成テストの落ち着いた声";voice.aiVoiceBinding=SpeakerAIProfile.binding(voice)}
                     realm.add(voice, update: .modified)
                     let buffered = RealmSpeakerSetting(); buffered.name = "検証用VOICEVOX"; buffered.type = "VOICEVOX"; buffered.voiceIdentifier = "2"
                     if ProcessInfo.processInfo.arguments.contains("-ManualDialoguePostAIMissingModelFixture") {
@@ -3942,7 +3940,7 @@ enum ManualDialogueUITestFixture {
                     realm.add(hidden, update: .modified)
                     let prefix = ProcessInfo.processInfo.arguments.contains("-ManualDialogueUITestingLong") ? String(repeating: "😀検証用の地の文と「長文のセリフを折り返して、人物のアイコンと本文が重ならないことを確認します。二行目以降は本文の幅をすべて使います」です。\n", count: 1200) : ""
                     let completeAI = ProcessInfo.processInfo.arguments.contains("-ManualDialogueAICompletion")
-                    let scrollText = ProcessInfo.processInfo.arguments.contains("-ManualDialogueAliasSuggestionFixture") ? "Synthetic Aはエーさんと呼ばれていた。" : ProcessInfo.processInfo.arguments.contains("-ManualDialogueOnePagePeopleFixture") ? "Synthetic Aは答えた。" : ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchFixture") ? "次郎が登場。" : completeAI ? String(repeating: "合成の地の文。「スクロールを確認するための長い合成セリフです」\n", count: 60) : prefix
+                    let scrollText = ProcessInfo.processInfo.arguments.contains("-ManualDialogueAliasSuggestionFixture") ? "Synthetic Aはエーさんと呼ばれていた。" : ProcessInfo.processInfo.arguments.contains("-ManualDialogueBatchFixture") ? "次郎が登場。" : completeAI ? String(repeating: "合成の地の文。「スクロールを確認するための長い合成セリフです」\n", count: 60) : prefix
                     if completeAI && !ProcessInfo.processInfo.arguments.contains("-ManualDialogueNoCastFixture") {
                         for (id, name) in [("p-a", "Synthetic A"), ("p-b", "Synthetic B")] {
                             let person = RealmManualDialoguePerson()
@@ -3962,14 +3960,13 @@ enum ManualDialogueUITestFixture {
                         realm.add(person, update: .modified)
                     }
                     RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "検証ページ", content: scrollText + "😀地の文。「最初のセリフです」 前後の文脈。『二つ目のセリフです』\n「外側『内側』終わり」", novelID: novelID, chapterNumber: 1, downloadDate: Date()))
-                    RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "次のページ", content: (mergeFixture ? "次郎太が登場。" : "")+"別のページ。\n「ページを切り替えました」", novelID: novelID, chapterNumber: 2, downloadDate: Date()))
+                    RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "次のページ", content: "別のページ。\n「ページを切り替えました」", novelID: novelID, chapterNumber: 2, downloadDate: Date()))
                     if ProcessInfo.processInfo.arguments.contains("-ManualDialogueAIReviewFixture"),
                        let story=DialogueRuleStore.persistedStory(realm:realm,novelID:novelID,chapter:1),
                        let last=ManualDialogueDetector.candidates(story.content).last {
                         try! FixedChapterDialogueAssignments.edit(realm,novelID:novelID,chapter:1,
                             expectedBodyHash:ManualDialogueDetector.hash(story.content),ranges:[last.range],kind:"normal")
                     }
-                    if mergeFixture {RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:"",subtitle:"第三ページ",content:"太次郎が登場。\n「三番目のページ」",novelID:novelID,chapterNumber:3,downloadDate:Date()))}
                     if largeRangeFixture {for chapter in 3...102 {
                         RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:"",subtitle:"合成",content:"検証ページ \(chapter)。「合成セリフ」",novelID:novelID,chapterNumber:chapter,downloadDate:Date()))
                     }}
