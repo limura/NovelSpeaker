@@ -711,7 +711,6 @@
 "NovelDownloader_DiagnosticMail_Body" = "I am attaching diagnostic information for an error that occurred while updating a novel. No reply is needed.";
 "NovelDownloader_DiagnosticMail_NoMail" = "To create an email with the diagnostic attachment, set up a sending account in the Apple Mail app.";
 "NovelDownloader_DiagnosticMail_Invalid" = "The diagnostic information for this notice could not be read.";
-"NovelDownloader_DiagnosticMail_Preview" = "Device test only. This is a sample diagnostic. After checking the attachment, close the message without sending it.";
 "NovelDownloader_htmlStoryIsNil" = "Novel download failed.";
 "NovelDownloader_FailedByNoContent" = "Novel download failed. This nove has no content.";
 "NovelDownloader_FailedByNoRealmNovel" = "Novel download aborted. This novel was not registered on the bookshelf.";

@@ -463,22 +463,6 @@ struct AppInformationLogListSwiftUIView: View {
         logs = Array(AppInformationLogger.LoadLogObjectArray(isIncludeDebugLog: isIncludeDebugLog)
             .filter { isIncludeDebugLog || !$0.isForDebug }
             .reversed())
-        #if DEBUG
-        // 実機でメール作成画面を確認するための表示専用データ。実際のお知らせには保存しない。
-        if ProcessInfo.processInfo.arguments.contains("-NovelDownloadDiagnosticMailPreview") {
-            let now = Date()
-            let diagnostic = NovelDownloadWriteDiagnostic(
-                error: RealmStoryBulk.DownloadWriteError.missingPredecessor(100),
-                novelID: "novel-download-diagnostic-preview", occurredAt: now)
-            if let action = diagnostic.logAction() {
-                let message = NSLocalizedString("NovelDownloader_ChapterWriteStopped", comment: "")
-                let label = NSLocalizedString("NovelDownloader_DiagnosticMail_Preview", comment: "")
-                logs.insert(AppInformationLog(message: "\(label)\n\(message)", date: now, appendix: [:],
-                                              isForDebug: true, file: #file, line: #line, function: #function,
-                                              actions: [action]), at: 0)
-            }
-        }
-        #endif
     }
 
     private func sortedAppendixKeys(log: AppInformationLog) -> [String] {

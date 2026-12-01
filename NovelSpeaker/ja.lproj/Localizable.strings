@@ -703,7 +703,6 @@
 "NovelDownloader_DiagnosticMail_Body" = "小説の更新時に発生したエラーの診断情報を添付します。個別の返信は不要です。";
 "NovelDownloader_DiagnosticMail_NoMail" = "診断情報を添付したメールを作るには、標準の「メール」アプリに送信できるアカウントを設定してください。";
 "NovelDownloader_DiagnosticMail_Invalid" = "このお知らせの診断情報を読み込めませんでした。";
-"NovelDownloader_DiagnosticMail_Preview" = "【実機テスト用】架空の診断情報です。添付を確認したら、送信せずに閉じてください。";
 "NovelDownloader_htmlStoryIsNil" = "小説のダウンロードに失敗しました。";
 "NovelDownloader_FailedByNoContent" = "取得された小説の本文がなかったため、読み込みを終了します。";
 "NovelDownloader_FailedByNoRealmNovel" = "小説が本棚に登録されていなかったため、ダウンロードを終了します。";
