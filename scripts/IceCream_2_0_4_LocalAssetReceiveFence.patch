@@ -1,0 +1,547 @@
+--- IceCream/Classes/Syncable.swift
++++ IceCream/Classes/Syncable.swift
+@@ -6,6 +6,8 @@
+ //
+ 
+ import Foundation
++import CryptoKit
++import ObjectiveC
+ import CloudKit
+ import RealmSwift
+ 
+@@ -44,3 +46,150 @@
+ enum PrivatePullFailure: Error {
+     case unsupportedReceiver, invalidRecord, incompletePage, unresolvedRelationships, cancelled
+ }
++
++/// Opt-in for metadata on CKRecords made from protected local asset writes.
++public protocol IceCreamTracksAssetUpload {}
++
++/// An opt-in, record-level fence. Does not know which model or asset field is in use.
++public protocol IceCreamProtectedAssetReceiver: DurablePrivateSyncable {
++    func applyReconciledAsset(record: CKRecord, revision: UUID) throws
++    func applyReconciledAssetDeletion(recordID: CKRecord.ID, revision: UUID) throws
++}
++
++public enum IceCreamAssetReceiveDeferred: Error { case localWriteNotReconciled }
++
++enum LocalAssetUploadFence {
++    struct Entry: Codable {
++        let name: String
++        let zone: String
++        let owner: String
++        let revision: UUID
++        var fileName: String?
++        var operation: String?
++        var acknowledged = false
++        var id: CKRecord.ID { CKRecord.ID(recordName: name, zoneID: .init(zoneName: zone, ownerName: owner)) }
++    }
++
++    // One small entry per outstanding record, not per edit. Use a single defaults
++    // value per record so an acknowledged/deferred receive survives relaunch.
++    private static let keyPrefix = "IceCreamLocalAssetUploadFence.v1."
++    private static let lock = NSRecursiveLock()
++    private static var associationKey: UInt8 = 0
++    #if ICECREAM_OFFLINE_ACK_TESTS
++    static var defaults = UserDefaults.standard
++    #else
++    private static let defaults = UserDefaults.standard
++    #endif
++
++    private static func key(_ id: CKRecord.ID) -> String {
++        let parts = [id.zoneID.ownerName, id.zoneID.zoneName, id.recordName]
++        let identity = parts.map { "\($0.utf8.count):\($0)" }.joined()
++        let hash = SHA256.hash(data: Data(identity.utf8)).map { String(format: "%02x", $0) }.joined()
++        return keyPrefix + hash
++    }
++
++    private static func get(_ id: CKRecord.ID) -> Entry? {
++        defaults.data(forKey: key(id)).flatMap { try? PropertyListDecoder().decode(Entry.self, from: $0) }
++    }
++    private static func put(_ entry: Entry) {
++        let bytes = try! PropertyListEncoder().encode(entry)
++        defaults.set(bytes, forKey: key(entry.id))
++    }
++    static func synchronized<R>(_ work: () throws -> R) rethrows -> R {
++        lock.lock(); defer { lock.unlock() }
++        return try work()
++    }
++
++    static func writing<R>(_ id: CKRecord.ID, fileName: String, _ write: () throws -> R) rethrows -> R {
++        try synchronized {
++            let value = try write()
++            put(.init(name: id.recordName, zone: id.zoneID.zoneName, owner: id.zoneID.ownerName, revision: UUID(), fileName: fileName))
++            return value
++        }
++    }
++
++    static func stamp(_ record: CKRecord) {
++        synchronized {
++            guard let entry = get(record.recordID), !entry.acknowledged,
++                  let name = entry.fileName, record.allKeys().contains(where: {
++                      (record[$0] as? CKAsset)?.fileURL?.lastPathComponent == name
++                  }) else { return }
++            objc_setAssociatedObject(record, &associationKey, entry.revision as NSUUID, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
++        }
++    }
++
++    // Supersede an existing protected save when the user deletes its record.
++    // A retry of the old deletion still carries the old revision.
++    static func stampDeletion(_ id: CKRecord.ID) {
++        synchronized {
++            guard get(id) != nil else { return }
++            let revision = UUID()
++            put(.init(name: id.recordName, zone: id.zoneID.zoneName, owner: id.zoneID.ownerName, revision: revision))
++            objc_setAssociatedObject(id, &associationKey, revision as NSUUID, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
++        }
++    }
++
++    static func register(_ records: [CKRecord], deletes: [CKRecord.ID] = [], operation: String) {
++        synchronized {
++            func register(_ id: CKRecord.ID, _ source: AnyObject) {
++                guard let stamp = objc_getAssociatedObject(source, &associationKey) as? NSUUID,
++                      var entry = get(id), entry.revision == stamp as UUID, !entry.acknowledged else { return }
++                entry.operation = operation
++                put(entry)
++            }
++            for record in records { register(record.recordID, record) }
++            for id in deletes { register(id, id) }
++        }
++    }
++
++    static func reset(for zone: CKRecordZone.ID) {
++        synchronized {
++            for (key, value) in defaults.dictionaryRepresentation() where key.hasPrefix(keyPrefix) {
++                guard let data = value as? Data,
++                      let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
++                      entry.id.zoneID == zone else { continue }
++                defaults.removeObject(forKey: key)
++            }
++        }
++    }
++
++    // Resumed operations need not carry the in-process associated object.
++    // Only the exact operation registered for the latest revision may ACK it.
++    static func acknowledge(_ ids: [CKRecord.ID], operation: String) -> Bool {
++        synchronized {
++            var changed = false
++            for id in ids {
++                guard var entry = get(id), entry.operation == operation, !entry.acknowledged else { continue }
++                entry.acknowledged = true
++                put(entry)
++                changed = true
++            }
++            return changed
++        }
++    }
++
++    static func outstanding(in zones: Set<CKRecordZone.ID>) -> [Entry] {
++        synchronized {
++            defaults.dictionaryRepresentation().compactMap { key, value in
++                guard key.hasPrefix(keyPrefix), let data = value as? Data,
++                      let entry = try? PropertyListDecoder().decode(Entry.self, from: data),
++                      zones.contains(entry.id.zoneID), entry.acknowledged else { return nil }
++                return entry
++            }
++        }
++    }
++
++    static func permitsReceive(_ id: CKRecord.ID, revision: UUID?) -> Bool {
++        synchronized {
++            guard let entry = get(id) else { return revision == nil }
++            return entry.acknowledged && entry.revision == revision
++        }
++    }
++
++    static func finish(_ id: CKRecord.ID, revision: UUID) {
++        synchronized {
++            guard get(id)?.revision == revision else { return }
++            defaults.removeObject(forKey: key(id))
++        }
++    }
++}
+--- IceCream/Classes/SyncObject.swift
++++ IceCream/Classes/SyncObject.swift
+@@ -24,6 +24,7 @@
+     public var pipeToEngine: ((_ recordsToStore: [CKRecord], _ recordIDsToDelete: [CKRecord.ID]) -> ())?
+     
+     public let realmConfiguration: Realm.Configuration
++    private let protectLocalAssetWrites: Bool
+     
+     #if ICECREAM_OFFLINE_ACK_TESTS
+     var beforeInboundCommitForTesting: (() throws -> Void)?
+@@ -38,16 +39,18 @@
+         type: T.Type,
+         uListElementType: U.Type? = nil,
+         vListElementType: V.Type? = nil,
+-        wListElementType: W.Type? = nil
++        wListElementType: W.Type? = nil,
++        protectLocalAssetWrites: Bool = false
+     ) {
+         self.realmConfiguration = realmConfiguration
++        self.protectLocalAssetWrites = protectLocalAssetWrites
+     }
+     
+ }
+ 
+ // MARK: - Zone information
+ 
+-extension SyncObject: DurablePrivateSyncable {
++extension SyncObject: IceCreamProtectedAssetReceiver {
+     
+     public var recordType: String {
+         return T.recordType
+@@ -93,51 +96,91 @@
+     }
+ 
+     public func apply(record: CKRecord) throws {
++        try apply(record: record, revision: nil)
++    }
++
++    /// Use only when discarding this local replica, not on an ordinary pull reset.
++    public static func resetProtectedAssetWrites(for type: T.Type) {
++        LocalAssetUploadFence.reset(for: type.zoneID)
++    }
++
++    public func applyReconciledAsset(record: CKRecord, revision: UUID) throws {
++        try apply(record: record, revision: revision)
++    }
++
++    private func apply(record: CKRecord, revision: UUID?) throws {
+         try onWorker {
+             let realm = try Realm(configuration: self.realmConfiguration)
+-            guard record.recordType == self.recordType, record.recordID.zoneID == self.zoneID,
+-                  let key = T().objectSchema.primaryKeyProperty?.name,
+-                  let configuredID = T.primaryKeyForRecordID(recordID: record.recordID) as? NSObject,
+-                  configuredID.isEqual(record[key]),
+-                  let object = T.parseFromRecord(
+-                    record: record, realm: realm, notificationToken: self.notificationToken,
+-                    pendingUTypeRelationshipsWorker: self.pendingUTypeRelationshipsWorker,
+-                    pendingVTypeRelationshipsWorker: self.pendingVTypeRelationshipsWorker,
+-                    pendingWTypeRelationshipsWorker: self.pendingWTypeRelationshipsWorker)
+-            else { throw PrivatePullFailure.invalidRecord }
+-            guard self.pendingUTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.isEmpty,
+-                  self.pendingVTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.isEmpty,
+-                  self.pendingWTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.isEmpty else {
+-                self.pendingUTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.removeAll()
+-                self.pendingVTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.removeAll()
+-                self.pendingWTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.removeAll()
+-                throw PrivatePullFailure.unresolvedRelationships
++            try self.withAssetReceive(realm, id: record.recordID, revision: revision) {
++                guard record.recordType == self.recordType, record.recordID.zoneID == self.zoneID,
++                      let key = T().objectSchema.primaryKeyProperty?.name,
++                      let configuredID = T.primaryKeyForRecordID(recordID: record.recordID) as? NSObject,
++                      configuredID.isEqual(record[key]),
++                      let object = T.parseFromRecord(
++                        record: record, realm: realm, notificationToken: self.notificationToken,
++                        pendingUTypeRelationshipsWorker: self.pendingUTypeRelationshipsWorker,
++                        pendingVTypeRelationshipsWorker: self.pendingVTypeRelationshipsWorker,
++                        pendingWTypeRelationshipsWorker: self.pendingWTypeRelationshipsWorker)
++                else { throw PrivatePullFailure.invalidRecord }
++                guard self.pendingUTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.isEmpty,
++                      self.pendingVTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.isEmpty,
++                      self.pendingWTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.isEmpty else {
++                    self.pendingUTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.removeAll()
++                    self.pendingVTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.removeAll()
++                    self.pendingWTypeRelationshipsWorker.pendingListElementPrimaryKeyValue.removeAll()
++                    throw PrivatePullFailure.unresolvedRelationships
++                }
++                try self.commitInbound(realm) { realm.add(object, update: .modified) }
+             }
+-            try self.commitInbound(realm) { realm.add(object, update: .modified) }
+         }
+     }
+ 
+     public func applyDeletion(recordID: CKRecord.ID) throws {
++        try applyDeletion(recordID: recordID, revision: nil)
++    }
++
++    public func applyReconciledAssetDeletion(recordID: CKRecord.ID, revision: UUID) throws {
++        try applyDeletion(recordID: recordID, revision: revision)
++    }
++
++    private func applyDeletion(recordID: CKRecord.ID, revision: UUID?) throws {
+         try onWorker {
+             let realm = try Realm(configuration: self.realmConfiguration)
+-            guard let id = T.primaryKeyForRecordID(recordID: recordID) else { throw PrivatePullFailure.invalidRecord }
+-            guard let object = realm.object(ofType: T.self, forPrimaryKey: id) else { return }
+-            try self.commitInbound(realm) { realm.delete(object) }
+-            // CreamAsset deletes by substring. Never run it for StoryBulk.
+-            if T.recordType != "RealmStoryBulk" {
+-                CreamAsset.deleteCreamAssetFile(with: recordID.recordName)
++            try self.withAssetReceive(realm, id: recordID, revision: revision) {
++                guard let id = T.primaryKeyForRecordID(recordID: recordID) else { throw PrivatePullFailure.invalidRecord }
++                guard let object = realm.object(ofType: T.self, forPrimaryKey: id) else { return }
++                try self.commitInbound(realm) { realm.delete(object) }
++                // CreamAsset deletes by substring. Never run it for StoryBulk.
++                if T.recordType != "RealmStoryBulk" {
++                    CreamAsset.deleteCreamAssetFile(with: recordID.recordName)
++                }
+             }
+         }
+     }
+ 
++    private func withAssetReceive(_ realm: Realm, id: CKRecord.ID, revision: UUID?, _ change: () throws -> Void) throws {
++        guard protectLocalAssetWrites else { return try change() }
++        // Take the Realm transaction first (the same lock order as local
++        // writers), then test before parseFromRecord can touch the asset.
++        realm.beginWrite()
++        defer { if realm.isInWriteTransaction { realm.cancelWrite() } }
++        try LocalAssetUploadFence.synchronized {
++            guard LocalAssetUploadFence.permitsReceive(id, revision: revision) else {
++                throw IceCreamAssetReceiveDeferred.localWriteNotReconciled
++            }
++            try change()
++            if let revision { LocalAssetUploadFence.finish(id, revision: revision) }
++        }
++    }
++
+     private func commitInbound(_ realm: Realm, _ change: () -> Void) throws {
+         do {
+-            try realm.write(withoutNotifying: notificationToken.map { [$0] } ?? []) {
+-                change()
+-                #if ICECREAM_OFFLINE_ACK_TESTS
+-                try beforeInboundCommitForTesting?()
+-                #endif
+-            }
++            if !realm.isInWriteTransaction { realm.beginWrite() }
++            change()
++            #if ICECREAM_OFFLINE_ACK_TESTS
++            try beforeInboundCommitForTesting?()
++            #endif
++            try realm.commitWrite(withoutNotifying: notificationToken.map { [$0] } ?? [])
+         }
+         catch {
+             if realm.isInWriteTransaction { realm.cancelWrite() }
+@@ -167,6 +210,9 @@
+                     let recordIDsToDelete = modifications.filter { $0 < collection.count }.map { collection[$0] }.filter { $0.isDeleted }.map { $0.recordID }
+                     
+                     guard recordsToStore.count > 0 || recordIDsToDelete.count > 0 else { return }
++                    if self.protectLocalAssetWrites {
++                        recordIDsToDelete.forEach(LocalAssetUploadFence.stampDeletion)
++                    }
+                     self.pipeToEngine?(recordsToStore, recordIDsToDelete)
+                 case .error(_):
+                     break
+--- IceCream/Classes/CreamAsset.swift
++++ IceCream/Classes/CreamAsset.swift
+@@ -121,11 +121,20 @@
+     ///   - data: The file data
+     ///   - shouldOverwrite: Whether to try and save the file even if an existing file exists for the same object.
+     /// - Returns: A CreamAsset if it was successful
+-    public static func create(object: CKRecordConvertible, propName: String, data: Data, shouldOverwrite: Bool = true) -> CreamAsset? {
+-        return create(objectID: object.recordID.recordName,
+-                      propName: propName,
+-                      data: data,
+-                      shouldOverwrite: shouldOverwrite)
++    public static func create(object: CKRecordConvertible, propName: String, data: Data, shouldOverwrite: Bool = true,
++                              protectPendingUpload: Bool = false) -> CreamAsset? {
++        guard protectPendingUpload else {
++            return create(objectID: object.recordID.recordName, propName: propName, data: data, shouldOverwrite: shouldOverwrite)
++        }
++        let id = object.recordID
++        let asset = CreamAsset(objectID: id.recordName, propName: propName)
++        if !shouldOverwrite, FileManager.default.fileExists(atPath: asset.filePath.path) { return asset }
++        do {
++            try LocalAssetUploadFence.writing(id, fileName: asset.uniqueFileName) {
++                try data.write(to: asset.filePath, options: .atomic)
++            }
++            return asset
++        } catch { return nil }
+     }
+ 
+     /// Creates a new CreamAsset for the given object with a URL
+--- IceCream/Classes/CKRecordConvertible.swift
++++ IceCream/Classes/CKRecordConvertible.swift
+@@ -77,6 +77,13 @@
+     
+     // Simultaneously init CKRecord with zoneID and recordID, thanks to this guy: https://stackoverflow.com/questions/45429133/how-to-initialize-ckrecord-with-both-zoneid-and-recordid
+     public var record: CKRecord {
++        if Self.self is IceCreamTracksAssetUpload.Type {
++            return LocalAssetUploadFence.synchronized { buildCloudRecord() }
++        }
++        return buildCloudRecord()
++    }
++
++    private func buildCloudRecord() -> CKRecord {
+         let r = CKRecord(recordType: Self.recordType, recordID: recordID)
+         let properties = objectSchema.properties
+         for prop in properties {
+@@ -168,6 +175,7 @@
+             }
+             
+         }
++        if Self.self is IceCreamTracksAssetUpload.Type { LocalAssetUploadFence.stamp(r) }
+         return r
+     }
+     
+--- IceCream/Classes/DatabaseManagerProtocol.swift
++++ IceCream/Classes/DatabaseManagerProtocol.swift
+@@ -140,9 +140,13 @@
+                         let records = modifyOp.recordsToSave ?? []
+                         let deletes = modifyOp.recordIDsToDelete ?? []
+                         IceCreamStoryBulkTransportDiagnostics.startModify("uploadResumed", operation: operation, records: records, deletes: deletes)
+-                        modifyOp.modifyRecordsCompletionBlock = { (saved, deleted, error) in
++                        let operationID = modifyOp.operationID
++                        modifyOp.modifyRecordsCompletionBlock = { [weak self] (saved, deleted, error) in
+                             IceCreamStoryBulkTransportDiagnostics.finishModify(operation: operation, records: records,
+                                 deletes: deletes, saved: saved, deleted: deleted, error: error)
++                            if LocalAssetUploadFence.acknowledge((saved ?? []).map(\.recordID) + (deleted ?? []), operation: operationID) {
++                                (self as? PrivateDatabaseManager)?.scheduleAssetReconciliation()
++                            }
+                             print("Resume modify records success!")
+                         }
+                         // The Apple's example code in doc(https://developer.apple.com/documentation/cloudkit/ckoperation/#1666033)
+@@ -193,6 +197,8 @@
+         modifyOpe.isAtomic = true
+         
+         let operation = IceCreamStoryBulkTransportDiagnostics.newOperation()
++        let operationID = modifyOpe.operationID
++        LocalAssetUploadFence.register(recordsToStore, deletes: recordIDsToDelete, operation: operationID)
+         modifyOpe.modifyRecordsCompletionBlock = {
+             [weak self]
+             (saved, deleted, error) in
+@@ -200,6 +206,9 @@
+             IceCreamStoryBulkTransportDiagnostics.finishModify(operation: operation, records: recordsToStore,
+                 deletes: recordIDsToDelete, saved: saved, deleted: deleted, error: error)
+             guard let self = self else { return }
++            if LocalAssetUploadFence.acknowledge((saved ?? []).map(\.recordID) + (deleted ?? []), operation: operationID) {
++                (self as? PrivateDatabaseManager)?.scheduleAssetReconciliation()
++            }
+             
+             switch ErrorHandler.shared.resultType(with: error) {
+             case .success:
+--- IceCream/Classes/PrivateDatabaseManager.swift
++++ IceCream/Classes/PrivateDatabaseManager.swift
+@@ -77,6 +77,16 @@
+     private let pullQueue = DispatchQueue(label: "icecream.private-pull")
+     private var activePull: Pull?
+     private var stopped = false
++    private var activeAssetReconciliation: UUID?
++    private var wantsAssetReconciliation = false
++
++    func scheduleAssetReconciliation() {
++        pullQueue.async {
++            guard !self.stopped else { return }
++            self.wantsAssetReconciliation = true
++            self.startWaitingPull()
++        }
++    }
+     private var wantsAnotherPull = false
+     private var waitingCompletions: [((Error?) -> Void)] = []
+ 
+@@ -88,12 +98,18 @@
+             }
+             if let callback = callback { self.waitingCompletions.append(callback) }
+             self.wantsAnotherPull = true
++            self.wantsAssetReconciliation = true
+             self.startWaitingPull()
+         }
+     }
+ 
+     private func startWaitingPull() {
+-        guard !stopped, activePull == nil, wantsAnotherPull else { return }
++        guard !stopped, activePull == nil, activeAssetReconciliation == nil else { return }
++        if wantsAssetReconciliation {
++            wantsAssetReconciliation = false
++            if reconcileAcknowledgedAssets() { return }
++        }
++        guard wantsAnotherPull else { return }
+         wantsAnotherPull = false
+         let pull = Pull(waitingCompletions)
+         activePull = pull
+@@ -117,8 +133,10 @@
+             if stop { stopped = true }
+             let cancelled = (activePull?.completions ?? []) + waitingCompletions
+             activePull = nil
++            activeAssetReconciliation = nil
+             waitingCompletions.removeAll()
+             wantsAnotherPull = false
++            wantsAssetReconciliation = false
+             operation()
+             for completion in cancelled {
+                 DispatchQueue.main.async { completion(PrivatePullFailure.cancelled) }
+@@ -126,6 +144,61 @@
+         }
+     }
+ 
++    // Run between zone pulls so a callback from a pre-ACK zone fetch cannot
++    // overwrite the freshly reconciled record after the fence is removed.
++    private func reconcileAcknowledgedAssets() -> Bool {
++        let receivers = syncObjects.compactMap { $0 as? IceCreamProtectedAssetReceiver }
++        let zones = Set(receivers.map(\.zoneID))
++        let entries = LocalAssetUploadFence.outstanding(in: zones)
++        guard !entries.isEmpty else { return false }
++        let batch = Array(entries.prefix(100))
++        let entriesByID = Dictionary(uniqueKeysWithValues: batch.map { ($0.id, $0) })
++        let pass = UUID()
++        activeAssetReconciliation = pass
++        let operation = CKFetchRecordsOperation(recordIDs: batch.map(\.id))
++        let diagnosticsOperation = IceCreamStoryBulkTransportDiagnostics.newOperation()
++        // This receive is optional for the enclosing zone pull. On errors,
++        // keep the durable fence and retry on the next pull, without blocking
++        // unrelated records or busy-looping.
++        var applied = 0
++        operation.perRecordResultBlock = { [weak self] id, result in
++            guard let self = self, let entry = entriesByID[id],
++                  let target = receivers.first(where: { $0.zoneID == id.zoneID }) else { return }
++            self.pullQueue.sync {
++                guard self.activeAssetReconciliation == pass else { return }
++                do {
++                    switch result {
++                    case .success(let record):
++                        guard record.recordID == id, record.recordType == target.recordType else { throw PrivatePullFailure.invalidRecord }
++                        try target.applyReconciledAsset(record: record, revision: entry.revision)
++                    case .failure(let error):
++                        guard (error as? CKError)?.code == .unknownItem else { throw error }
++                        try target.applyReconciledAssetDeletion(recordID: id, revision: entry.revision)
++                    }
++                    applied += 1
++                    IceCreamStoryBulkTransportDiagnostics.emit("downloadReconciledAfterUpload",
++                        operation: diagnosticsOperation, id: id)
++                } catch is IceCreamAssetReceiveDeferred {
++                    // It was edited again after this direct fetch started.
++                } catch {
++                    IceCreamStoryBulkTransportDiagnostics.emit("downloadReconcileFailed",
++                        operation: diagnosticsOperation, id: id, error: error)
++                }
++            }
++        }
++        operation.fetchRecordsResultBlock = { [weak self] _ in
++            guard let self = self else { return }
++            self.pullQueue.async {
++                guard self.activeAssetReconciliation == pass else { return }
++                self.activeAssetReconciliation = nil
++                if entries.count > batch.count && applied == batch.count { self.wantsAssetReconciliation = true }
++                self.startWaitingPull()
++            }
++        }
++        submitPull(operation)
++        return true
++    }
++
+     private func runDatabaseFetch(_ pull: Pull) {
+         guard activePull === pull else { return }
+         let operation = CKFetchDatabaseChangesOperation(previousServerChangeToken: pull.resetDatabase ? nil : pullQueueDatabaseToken)
+@@ -271,6 +344,11 @@
+                         throw PrivatePullFailure.unsupportedReceiver
+                     }
+                     try target.apply(record: record)
++                } catch is IceCreamAssetReceiveDeferred {
++                    // The durable local revision is the receipt for this
++                    // deferred receive. Re-read the current record after ACK.
++                    IceCreamStoryBulkTransportDiagnostics.emit("downloadDeferredForLocalWrite",
++                        operation: diagnosticsOperation, id: id)
+                 } catch { pass.error = pass.error ?? error }
+             }
+         }
+@@ -287,6 +365,9 @@
+                         throw PrivatePullFailure.unsupportedReceiver
+                     }
+                     try target.applyDeletion(recordID: id)
++                } catch is IceCreamAssetReceiveDeferred {
++                    IceCreamStoryBulkTransportDiagnostics.emit("downloadDeleteDeferredForLocalWrite",
++                        operation: diagnosticsOperation, id: id)
+                 } catch { pass.error = pass.error ?? error }
+             }
+         }

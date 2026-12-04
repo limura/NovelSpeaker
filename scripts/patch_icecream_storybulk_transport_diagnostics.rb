@@ -12,6 +12,10 @@ module NovelSpeakerIceCreamStoryBulkTransportDiagnostics
     %w[PrivateDatabaseManager.swift 2a1e47d8de9cc26f72038a146b8934a40cb72bb12261baf0b3103df3713ddd71 f755bb54428199022fbdd7237ee491116f0929517cd741f12b590196876dd7b7],
   ].freeze
 
+  ASSET_FENCE = {
+    'DatabaseManagerProtocol.swift' => 'ff2996185c5bc5620308fb5b93bd2c725d4bbc391a25c3430e1284b9481afec8',
+    'PrivateDatabaseManager.swift' => 'b0685374b3cb3dbc7fa6bded7367f67e3f4145eace57b23a6fee9a9b0199394e',
+  }.freeze
 
   def self.apply(directory, version)
     raise "IceCream #{version.inspect} not audited" unless version.to_s == VERSION
@@ -19,6 +23,7 @@ module NovelSpeakerIceCreamStoryBulkTransportDiagnostics
     inputs = FILES.map do |name, before, after|
       file = root.join(name)
       digest = Digest::SHA256.file(file).hexdigest
+      next if ASSET_FENCE[name] == digest
       raise "Unrecognized IceCream #{name}; original unchanged" unless [before, after].include?(digest)
       [file, after] if digest == before
     end.compact

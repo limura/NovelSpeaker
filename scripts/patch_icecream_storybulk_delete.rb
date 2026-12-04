@@ -21,7 +21,7 @@ module NovelSpeakerIceCreamStoryBulkDeletePatch
 
     source = File.binread(path)
     fingerprint = Digest::SHA256.hexdigest(source)
-    return :already_patched if [PATCHED_SHA256, '7a2035e8aa4291e3825a724a1f675978033d24531f8d6b7c8cb4e2e04abe4baa'].include?(fingerprint)
+    return :already_patched if [PATCHED_SHA256, 'a7c1fdb768bd6c2cf626e0143f8b861632e9957b2edb6a5884f04aed98e49afb', '7a2035e8aa4291e3825a724a1f675978033d24531f8d6b7c8cb4e2e04abe4baa'].include?(fingerprint)
     unless fingerprint == ORIGINAL_SHA256 && source.scan(OLD).length == 1
       raise 'Unrecognized IceCream SyncObject.swift; review the StoryBulk delete guard before applying'
     end

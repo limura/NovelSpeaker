@@ -5,12 +5,14 @@ require_relative 'scripts/patch_icecream_storybulk_delete'
 require_relative 'scripts/patch_icecream_worker_startup'
 require_relative 'scripts/patch_icecream_private_receive_ack'
 require_relative 'scripts/patch_icecream_storybulk_transport_diagnostics'
+require_relative 'scripts/patch_icecream_local_asset_receive_fence'
 
 post_install do |installer|
     NovelSpeakerIceCreamWorkerStartupPatch.install(installer)
     NovelSpeakerIceCreamStoryBulkDeletePatch.install(installer)
     NovelSpeakerIceCreamPrivateReceiveACK.install(installer)
     NovelSpeakerIceCreamStoryBulkTransportDiagnostics.install(installer)
+    NovelSpeakerIceCreamLocalAssetReceiveFence.install(installer)
     installer.generated_projects.each do |project|
           project.targets.each do |target|
               target.build_configurations.each do |config|

@@ -11,7 +11,7 @@ sdkparts=()
 for f in PrivateDatabaseManager SyncEngine DatabaseManagerProtocol ErrorHandler PublicDatabaseManager Notification+Name; do
   sdkparts+=("$classes/$f.swift")
 done
-for test in replay checkpoints cold-start transport; do
+for test in replay checkpoints cold-start transport asset-fence; do
   cp "$tests/$test.swift" "$work/main.swift"
   if ! xcrun swiftc "${common[@]}" "$work/Syncable.swift" "${sdkparts[@]}" "$work/main.swift" -o "$work/run" > "$work/build.log" 2>&1; then
     cat "$work/build.log" >&2; exit 1
@@ -39,6 +39,7 @@ if [[ $# -eq 2 ]]; then
   grep -q '^PASS_ASSET$' "$work/realm-result"
   grep -q '^PASS_REALM$' "$work/realm-result"
   grep -q '^PASS_EMPTY_STRING_LIST$' "$work/realm-result"
+  grep -q '^PASS_LOCAL_ASSET_FENCE$' "$work/realm-result"
 elif [[ $# -ne 0 ]]; then
   echo 'Usage: run.sh [BOOTED_DISPOSABLE_SIMULATOR_UDID LOCAL_IOS_BUILD_PRODUCTS]' >&2
   exit 2

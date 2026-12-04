@@ -23,6 +23,13 @@ module NovelSpeakerIceCreamPrivateReceiveACK
   # patch.sh also carries the historical non-ASCII assertion adjustment.
   # Its source and fully patched result are audited alongside pristine Pods.
   DIAGNOSTIC_PRIVATE_MANAGER = 'f755bb54428199022fbdd7237ee491116f0929517cd741f12b590196876dd7b7'.freeze
+  ASSET_FENCE = {
+    'Syncable.swift' => '41c5a2106d2920a89c2f34c43406b4a83085263c9d3797a6ae85527408906980',
+    'SyncObject.swift' => 'a7c1fdb768bd6c2cf626e0143f8b861632e9957b2edb6a5884f04aed98e49afb',
+    'CreamAsset.swift' => 'bd317d379992eb3819c37452763f76a739ade02094f18c0ded8c8be34601ac0e',
+    'CKRecordConvertible.swift' => '2c4bc6293c754822713f8d2589ad3f76e3a69c051a39a4b6cb36d921a6c2ce81',
+    'PrivateDatabaseManager.swift' => 'b0685374b3cb3dbc7fa6bded7367f67e3f4145eace57b23a6fee9a9b0199394e',
+  }.freeze
   CONVERTIBLE_STOCK = %w[6bbefd39707c42b5412ac7eb7c1443a7f3fa27b8d50e1f63cbbcc40da6e486b1 dc5a6366413ebf00ec3a8b896b8a02fdabfc35ada386dc9c6be42943be84edae].freeze
 
   def self.apply(directory, version)
@@ -39,6 +46,7 @@ module NovelSpeakerIceCreamPrivateReceiveACK
       if name == 'PrivateDatabaseManager.swift' && hash == DIAGNOSTIC_PRIVATE_MANAGER
         after = DIAGNOSTIC_PRIVATE_MANAGER
       end
+      after = hash if ASSET_FENCE[name] == hash
       raise "Unrecognized IceCream #{name}; original unchanged" unless [before, after].include?(hash)
       [name, after, hash == after]
     end

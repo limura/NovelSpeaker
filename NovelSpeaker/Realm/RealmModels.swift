@@ -413,7 +413,10 @@ final class MemoryTraceLogger {
         if let path = GetCloudRealmFilePath() {
             let fileManager = FileManager.default
             do {
-                try fileManager.removeItem(at: path)
+                if fileManager.fileExists(atPath: path.path) {
+                    try fileManager.removeItem(at: path)
+                }
+                SyncObject<RealmStoryBulk, Object, Object, Object>.resetProtectedAssetWrites(for: RealmStoryBulk.self)
             }catch{
                 print("file \(path.absoluteString) remove failed.")
             }
@@ -1443,14 +1446,23 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         return asset.storedData()
     }
 
+    private var shouldProtectSyncAssetWrite: Bool {
+        if let file = realm?.configuration.fileURL {
+            return file == RealmUtil.GetCloudRealmFilePath()
+        }
+        return RealmUtil.IsUseCloudRealm()
+    }
+
     func OverrideCreamAssetBinary(data: Data) {
-        self.storyListAsset = CreamAsset.create(object: self, propName: "", data: data)
+        self.storyListAsset = CreamAsset.create(object: self, propName: "", data: data,
+                                            protectPendingUpload: shouldProtectSyncAssetWrite)
     }
     @discardableResult
     func OverrideStoryListAsset(storyArray:[Story], onSavedBytes: ((Data) -> Void)? = nil) -> Bool {
         guard let data = try? JSONEncoder().encode(storyArray),
               let zipedData = NiftyUtility.compress(data: data),
-              let asset = CreamAsset.create(object: self, propName: "", data: zipedData) else {
+              let asset = CreamAsset.create(object: self, propName: "", data: zipedData,
+                                            protectPendingUpload: shouldProtectSyncAssetWrite) else {
             print("WARN: [Story] の本文ファイルの保存に失敗した")
             return false
         }
@@ -2450,6 +2462,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
 }
 extension RealmStoryBulk: CKRecordConvertible {
 }
+extension RealmStoryBulk: IceCreamTracksAssetUpload {}
 extension RealmStoryBulk: CKRecordRecoverable {
 }
 extension RealmStoryBulk: CanWriteIsDeleted {
@@ -2457,7 +2470,7 @@ extension RealmStoryBulk: CanWriteIsDeleted {
 
 /// Observe the actual inbound operation, not Realm notifications (which can coalesce
 /// local edits and remote writes). IceCream still performs the original apply/delete.
-final class StoryBulkDiagnosticSyncObject: DurablePrivateSyncable {
+final class StoryBulkDiagnosticSyncObject: IceCreamProtectedAssetReceiver {
     private let base: SyncObject<RealmStoryBulk, Object, Object, Object>
     private static let installTransportObserver: Void = {
         IceCreamStoryBulkTransportDiagnostics.setObserver { event in
@@ -2475,7 +2488,7 @@ final class StoryBulkDiagnosticSyncObject: DurablePrivateSyncable {
 
     init(configuration: Realm.Configuration) {
         _ = Self.installTransportObserver
-        base = SyncObject(realmConfiguration: configuration, type: RealmStoryBulk.self)
+        base = SyncObject(realmConfiguration: configuration, type: RealmStoryBulk.self, protectLocalAssetWrites: true)
         base.pipeToEngine = { [weak self] records, deletes in
             guard let send = self?.pipeToEngine else { return }
             for record in records {
@@ -2545,12 +2558,30 @@ final class StoryBulkDiagnosticSyncObject: DurablePrivateSyncable {
         }
     }
 
+    func applyReconciledAsset(record: CKRecord, revision: UUID) throws {
+        let (novelID, numbers) = Self.diagnosticMetadata(record)
+        try observeReceive(novelID: novelID, kind: "cloudReceiveReconciled", numbers: numbers) {
+            try base.applyReconciledAsset(record: record, revision: revision)
+        }
+    }
+
+    func applyReconciledAssetDeletion(recordID: CKRecord.ID, revision: UUID) throws {
+        let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: recordID.recordName)
+        let first = RealmStoryBulk.StoryIDToChapterNumber(storyID: recordID.recordName) + 1
+        try observeReceive(novelID: novelID, kind: "cloudDeleteReconciled", numbers: ["first": first]) {
+            try base.applyReconciledAssetDeletion(recordID: recordID, revision: revision)
+        }
+    }
+
     private func observeReceive(novelID: String, kind: String, numbers: [String: Int], _ apply: () throws -> Void) throws {
         let start = NovelDownloadDiagnosticEvent(kind, numbers, status: "started")
         NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: start)
         do {
             try apply()
             NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: .init(kind, numbers, status: "applied"))
+        } catch let error as IceCreamAssetReceiveDeferred {
+            NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: .init(kind, numbers, status: "localWriteProtected"))
+            throw error
         } catch {
             // CloudKit code alone is safe; descriptions and userInfo can contain record IDs.
             var failure = numbers
