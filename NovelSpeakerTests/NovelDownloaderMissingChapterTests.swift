@@ -262,8 +262,8 @@ final class NovelDownloadAppendGuardTests: XCTestCase {
         let id = "https://example.invalid/private-title?token=secret-example"
         let date = Date(timeIntervalSince1970: 1_700_000_000)
         let diagnostic = NovelDownloadWriteDiagnostic(error: RealmStoryBulk.DownloadWriteError.missingPredecessor(100),
-            novelID: id, occurredAt: date)
-        let action = try XCTUnwrap(diagnostic.logAction())
+            occurredAt: date)
+        let action = try XCTUnwrap(diagnostic.logAction(novelID: id))
         let saved = try JSONDecoder().decode(AppInformationLogAction.self, from: JSONEncoder().encode(action))
         let decoded = try XCTUnwrap(NovelDownloadWriteDiagnostic.from(action: saved))
         XCTAssertEqual(decoded, diagnostic)
@@ -272,18 +272,43 @@ final class NovelDownloadAppendGuardTests: XCTestCase {
         let attachment = try decoded.attachment()
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: attachment) as? [String: Any])
         XCTAssertEqual(Set(json.keys), Set(["formatVersion", "occurredAt", "appVersion", "appBuild", "osVersion",
-                                           "iCloudSyncEnabled", "novelFingerprint", "reason", "chapter"]))
-        XCTAssertEqual(decoded.novelFingerprint.count, 64)
+                                           "iCloudSyncEnabled", "reason", "chapter"]))
+        XCTAssertTrue(NovelDownloadWriteDiagnostic.mailBody(for: saved).hasSuffix(id))
+        XCTAssertNotEqual(diagnostic.localDedupeKey(novelID: id), diagnostic.localDedupeKey(novelID: "https://example.invalid/another-novel"))
         XCTAssertFalse(String(decoding: attachment, as: UTF8.self).contains("secret-example"))
         XCTAssertFalse(String(decoding: attachment, as: UTF8.self).contains("example.invalid"))
 
         let rawError = NSError(domain: "private-path-example", code: 42,
                                userInfo: [NSLocalizedDescriptionKey: "private body"])
-        let failure = NovelDownloadWriteDiagnostic(error: rawError, novelID: id)
+        let failure = NovelDownloadWriteDiagnostic(error: rawError)
         let safe = String(decoding: try failure.attachment(), as: UTF8.self)
         XCTAssertEqual(failure.errorCode, 42)
         XCTAssertFalse(safe.contains("private-path-example"))
         XCTAssertFalse(safe.contains("private body"))
+    }
+
+    func testDiagnosticMailOmitsNonWebIDsAndURLCredentials() throws {
+        let diagnostic = NovelDownloadWriteDiagnostic(error: RealmStoryBulk.DownloadWriteError.missingPredecessor(100))
+        let authored = try XCTUnwrap(diagnostic.logAction(novelID: RealmNovel.CreateUniqueID()))
+        XCTAssertNil(authored.payload["novelURL"])
+        XCTAssertEqual(NovelDownloadWriteDiagnostic.mailBody(for: authored),
+                       NSLocalizedString("NovelDownloader_DiagnosticMail_Body", comment: ""))
+
+        let web = try XCTUnwrap(diagnostic.logAction(novelID: "https://user:password@example.invalid/book?id=2"))
+        XCTAssertTrue(NovelDownloadWriteDiagnostic.mailBody(for: web).hasSuffix("https://example.invalid/book?id=2"))
+        XCTAssertFalse(NovelDownloadWriteDiagnostic.mailBody(for: web).contains("user:password"))
+    }
+
+    func testLegacyDiagnosticMailDropsSavedFingerprint() throws {
+        let legacyJSON = #"{"formatVersion":1,"occurredAt":"2023-11-14T22:13:20Z","appVersion":"2.15.0","appBuild":"2.15.1","osVersion":"test","iCloudSyncEnabled":true,"novelFingerprint":"old-fingerprint","reason":"missingPredecessor","chapter":100}"#
+        let action = AppInformationLogAction(title: "Legacy diagnostic", actionType: NovelDownloadWriteDiagnostic.actionType,
+                                             payload: ["diagnostic": AnyCodable(legacyJSON)])
+        let diagnostic = try XCTUnwrap(NovelDownloadWriteDiagnostic.from(action: action))
+        XCTAssertEqual(diagnostic.chapter, 100)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: diagnostic.attachment()) as? [String: Any])
+        XCTAssertNil(json["novelFingerprint"])
+        XCTAssertEqual(NovelDownloadWriteDiagnostic.mailBody(for: action),
+                       NSLocalizedString("NovelDownloader_DiagnosticMail_Body", comment: ""))
     }
 
     func testLegacyLogActionDecodesWithoutHelpText() throws {

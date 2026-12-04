@@ -698,9 +698,10 @@
 
 "NovelDownloader_ChapterWriteStopped" = "小説の本文を安全に保存できなかったため、更新を中止しました。時間をおいて、もう一度更新をお試しください。";
 "NovelDownloader_DiagnosticMail_Action" = "診断情報をメールで送って調査に協力する";
-"NovelDownloader_DiagnosticMail_Help" = "この更新エラーの診断情報だけを添付します。小説の本文・URLや、ほかの本の情報は含みません。ご協力ありがとうございます。この報告への個別の返信は行っていません。";
+"NovelDownloader_DiagnosticMail_Help" = "この更新エラーの診断情報を添付したメールを作成します。Web小説の場合はメール本文に作品URLが入ります。送信前に確認・削除できます。小説の本文や、ほかの本の情報は含みません。メールは自動で送信されません。ご協力ありがとうございます。この報告への個別の返信は行っていません。";
 "NovelDownloader_DiagnosticMail_Subject" = "ことせかい：小説の更新エラーの診断情報";
 "NovelDownloader_DiagnosticMail_Body" = "小説の更新時に発生したエラーの診断情報を添付して送信します。\nこのメールへの返信は致しておりません。";
+"NovelDownloader_DiagnosticMail_NovelURL" = "作品URL：";
 "NovelDownloader_DiagnosticMail_NoMail" = "診断情報を添付したメールを作るには、標準の「メール」アプリに送信できるアカウントを設定してください。";
 "NovelDownloader_DiagnosticMail_Invalid" = "このお知らせの診断情報を読み込めませんでした。";
 "NovelDownloader_htmlStoryIsNil" = "小説のダウンロードに失敗しました。";

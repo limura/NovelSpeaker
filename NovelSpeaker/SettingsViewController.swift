@@ -138,7 +138,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
         let picker = MFMailComposeViewController()
         picker.mailComposeDelegate = self
         picker.setSubject(NSLocalizedString("NovelDownloader_DiagnosticMail_Subject", comment: ""))
-        picker.setMessageBody(NSLocalizedString("NovelDownloader_DiagnosticMail_Body", comment: ""), isHTML: false)
+        picker.setMessageBody(NovelDownloadWriteDiagnostic.mailBody(for: action), isHTML: false)
         picker.addAttachmentData(attachment, mimeType: "application/json",
                                  fileName: NovelDownloadWriteDiagnostic.attachmentName)
         NiftyUtility.presentSupportMail(picker, on: presenter)

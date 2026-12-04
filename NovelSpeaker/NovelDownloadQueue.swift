@@ -289,20 +289,18 @@ struct NovelDownloadWriteDiagnostic: Codable, Equatable {
     let appBuild: String
     let osVersion: String
     let iCloudSyncEnabled: Bool
-    let novelFingerprint: String
     let reason: String
     let chapter: Int?
     let firstChapterOfBulk: Int?
     let errorCode: Int?
 
-    init(error: Error, novelID: String, occurredAt: Date = Date()) {
+    init(error: Error, occurredAt: Date = Date()) {
         formatVersion = 1
         self.occurredAt = occurredAt
         appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
         osVersion = ProcessInfo.processInfo.operatingSystemVersionString
         iCloudSyncEnabled = RealmUtil.IsUseCloudRealm()
-        novelFingerprint = SHA256.hash(data: Data(novelID.utf8)).map { String(format: "%02x", $0) }.joined()
 
         let knownError = error as? RealmStoryBulk.DownloadWriteError
         errorCode = knownError == nil ? (error as NSError).code : nil
@@ -337,13 +335,41 @@ struct NovelDownloadWriteDiagnostic: Codable, Equatable {
         return try encoder.encode(self)
     }
 
-    func logAction() -> AppInformationLogAction? {
+    func localDedupeKey(novelID: String) -> String {
+        let fingerprint = SHA256.hash(data: Data(novelID.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "novel-chapter-write-diagnostic-v1|\(fingerprint)|\(appBuild)|\(iCloudSyncEnabled)|\(reason)|\(chapter ?? 0)|\(firstChapterOfBulk ?? 0)|\(errorCode ?? 0)"
+    }
+
+    /// 自作小説にも URL 形式の内部 ID がある。Web 小説の取り込み元 URL だけを使う。
+    private static func webNovelURL(from value: String) -> String? {
+        guard !value.hasPrefix(NovelSpeakerUtility.UserCreatedContentPrefix),
+              var components = URLComponents(string: value),
+              let scheme = components.scheme?.lowercased(), scheme == "http" || scheme == "https",
+              let host = components.host, !host.isEmpty else { return nil }
+        components.user = nil
+        components.password = nil
+        return components.url?.absoluteString
+    }
+
+    func logAction(novelID: String) -> AppInformationLogAction? {
         guard let data = try? attachment() else { return nil }
+        var payload = ["diagnostic": AnyCodable(String(decoding: data, as: UTF8.self))]
+        if let url = Self.webNovelURL(from: novelID) {
+            payload["novelURL"] = AnyCodable(url)
+        }
         return AppInformationLogAction(
             title: NSLocalizedString("NovelDownloader_DiagnosticMail_Action", comment: ""),
             actionType: Self.actionType,
-            payload: ["diagnostic": AnyCodable(String(decoding: data, as: UTF8.self))],
+            payload: payload,
             helpText: NSLocalizedString("NovelDownloader_DiagnosticMail_Help", comment: ""))
+    }
+
+    static func mailBody(for action: AppInformationLogAction) -> String {
+        let body = NSLocalizedString("NovelDownloader_DiagnosticMail_Body", comment: "")
+        guard let value = action.payload["novelURL"]?.value as? String,
+              let url = webNovelURL(from: value) else { return body }
+        let label = NSLocalizedString("NovelDownloader_DiagnosticMail_NovelURL", comment: "作品URL：")
+        return "\(body)\n\n\(label)\(url)"
     }
 
     static func from(action: AppInformationLogAction) -> Self? {
@@ -454,11 +480,11 @@ class NovelDownloader : NSObject {
     static func reportWriteFailure(_ error: Error, novelID: String) -> String {
         let message = NSLocalizedString("NovelDownloader_ChapterWriteStopped", comment: "小説の本文を安全に保存できなかったため、更新を中止しました。")
         BehaviorLogger.AddLogSimple(description: "\(message) (novelID: \(novelID), error: \(error))")
-        let diagnostic = NovelDownloadWriteDiagnostic(error: error, novelID: novelID)
-        let key = "novel-chapter-write-diagnostic-v1|\(diagnostic.novelFingerprint)|\(diagnostic.appBuild)|\(diagnostic.iCloudSyncEnabled)|\(diagnostic.reason)|\(diagnostic.chapter ?? 0)|\(diagnostic.firstChapterOfBulk ?? 0)|\(diagnostic.errorCode ?? 0)"
+        let diagnostic = NovelDownloadWriteDiagnostic(error: error)
+        let key = diagnostic.localDedupeKey(novelID: novelID)
         AppInformationLogger.AddLogWithStruct(message: message,
             appendix: ["novelID": AnyCodable(novelID), "reason": AnyCodable(String(describing: error))],
-            isForDebug: false, dedupeKey: key, actions: diagnostic.logAction().map { [$0] })
+            isForDebug: false, dedupeKey: key, actions: diagnostic.logAction(novelID: novelID).map { [$0] })
         return message
     }
 
