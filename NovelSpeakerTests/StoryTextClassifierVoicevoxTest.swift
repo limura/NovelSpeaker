@@ -60,6 +60,16 @@ class StoryTextClassifierVoicevoxTest: XCTestCase {
     }
 
     #if targetEnvironment(simulator)
+    func testDisabledStorefrontPolicyAllowsFeaturesEvenInChinaOrBeforeResolution() throws {
+        for state in [StorefrontFeaturePolicy.State.resolved("CHN"), .pending] {
+            try StorefrontFeaturePolicy.$testPolicy.withValue((state, false)) {
+                XCTAssertTrue(StorefrontFeaturePolicy.allowsOptionalFeatures)
+                XCTAssertFalse(StorefrontFeaturePolicy.isRestricted)
+                try StorefrontFeaturePolicy.requireOptionalFeatures()
+            }
+        }
+    }
+
     @MainActor
     private func assertStorefrontCancellation(_ operation: () async throws -> Void,
                                                file: StaticString = #filePath, line: UInt = #line) async {
@@ -81,7 +91,7 @@ class StoryTextClassifierVoicevoxTest: XCTestCase {
         core.audioProvider.storeToMemory(key: key, data: fixture)
 
         for storefront in [StorefrontFeaturePolicy.State.resolved("JPN"), .resolved("CHN"), .resolved("JPN")] {
-            try await StorefrontFeaturePolicy.$testState.withValue(storefront) {
+            try await StorefrontFeaturePolicy.$testPolicy.withValue((storefront, true)) {
                 if storefront == .resolved("CHN") {
                     await assertStorefrontCancellation { _ = try await core.synthesize(text: text, styleId: style) }
                 } else {
@@ -113,7 +123,7 @@ class StoryTextClassifierVoicevoxTest: XCTestCase {
         let http = AIURLSessionHTTP(protocolClasses: [StorefrontFixtureHTTP.self])
         let catalog = IrodoriCatalogClient(try .init(url: url), protocolClasses: [StorefrontFixtureHTTP.self])
 
-        await StorefrontFeaturePolicy.$testState.withValue(.resolved("CHN")) {
+        await StorefrontFeaturePolicy.$testPolicy.withValue((.resolved("CHN"), true)) {
             await assertStorefrontCancellation { _ = try await http.send(URLRequest(url: url)) }
             await assertStorefrontCancellation { _ = try await http.sendMetadata(URLRequest(url: url)) }
             await assertStorefrontCancellation { _ = try await catalog.data(maximum: 128) }
@@ -121,7 +131,7 @@ class StoryTextClassifierVoicevoxTest: XCTestCase {
                 _ = try await AIPCCConnection.complete(.init(system: "", user: "fixture", outputBudget: 1), timeout: 1)
             }
         }
-        try await StorefrontFeaturePolicy.$testState.withValue(.resolved("JPN")) {
+        try await StorefrontFeaturePolicy.$testPolicy.withValue((.resolved("JPN"), true)) {
             let (data, status) = try await http.send(URLRequest(url: url))
             XCTAssertEqual(status, 200)
             XCTAssertEqual(data, Data("fixture".utf8))
@@ -132,7 +142,7 @@ class StoryTextClassifierVoicevoxTest: XCTestCase {
 
     @MainActor
     func testStorefrontStopsIrodoriBeforeItUsesTheModelOrWritesVoice() async {
-        await StorefrontFeaturePolicy.$testState.withValue(.resolved("CHN")) {
+        await StorefrontFeaturePolicy.$testPolicy.withValue((.resolved("CHN"), true)) {
             await assertStorefrontCancellation {
                 _ = try await IrodoriRuntime.shared.synthesizeWithOwnedModel(text: "標準の声")
             }

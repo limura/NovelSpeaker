@@ -29,10 +29,13 @@ enum StorefrontFeaturePolicy {
         }
     }
 
+    // Build 2.15.3: keep the policy in place, but do not enforce it until 2.15.1.
+    static let restrictionsEnabled = false
+
     static let changed = Notification.Name("StorefrontFeaturePolicy.changed")
     #if DEBUG && targetEnvironment(simulator)
     // XCTest can exercise the actual guards without changing StoreKit or any other task.
-    @TaskLocal static var testState: State?
+    @TaskLocal static var testPolicy: (state: State, enabled: Bool)?
     #endif
     #if os(iOS)
     private static let lock = NSLock()
@@ -40,6 +43,7 @@ enum StorefrontFeaturePolicy {
     private static var started = false
 
     static func start() {
+        guard restrictionsEnabled else { return }
         lock.lock()
         guard !started else { lock.unlock(); return }
         started = true
@@ -70,7 +74,10 @@ enum StorefrontFeaturePolicy {
         }
     }
 
-    static func refresh() async { await Reader.shared.refresh() }
+    static func refresh() async {
+        guard restrictionsEnabled else { return }
+        await Reader.shared.refresh()
+    }
 
     private static func apply(_ next: State) {
         lock.lock()
@@ -85,6 +92,10 @@ enum StorefrontFeaturePolicy {
     }
 
     static var isRestricted: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if let testPolicy { return testPolicy.enabled && testPolicy.state == .resolved("CHN") }
+        #endif
+        guard restrictionsEnabled else { return false }
         lock.lock()
         defer { lock.unlock() }
         return state == .resolved("CHN")
@@ -92,8 +103,9 @@ enum StorefrontFeaturePolicy {
 
     static var allowsOptionalFeatures: Bool {
         #if DEBUG && targetEnvironment(simulator)
-        if let testState { return testState.allowsOptionalFeatures }
+        if let testPolicy { return !testPolicy.enabled || testPolicy.state.allowsOptionalFeatures }
         #endif
+        guard restrictionsEnabled else { return true }
         lock.lock()
         defer { lock.unlock() }
         return state.allowsOptionalFeatures
