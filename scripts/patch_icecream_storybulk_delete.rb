@@ -55,7 +55,7 @@ end
 
 if $PROGRAM_NAME == __FILE__
   pods = File.expand_path('../Pods', __dir__)
-  versions = File.read(File.join(pods, 'Manifest.lock')).scan(/^  - IceCream \(([^)]+)\):?$/).flatten
+  versions = File.read(File.join(pods, 'Manifest.lock')).scan(/^  - IceCream \(([0-9]+(?:\.[0-9]+)*)\):?$/).flatten
   abort "Unrecognized installed IceCream version" unless versions == [NovelSpeakerIceCreamStoryBulkDeletePatch::VERSION]
   puts NovelSpeakerIceCreamStoryBulkDeletePatch.apply(
     File.join(pods, 'IceCream/IceCream/Classes/SyncObject.swift'), versions.first

@@ -1,0 +1,165 @@
+--- IceCream/Classes/DatabaseManagerProtocol.swift
++++ IceCream/Classes/DatabaseManagerProtocol.swift
+@@ -5,7 +5,84 @@
+ //  Created by caiyue on 2019/4/22.
+ //
+ 
++import Foundation
+ import CloudKit
++
++/// Diagnostics only; no changes to save policy, retries, or pull acknowledgement.
++public enum IceCreamStoryBulkTransportDiagnostics {
++    public struct Event {
++        public let recordID: CKRecord.ID
++        public let phase: String
++        public let operation: Int
++        public let cloudKitCode: Int?
++        public let modifiedAt: Date?
++        public let changeTag: String?
++        // Only supplied during the fetch callback, while its CKAsset URL is valid.
++        public let assetURL: URL?
++    }
++
++    private static let lock = NSLock()
++    private static var observer: ((Event) -> Void)?
++    private static var sequence = 0
++
++    public static func setObserver(_ callback: @escaping (Event) -> Void) {
++        lock.lock()
++        observer = callback
++        lock.unlock()
++    }
++
++    static func newOperation() -> Int {
++        lock.lock()
++        defer { lock.unlock() }
++        sequence &+= 1
++        return sequence
++    }
++
++    static func emit(_ phase: String, operation: Int, id: CKRecord.ID, record: CKRecord? = nil, error: Error? = nil,
++                     includeAsset: Bool = false) {
++        guard id.zoneID.zoneName == "RealmStoryBulksZone" else { return }
++        lock.lock()
++        let callback = observer
++        lock.unlock()
++        let ns = error.map { $0 as NSError }
++        callback?(.init(recordID: id, phase: phase, operation: operation,
++                        cloudKitCode: ns?.domain == CKErrorDomain ? ns?.code : nil,
++                        modifiedAt: record?.modificationDate, changeTag: record?.recordChangeTag,
++                        assetURL: includeAsset ? (record?["storyListAsset"] as? CKAsset)?.fileURL : nil))
++    }
++
++    static func startModify(_ phase: String, operation: Int, records: [CKRecord], deletes: [CKRecord.ID]) {
++        records.forEach { emit(phase + "Save", operation: operation, id: $0.recordID, record: $0) }
++        deletes.forEach { emit(phase + "Delete", operation: operation, id: $0) }
++    }
++
++    static func finishModify(operation: Int, records: [CKRecord], deletes: [CKRecord.ID],
++                             saved: [CKRecord]?, deleted: [CKRecord.ID]?, error: Error?) {
++        let wantedRecords = records.filter { $0.recordID.zoneID.zoneName == "RealmStoryBulksZone" }
++        let wantedDeletes = deletes.filter { $0.zoneID.zoneName == "RealmStoryBulksZone" }
++        guard !wantedRecords.isEmpty || !wantedDeletes.isEmpty else { return }
++        let confirmed = Dictionary((saved ?? []).map { ($0.recordID, $0) }, uniquingKeysWith: { _, latest in latest })
++        let confirmedDeletes = Set(deleted ?? [])
++        let partial = (error as NSError?)?.userInfo[CKPartialErrorsByItemIDKey] as? [CKRecord.ID: Error]
++        for next in wantedRecords {
++            let id = next.recordID
++            if let record = confirmed[id] {
++                emit("uploadSaveAcknowledged", operation: operation, id: id, record: record)
++            } else {
++                emit(error == nil ? "uploadSaveNotAcknowledged" : "uploadSaveFailed", operation: operation,
++                     id: id, error: partial?[id] ?? error)
++            }
++        }
++        for id in wantedDeletes {
++            if confirmedDeletes.contains(id) {
++                emit("uploadDeleteAcknowledged", operation: operation, id: id)
++            } else {
++                emit(error == nil ? "uploadDeleteNotAcknowledged" : "uploadDeleteFailed", operation: operation,
++                     id: id, error: partial?[id] ?? error)
++            }
++        }
++    }
++}
+ 
+ protocol DatabaseManager: class {
+     
+@@ -59,7 +136,13 @@
+                 self.container.fetchLongLivedOperation(withID: id, completionHandler: { [weak self](ope, error) in
+                     guard let self = self, error == nil else { return }
+                     if let modifyOp = ope as? CKModifyRecordsOperation {
+-                        modifyOp.modifyRecordsCompletionBlock = { (_,_,_) in
++                        let operation = IceCreamStoryBulkTransportDiagnostics.newOperation()
++                        let records = modifyOp.recordsToSave ?? []
++                        let deletes = modifyOp.recordIDsToDelete ?? []
++                        IceCreamStoryBulkTransportDiagnostics.startModify("uploadResumed", operation: operation, records: records, deletes: deletes)
++                        modifyOp.modifyRecordsCompletionBlock = { (saved, deleted, error) in
++                            IceCreamStoryBulkTransportDiagnostics.finishModify(operation: operation, records: records,
++                                deletes: deletes, saved: saved, deleted: deleted, error: error)
+                             print("Resume modify records success!")
+                         }
+                         // The Apple's example code in doc(https://developer.apple.com/documentation/cloudkit/ckoperation/#1666033)
+@@ -109,10 +192,13 @@
+         // If you want to handle partial failures, set .isAtomic to false and implement CKOperationResultType .fail(reason: .partialFailure) where appropriate
+         modifyOpe.isAtomic = true
+         
++        let operation = IceCreamStoryBulkTransportDiagnostics.newOperation()
+         modifyOpe.modifyRecordsCompletionBlock = {
+             [weak self]
+-            (_, _, error) in
+-            
++            (saved, deleted, error) in
++
++            IceCreamStoryBulkTransportDiagnostics.finishModify(operation: operation, records: recordsToStore,
++                deletes: recordIDsToDelete, saved: saved, deleted: deleted, error: error)
+             guard let self = self else { return }
+             
+             switch ErrorHandler.shared.resultType(with: error) {
+@@ -136,6 +222,8 @@
+             }
+         }
+         
++        IceCreamStoryBulkTransportDiagnostics.startModify("uploadSubmitted", operation: operation,
++            records: recordsToStore, deletes: recordIDsToDelete)
+         database.add(modifyOpe)
+     }
+     
+--- IceCream/Classes/PrivateDatabaseManager.swift
++++ IceCream/Classes/PrivateDatabaseManager.swift
+@@ -247,13 +247,22 @@
+         let operation = CKFetchRecordZoneChangesOperation(recordZoneIDs: zones, optionsByRecordZoneID: options)
+         operation.fetchAllChanges = true
+         let pass = ZonePass()
++        let diagnosticsOperation = IceCreamStoryBulkTransportDiagnostics.newOperation()
+ 
+         operation.recordWasChangedBlock = { [weak self] id, result in
+             guard let self = self else { return }
+             self.pullQueue.sync {
+                 // Keep CKAsset's staged URL alive until its local copy completes.
+                 // Successful preceding writes replay with no cursor committed.
+-                guard self.activePull === pull, pass.error == nil else { return }
++                guard self.activePull === pull else { return }
++                switch result {
++                case .success(let record):
++                    IceCreamStoryBulkTransportDiagnostics.emit(pass.error == nil ? "downloadFetched" : "downloadSkippedAfterError",
++                        operation: diagnosticsOperation, id: id, record: record, includeAsset: pass.error == nil)
++                case .failure(let error):
++                    IceCreamStoryBulkTransportDiagnostics.emit("downloadRecordFailed", operation: diagnosticsOperation, id: id, error: error)
++                }
++                guard pass.error == nil else { return }
+                 do {
+                     let record = try result.get()
+                     guard record.recordID == id else { throw PrivatePullFailure.invalidRecord }
+@@ -268,7 +277,10 @@
+         operation.recordWithIDWasDeletedBlock = { [weak self] id, type in
+             guard let self = self else { return }
+             self.pullQueue.sync {
+-                guard self.activePull === pull, pass.error == nil else { return }
++                guard self.activePull === pull else { return }
++                IceCreamStoryBulkTransportDiagnostics.emit(pass.error == nil ? "downloadDeleteFetched" : "downloadDeleteSkippedAfterError",
++                    operation: diagnosticsOperation, id: id)
++                guard pass.error == nil else { return }
+                 do {
+                     if type == CKRecord.SystemType.share { return }
+                     guard let target = self.syncObjects.first(where: { $0.zoneID == id.zoneID && $0.recordType == type }) as? DurablePrivateSyncable else {

@@ -9,6 +9,8 @@
 
 import XCTest
 import RealmSwift
+import CloudKit
+import IceCream
 @testable import NovelSpeaker
 
 final class NovelDownloaderMissingChapterTests: XCTestCase {
@@ -272,7 +274,11 @@ final class NovelDownloadAppendGuardTests: XCTestCase {
         let attachment = try decoded.attachment()
         let json = try XCTUnwrap(JSONSerialization.jsonObject(with: attachment) as? [String: Any])
         XCTAssertEqual(Set(json.keys), Set(["formatVersion", "occurredAt", "appVersion", "appBuild", "osVersion",
-                                           "iCloudSyncEnabled", "reason", "chapter"]))
+                                           "iCloudSyncEnabled", "reason", "chapter", "backtrace", "system"]))
+        XCTAssertEqual(decoded.formatVersion, 2)
+        XCTAssertFalse(try XCTUnwrap(decoded.backtrace).isEmpty)
+        XCTAssertNotNil(decoded.system?["hardwareModel"])
+        XCTAssertNotNil(decoded.system?["executableUUID"])
         XCTAssertTrue(NovelDownloadWriteDiagnostic.mailBody(for: saved).hasSuffix(id))
         XCTAssertNotEqual(diagnostic.localDedupeKey(novelID: id), diagnostic.localDedupeKey(novelID: "https://example.invalid/another-novel"))
         XCTAssertFalse(String(decoding: attachment, as: UTF8.self).contains("secret-example"))
@@ -309,6 +315,240 @@ final class NovelDownloadAppendGuardTests: XCTestCase {
         XCTAssertNil(json["novelFingerprint"])
         XCTAssertEqual(NovelDownloadWriteDiagnostic.mailBody(for: action),
                        NSLocalizedString("NovelDownloader_DiagnosticMail_Body", comment: ""))
+    }
+
+    func testDiagnosticShowsCloudReplacementBeforeTheMissingPredecessor() throws {
+        try withFixture { realm, _, id in
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id,
+                    storyArray: (1...299).map { story($0, id) })
+            }
+            let bulk = try XCTUnwrap(RealmStoryBulk.SearchStoryBulkWith(realm: realm, novelID: id, chapterNumber: 299))
+            let oldLocalFile = try XCTUnwrap(bulk.storyListAsset?.filePath)
+            defer { try? FileManager.default.removeItem(at: oldLocalFile) }
+            let remoteFixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: remoteFixture) }
+            let remoteStories = (201...299).map { story($0, id, content: "body-must-not-leave-device") }
+            let bytes = try XCTUnwrap(NiftyUtility.compress(data: JSONEncoder().encode(remoteStories)))
+            try bytes.write(to: remoteFixture)
+
+            let trace = NovelDownloadDiagnosticTrace()
+            trace.add(.init("updateStart", ["continuousLast": 299]))
+            let pool = StoryBulkWritePool(novelID: id, diagnosticTrace: trace)
+            pool.storyArray = [story(300, id)]
+            try pool.Flush()
+            let other = "https://elsewhere.invalid/other-book-secret"
+            NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: other, event: .init("unrelatedBookMarker", ["first": 87654]))
+            let sync = StoryBulkDiagnosticSyncObject(configuration: realm.configuration)
+            let incoming = bulk.record
+            incoming["storyListAsset"] = CKAsset(fileURL: remoteFixture)
+            try sync.apply(record: incoming)
+            realm.refresh()
+
+            pool.storyArray = [story(301, id)]
+            XCTAssertThrowsError(try pool.Flush()) { error in
+                let report = NovelDownloadWriteDiagnostic(error: error, novelID: id, trace: trace)
+                let action = report.logAction(novelID: id)
+                guard let action = action, let saved = NovelDownloadWriteDiagnostic.from(action: action),
+                      let snapshot = saved.evidence else { return XCTFail("Missing diagnostic action/evidence") }
+                XCTAssertEqual(saved.chapter, 300)
+                XCTAssertEqual(snapshot.start?.numbers["continuousLast"], 299)
+                let predecessor = snapshot.events.first { $0.kind == "predecessorCheck" }
+                XCTAssertEqual(predecessor?.numbers["chapter"], 299)
+                XCTAssertEqual(predecessor?.numbers["attempted"], 300)
+                XCTAssertEqual(predecessor?.status, "readFromAsset")
+                let postCommit = snapshot.events.first { $0.kind == "postCommitReadBack" }
+                XCTAssertEqual(postCommit?.status, "matchesWrite")
+                XCTAssertEqual(postCommit?.chapters?.last, 300)
+                let latestRead = snapshot.events.last { $0.kind == "bulkRead" && $0.numbers["first"] == 201 }
+                XCTAssertEqual(latestRead?.chapters?.last, 299)
+                XCTAssertNotEqual(latestRead?.numbers["assetRevision"], postCommit?.numbers["assetRevision"])
+                if let before = postCommit?.uptime, let applied = snapshot.cloudEvents.last?.uptime,
+                   let after = latestRead?.uptime {
+                    XCTAssertLessThanOrEqual(before, applied)
+                    XCTAssertLessThanOrEqual(applied, after)
+                } else { XCTFail("Missing timestamps for the local read / remote apply / local read") }
+                XCTAssertEqual(snapshot.cloudEvents.map(\.status), ["started", "applied"])
+                XCTAssertEqual(snapshot.cloudEvents.last?.numbers["assetBytes"], bytes.count)
+                let failure = snapshot.events.last { $0.kind == "missingPredecessor" }
+                XCTAssertEqual(failure?.numbers["attempted"], 301)
+                XCTAssertEqual(failure?.chapters, Array(201...299))
+                XCTAssertFalse(snapshot.failureBacktrace?.isEmpty ?? true)
+                let json = (try? saved.attachment()).map { String(decoding: $0, as: UTF8.self) } ?? ""
+                for secret in [id, other, remoteFixture.lastPathComponent, "body-must-not-leave-device", "unrelatedBookMarker"] {
+                    XCTAssertFalse(json.contains(secret))
+                }
+            }
+            XCTAssertEqual(RealmStoryBulk.GetAllChapterNumberFor(realm: realm, novelID: id).flatMap { $0 }, Array(1...299))
+        }
+    }
+
+    func testPostCommitDiagnosticsSampleFirstAndBoundariesWithoutLosingCommitTrail() throws {
+        try withFixture { realm, _, id in
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id,
+                    storyArray: (1...296).map { story($0, id) })
+            }
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let trace = NovelDownloadDiagnosticTrace(history: NovelDownloadAppendHistory(directory: directory))
+            let pool = StoryBulkWritePool(novelID: id, diagnosticTrace: trace)
+            for chapter in 297...302 {
+                pool.storyArray = [story(chapter, id)]
+                try pool.Flush()
+            }
+            let events = NovelDownloadDiagnosticTrace.snapshot(novelID: id, trace: trace).events
+            let saved = events.filter { $0.kind == "flushCommitted" }
+            let readBacks = events.filter { $0.kind == "postCommitReadBack" }
+            XCTAssertEqual(saved.compactMap { $0.numbers["lastAdded"] }, Array(297...302))
+            XCTAssertEqual(saved.compactMap { $0.numbers["readBackNotSampledCount"] }, [0, 1, 1, 0, 0, 1])
+            XCTAssertEqual(readBacks.compactMap { $0.chapters?.last }, [297, 300, 301])
+            XCTAssertTrue(readBacks.allSatisfy { $0.status == "matchesWrite" })
+            for sample in readBacks {
+                let commit = try XCTUnwrap(saved.first { $0.numbers["lastAdded"] == sample.chapters?.last })
+                XCTAssertLessThanOrEqual(commit.uptime, sample.uptime)
+            }
+            XCTAssertEqual(RealmStoryBulk.GetAllChapterNumberFor(realm: realm, novelID: id).flatMap { $0 }, Array(1...302))
+        }
+    }
+
+    func testPostCommitDiagnosticsSkipLargeExpectedAndActualFiles() throws {
+        try withFixture { realm, _, id in
+            let limit = NovelDownloadDiagnosticTrace.maxSampleBytes
+            let tooLarge = Data(repeating: 1, count: limit + 1)
+            let expectedLarge = RealmStoryBulk.DownloadAssetWrite(first: 1, savedBytes: tooLarge, chapters: [1])
+            XCTAssertEqual(expectedLarge.readBack(realm: realm, novelID: id).status, "sizeLimit")
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id, storyArray: [story(1, id)])
+            }
+            let bulk = try XCTUnwrap(RealmStoryBulk.SearchStoryBulkWith(realm: realm, novelID: id, chapterNumber: 1))
+            let path = try XCTUnwrap(bulk.storyListAsset?.filePath)
+            defer { try? FileManager.default.removeItem(at: path) }
+            let expected = try Data(contentsOf: path)
+            try tooLarge.write(to: path, options: .atomic)
+            let result = RealmStoryBulk.DownloadAssetWrite(first: 1, savedBytes: expected, chapters: [1])
+                .readBack(realm: realm, novelID: id)
+            XCTAssertEqual(result.status, "sizeLimit")
+            XCTAssertEqual(result.numbers["observedBytesAtLeast"], limit + 1)
+            XCTAssertNil(result.numbers["assetRevision"])
+        }
+    }
+
+    func testDiagnosticAttachesPreviousActualAddsFromDiskEvenAfterNewCommit() throws {
+        try withFixture { realm, _, id in
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let history = NovelDownloadAppendHistory(directory: directory)
+            let previous = NovelDownloadDiagnosticTrace(history: history)
+            previous.loadPrevious(novelID: id)
+            previous.add(.init("updateStart", ["continuousLast": 298]))
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id,
+                    storyArray: (1...298).map { story($0, id) })
+            }
+            let initialPool = StoryBulkWritePool(novelID: id, diagnosticTrace: previous)
+            // 298 was already there: only 299 and 300 should be recorded as added.
+            initialPool.storyArray = (298...300).map { story($0, id, content: "private-excerpt-for-test") }
+            try initialPool.Flush()
+            previous.saveCheckpoint(novelID: id, ending: "finished")
+            let expected = try XCTUnwrap(history.previous(novelID: id)) // Also drains the disk-write queue.
+            XCTAssertEqual(expected.addedRanges, [.init(first: 299, last: 300)])
+            XCTAssertEqual(expected.addedChapterCount, 2)
+            XCTAssertEqual(expected.recentCommits.last?.chapters, [299, 300])
+            XCTAssertNil(history.previous(novelID: "unrelated-\(id)"))
+
+            let reopened = NovelDownloadAppendHistory(directory: directory)
+            let current = NovelDownloadDiagnosticTrace(history: reopened)
+            current.loadPrevious(novelID: id)
+            let nextPool = StoryBulkWritePool(novelID: id, diagnosticTrace: current)
+            nextPool.storyArray = [story(301, id)]
+            try nextPool.Flush()
+            current.saveCheckpoint(novelID: id)
+            XCTAssertEqual(reopened.previous(novelID: id)?.addedRanges, [.init(first: 301, last: 301)])
+
+            let report = NovelDownloadWriteDiagnostic(error: RealmStoryBulk.DownloadWriteError.missingPredecessor(302),
+                novelID: id, trace: current)
+            let attachment = try report.attachment()
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .iso8601
+            let saved = try decoder.decode(NovelDownloadWriteDiagnostic.self, from: attachment)
+            XCTAssertEqual(saved.evidence?.previousUpdateWithAdditions?.addedRanges, [.init(first: 299, last: 300)])
+            XCTAssertEqual(saved.evidence?.previousUpdateWithAdditions?.start?.numbers["continuousLast"], 298)
+            XCTAssertEqual(saved.evidence?.previousUpdateWithAdditions?.end?.status, "finished")
+            XCTAssertEqual(saved.evidence?.previousUpdateWithAdditions?.recentReadBacks?.last?.chapters?.last, 300)
+            XCTAssertNil(saved.evidence?.previousUpdateWithAdditions?.recentReadBacks?.last?.numbers["assetRevision"])
+            let text = String(decoding: attachment, as: UTF8.self)
+            let files = try FileManager.default.contentsOfDirectory(atPath: directory.path)
+            XCTAssertFalse(text.contains(id))
+            XCTAssertFalse(text.contains("private-excerpt-for-test"))
+            XCTAssertFalse(text.contains(try XCTUnwrap(files.first)))
+        }
+    }
+
+    func testNoOpUpdateDoesNotErasePreviousAddedChapters() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let id = UUID().uuidString
+        let history = NovelDownloadAppendHistory(directory: directory)
+        let previous = NovelDownloadDiagnosticTrace(history: history)
+        previous.didCommit(novelID: id, added: [17], pendingCount: 1)
+        let recent = NovelDownloadDiagnosticTrace(history: history)
+        recent.loadPrevious(novelID: id)
+        recent.didCommit(novelID: id, added: [], pendingCount: 1)
+        recent.saveCheckpoint(novelID: id)
+        XCTAssertEqual(history.previous(novelID: id)?.addedRanges, [.init(first: 17, last: 17)])
+    }
+
+    func testDiagnosticKeepsInitialObservationAndCountsAfterTraceRollsOver() throws {
+        let id = UUID().uuidString
+        let trace = NovelDownloadDiagnosticTrace()
+        trace.add(.init("updateStart", ["continuousLast": 900]))
+        for index in 1...250 { trace.add(.init("fetchStart", ["chapter": index])) }
+        let snapshot = NovelDownloadDiagnosticTrace.snapshot(novelID: id, trace: trace)
+        XCTAssertEqual(snapshot.start?.numbers["continuousLast"], 900)
+        XCTAssertEqual(snapshot.updateEventCounts["fetchStart"], 250)
+        XCTAssertLessThanOrEqual(snapshot.events.count, 96)
+        XCTAssertEqual(snapshot.events.count + snapshot.discardedUpdateEvents, 250)
+        XCTAssertEqual(snapshot.events.last?.numbers["chapter"], 250)
+    }
+
+    func testDiagnosticDistinguishesMissingPriorRecordFromDeletedAndUnreadable() throws {
+        try withFixture { realm, _, id in
+            func observations() throws -> [NovelDownloadDiagnosticEvent] {
+                var events: [NovelDownloadDiagnosticEvent] = []
+                XCTAssertThrowsError(try realm.write {
+                    _ = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: id,
+                        stories: [story(101, id)], observe: { events.append($0) })
+                })
+                return events
+            }
+            XCTAssertEqual(try observations().first { $0.numbers["first"] == 1 }?.status, "noRecord")
+            try realm.write {
+                _ = RealmStoryBulk.SetStoryArrayWith_new2(realm: realm, novelID: id, storyArray: [story(1, id)])
+            }
+            let bulk = try XCTUnwrap(RealmStoryBulk.SearchStoryBulkWith(realm: realm, novelID: id, chapterNumber: 1))
+            let file = try XCTUnwrap(bulk.storyListAsset?.filePath)
+            defer { try? FileManager.default.removeItem(at: file) }
+            try realm.write { bulk.isDeleted = true }
+            XCTAssertEqual(try observations().first { $0.numbers["first"] == 1 }?.status, "markedDeleted")
+            try realm.write { bulk.isDeleted = false }
+            try FileManager.default.removeItem(at: file)
+            let failedRead = try observations().first { $0.kind == "bulkReadFailed" }
+            XCTAssertEqual(failedRead?.status, "fileReadFailed")
+            XCTAssertEqual(failedRead?.numbers["fileExistsAfterRead"], 0)
+            try Data([0xFF]).write(to: file)
+            XCTAssertEqual(try observations().first { $0.kind == "bulkReadFailed" }?.status, "decompressionFailed")
+        }
+    }
+
+    func testRepeatedReportKeepsLatestAttachment() throws {
+        let oldAction = AppInformationLogAction(title: "old", actionType: "test", payload: [:])
+        let newAction = AppInformationLogAction(title: "latest", actionType: "test", payload: [:])
+        let log = AppInformationLog(message: "fixture", date: Date(), appendix: [:], isForDebug: false,
+                                   file: "", line: 0, function: "", actions: [oldAction])
+        let merged = log.appendingOccurrence(date: Date(), updatedActions: [newAction])
+        XCTAssertEqual(merged.actions?.first?.title, "latest")
+        XCTAssertEqual(merged.occurrenceCount, 2)
     }
 
     func testLegacyLogActionDecodesWithoutHelpText() throws {

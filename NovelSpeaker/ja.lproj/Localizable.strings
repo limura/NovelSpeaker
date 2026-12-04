@@ -698,7 +698,7 @@
 
 "NovelDownloader_ChapterWriteStopped" = "小説の本文を安全に保存できなかったため、更新を中止しました。時間をおいて、もう一度更新をお試しください。";
 "NovelDownloader_DiagnosticMail_Action" = "診断情報をメールで送って調査に協力する";
-"NovelDownloader_DiagnosticMail_Help" = "この更新エラーの診断情報を添付したメールを作成します。Web小説の場合はメール本文に作品URLが入ります。送信前に確認・削除できます。小説の本文や、ほかの本の情報は含みません。メールは自動で送信されません。ご協力ありがとうございます。この報告への個別の返信は行っていません。";
+"NovelDownloader_DiagnosticMail_Help" = "この更新エラーの診断情報を添付したメールを作成します。診断情報には、今回と直前のページ追加の記録、該当作品のiCloud同期の記録、処理の呼び出し履歴、端末とアプリの情報が含まれます。Web小説の場合はメール本文に作品URLが入ります。送信前に確認・削除できます。小説の本文や、ほかの本の情報は含みません。メールは自動で送信されません。ご協力ありがとうございます。この報告への個別の返信は行っていません。";
 "NovelDownloader_DiagnosticMail_Subject" = "ことせかい：小説の更新エラーの診断情報";
 "NovelDownloader_DiagnosticMail_Body" = "小説の更新時に発生したエラーの診断情報を添付して送信します。\nこのメールへの返信は致しておりません。";
 "NovelDownloader_DiagnosticMail_NovelURL" = "作品URL：";

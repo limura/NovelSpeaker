@@ -22,6 +22,7 @@ module NovelSpeakerIceCreamPrivateReceiveACK
 
   # patch.sh also carries the historical non-ASCII assertion adjustment.
   # Its source and fully patched result are audited alongside pristine Pods.
+  DIAGNOSTIC_PRIVATE_MANAGER = 'f755bb54428199022fbdd7237ee491116f0929517cd741f12b590196876dd7b7'.freeze
   CONVERTIBLE_STOCK = %w[6bbefd39707c42b5412ac7eb7c1443a7f3fa27b8d50e1f63cbbcc40da6e486b1 dc5a6366413ebf00ec3a8b896b8a02fdabfc35ada386dc9c6be42943be84edae].freeze
 
   def self.apply(directory, version)
@@ -34,6 +35,9 @@ module NovelSpeakerIceCreamPrivateReceiveACK
       hash = Digest::SHA256.file(installed).hexdigest
       if name == 'CKRecordConvertible.swift' && CONVERTIBLE_STOCK.include?(hash)
         before, after = CONVERTIBLE_STOCK
+      end
+      if name == 'PrivateDatabaseManager.swift' && hash == DIAGNOSTIC_PRIVATE_MANAGER
+        after = DIAGNOSTIC_PRIVATE_MANAGER
       end
       raise "Unrecognized IceCream #{name}; original unchanged" unless [before, after].include?(hash)
       [name, after, hash == after]
@@ -79,7 +83,7 @@ end
 
 if $PROGRAM_NAME == __FILE__
   pods = File.expand_path('../Pods', __dir__)
-  versions = File.read(File.join(pods,'Manifest.lock')).scan(/^  - IceCream \(([^)]+)\):?$/).flatten
+  versions = File.read(File.join(pods,'Manifest.lock')).scan(/^  - IceCream \(([0-9]+(?:\.[0-9]+)*)\):?$/).flatten
   abort "Unrecognized installed IceCream version: #{versions.inspect}" unless versions == [NovelSpeakerIceCreamPrivateReceiveACK::VERSION]
   puts NovelSpeakerIceCreamPrivateReceiveACK.apply(File.join(pods,'IceCream'),versions.first)
 end

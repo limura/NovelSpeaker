@@ -168,7 +168,7 @@ struct AppInformationLog: Codable, CustomStringConvertible {
         self.actions = actions
     }
 
-    func appendingOccurrence(date:Date) -> AppInformationLog {
+    func appendingOccurrence(date:Date, updatedActions: [AppInformationLogAction]? = nil) -> AppInformationLog {
         return AppInformationLog(
             message: message,
             date: self.date,
@@ -181,7 +181,7 @@ struct AppInformationLog: Codable, CustomStringConvertible {
             dedupeKey: dedupeKey,
             occurrenceCount: (occurrenceCount ?? 1) + 1,
             lastOccurredDate: date,
-            actions: actions
+            actions: updatedActions ?? actions
         )
     }
 
@@ -230,7 +230,7 @@ class AppInformationLogger : NSObject {
         AddLogWithStruct(message: message, appendix: appendixAny, isForDebug: isForDebug, file:file, line:line, function:function)
     }
 
-    static func AddLogWithStruct(message:String, appendix:[String:AnyCodable] = [:], isForDebug:Bool, category:String? = nil, dedupeKey:String? = nil, actions:[AppInformationLogAction]? = nil, file:String = #file, line:Int = #line, function:String = #function) {
+    static func AddLogWithStruct(message:String, appendix:[String:AnyCodable] = [:], isForDebug:Bool, category:String? = nil, dedupeKey:String? = nil, actions:[AppInformationLogAction]? = nil, replaceActionsOnDeduplication: Bool = false, file:String = #file, line:Int = #line, function:String = #function) {
         let now = Date()
         let log = AppInformationLog(message: message, date: now, appendix: appendix, isForDebug: isForDebug, file: file, line: line, function: function, category: category, dedupeKey: dedupeKey, occurrenceCount: 1, lastOccurredDate: now, actions: actions)
         print(log)
@@ -249,7 +249,7 @@ class AppInformationLogger : NSObject {
                 if let dedupeKey = dedupeKey, let index = FindLogIndex(logStringArray: logArray, dedupeKey: dedupeKey) {
                     let logObjArray = LogStringArrayToObjectArray(logStringArray: [logArray[index]])
                     if let oldLog = logObjArray.first {
-                        let updatedLog = oldLog.appendingOccurrence(date: now)
+                        let updatedLog = oldLog.appendingOccurrence(date: now, updatedActions: replaceActionsOnDeduplication ? actions : nil)
                         if let logJSONData = try? encoder.encode(updatedLog), let logJSONString = String(data: logJSONData, encoding: .utf8) {
                             logArray[index] = logJSONString
                         }

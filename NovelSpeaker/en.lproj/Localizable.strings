@@ -706,7 +706,7 @@
 
 "NovelDownloader_ChapterWriteStopped" = "The update stopped because the novel text could not be saved safely. Please wait a while, then try updating again.";
 "NovelDownloader_DiagnosticMail_Action" = "Help investigate by emailing diagnostic information";
-"NovelDownloader_DiagnosticMail_Help" = "Creates an email with diagnostics for this update error attached. For web novels, the source URL appears in the email body. You can review or remove it before sending. The novel text and information about other books are not included. The email is not sent automatically. Thank you for helping. We do not send individual replies to these reports.";
+"NovelDownloader_DiagnosticMail_Help" = "Creates an email with diagnostics for this update error attached. The diagnostics include the current and previous page additions, iCloud sync events for this book, the call stack, and device and app details. For web novels, the source URL appears in the email body. You can review or remove it before sending. The novel text and information about other books are not included. The email is not sent automatically. Thank you for helping. We do not send individual replies to these reports.";
 "NovelDownloader_DiagnosticMail_Subject" = "NovelSpeaker: Novel update error diagnostic report";
 "NovelDownloader_DiagnosticMail_Body" = "This email contains attached diagnostic information about an error that occurred while updating a novel.\nThe developer does not reply to these emails.";
 "NovelDownloader_DiagnosticMail_NovelURL" = "Novel URL: ";

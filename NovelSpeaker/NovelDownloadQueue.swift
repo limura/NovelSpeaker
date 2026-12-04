@@ -7,6 +7,8 @@
 //
 
 import UIKit
+import Darwin
+import MachO
 import RealmSwift
 import CryptoKit
 import UserNotifications
@@ -278,6 +280,318 @@ enum NovelDownloadThrottlePolicy {
     }
 }
 
+/// Allow-listed observations only. No URLs, chapter text, file paths or NSError userInfo.
+struct NovelDownloadDiagnosticEvent: Codable, Equatable {
+    let uptime: TimeInterval
+    let at: Date
+    let kind: String
+    let numbers: [String: Int]
+    let chapters: [Int]?
+    let status: String?
+
+    init(_ kind: String, _ numbers: [String: Int] = [:], chapters: [Int]? = nil, status: String? = nil,
+         at: Date = Date(), uptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        self.uptime = uptime
+        self.at = at
+        self.kind = kind
+        self.numbers = numbers
+        self.chapters = chapters
+        self.status = status
+    }
+}
+
+/// Tiny, device-only history of successful append commits. The lookup hash is used
+/// as a file name only; it never becomes part of the attachment or the saved record.
+final class NovelDownloadAppendHistory {
+    struct ChapterRun: Codable, Equatable {
+        let first: Int
+        let last: Int
+    }
+
+    struct SavedUpdate: Codable, Equatable {
+        let startedAt: Date
+        let appBuild: String
+        var lastCommittedAt: Date
+        var start: NovelDownloadDiagnosticEvent?
+        var end: NovelDownloadDiagnosticEvent?
+        var addedChapterCount = 0
+        var addedRanges: [ChapterRun] = []
+        var omittedRangeCount = 0
+        var recentCommits: [NovelDownloadDiagnosticEvent] = []
+        var recentReadBacks: [NovelDownloadDiagnosticEvent]?
+
+        mutating func add(_ chapters: [Int], at event: NovelDownloadDiagnosticEvent) {
+            lastCommittedAt = event.at
+            addedChapterCount += chapters.count
+            let sorted = (addedRanges + chapters.map { ChapterRun(first: $0, last: $0) }).sorted { $0.first < $1.first }
+            var merged: [ChapterRun] = []
+            for range in sorted {
+                if let tail = merged.last, range.first <= tail.last || (tail.last < Int.max && range.first == tail.last + 1) {
+                    merged[merged.count - 1] = ChapterRun(first: tail.first, last: max(tail.last, range.last))
+                } else {
+                    merged.append(range)
+                }
+            }
+            omittedRangeCount += max(0, merged.count - 128)
+            addedRanges = Array(merged.suffix(128))
+            recentCommits = Array((recentCommits + [event]).suffix(12))
+        }
+    }
+
+    static let shared = NovelDownloadAppendHistory(directory: FileManager.default.urls(for: .cachesDirectory,
+        in: .userDomainMask)[0].appendingPathComponent("NovelUpdateAppendDiagnostics-v1", isDirectory: true))
+    private let directory: URL
+    private let queue = DispatchQueue(label: "NovelDownloadAppendHistory", qos: .utility)
+    private let maxAge: TimeInterval = 30 * 24 * 60 * 60
+    private let maxFiles = 128
+
+    init(directory: URL) { self.directory = directory }
+
+    private func file(_ novelID: String) -> URL {
+        let name = SHA256.hash(data: Data(novelID.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent(name).appendingPathExtension("json")
+    }
+
+    func previous(novelID: String) -> SavedUpdate? {
+        let location = file(novelID)
+        return queue.sync {
+            guard let bytes = try? Data(contentsOf: location),
+                  let value = try? JSONDecoder().decode(SavedUpdate.self, from: bytes),
+                  Date().timeIntervalSince(value.lastCommittedAt) <= maxAge else { return nil }
+            return value
+        }
+    }
+
+    func save(novelID: String, value: SavedUpdate) {
+        let location = file(novelID)
+        queue.async {
+            let fm = FileManager.default
+            do {
+                if !fm.fileExists(atPath: self.directory.path) {
+                    try fm.createDirectory(at: self.directory, withIntermediateDirectories: true)
+                }
+                let isNew = !fm.fileExists(atPath: location.path)
+                try JSONEncoder().encode(value).write(to: location, options: .atomic)
+                if isNew {
+                    let recent = try fm.contentsOfDirectory(at: self.directory, includingPropertiesForKeys: [.contentModificationDateKey])
+                        .filter { $0.pathExtension == "json" }
+                        .compactMap { url in
+                            (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate.map { (url, $0) }
+                        }.sorted { $0.1 > $1.1 }
+                    for (index, entry) in recent.enumerated() where index >= self.maxFiles || Date().timeIntervalSince(entry.1) > self.maxAge {
+                        try? fm.removeItem(at: entry.0)
+                    }
+                }
+            } catch {
+                // A diagnostic file must never decide whether the novel update succeeds.
+            }
+        }
+    }
+}
+
+final class NovelDownloadDiagnosticTrace {
+    private static let receiveLock = NSLock()
+    private static let receiveHistoryStart = ProcessInfo.processInfo.systemUptime
+    private static var receives: [(String, NovelDownloadDiagnosticEvent)] = []
+    private static var discardedReceives = 0
+    private static let revisionSalt = Data(UUID().uuidString.utf8)
+
+    /// Per-process comparison token. Not a reusable fingerprint of any novel's text.
+    static func assetRevision(_ data: Data) -> Int {
+        var digest = SHA256()
+        digest.update(data: revisionSalt)
+        digest.update(data: data)
+        return digest.finalize().prefix(6).reduce(0) { ($0 << 8) | Int($1) }
+    }
+
+    private let lock = NSLock()
+    private let startedAt = ProcessInfo.processInfo.systemUptime
+    private var initial: NovelDownloadDiagnosticEvent?
+    private var events: [NovelDownloadDiagnosticEvent] = []
+    private var discarded = 0
+    private var eventCounts: [String: Int] = [:]
+    private var failureStack: [String]?
+    private let startedDate = Date()
+    private let history: NovelDownloadAppendHistory
+    private var previousUpdate: NovelDownloadAppendHistory.SavedUpdate?
+    private var savedCurrent: NovelDownloadAppendHistory.SavedUpdate?
+    private var lastCheckpointUptime: TimeInterval?
+    private var hasSelectedFirstSample = false
+    static let maxSampleBytes = 2 * 1024 * 1024
+
+    /// The first actual append is useful even when following a short novel.
+    /// After that sample boundary crossings, not each chapter in the same bulk.
+    func postCommitSampleStarts(added: [Int], writtenStarts: [Int]) -> Set<Int> {
+        guard !added.isEmpty, let firstWritten = writtenStarts.first else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+        let crossed = Set(added.lazy.filter(Self.isBoundaryChapter).map {
+            RealmStoryBulk.CalcBulkChapterNumber(chapterNumber: $0) + 1
+        })
+        var selected = Set(writtenStarts.filter { crossed.contains($0) }.prefix(2))
+        if !hasSelectedFirstSample {
+            hasSelectedFirstSample = true
+            if selected.isEmpty { selected.insert(firstWritten) }
+        }
+        return selected
+    }
+
+    static func isBoundaryChapter(_ chapter: Int) -> Bool {
+        guard chapter > 0 else { return false }
+        let count = RealmStoryBulk.bulkCount
+        return chapter % count == 0 || (chapter - 1) % count == 0
+    }
+
+    init(history: NovelDownloadAppendHistory = .shared) {
+        self.history = history
+        _ = Self.receiveHistoryStart
+    }
+
+    /// Read the last attempt with actual additions before the new attempt can replace it.
+    func loadPrevious(novelID: String) {
+        let previous = history.previous(novelID: novelID)
+        lock.lock()
+        previousUpdate = previous
+        lock.unlock()
+    }
+
+    func didCommit(novelID: String, added: [Int], pendingCount: Int,
+                   writtenAssetCount: Int = 0, readBack: () -> [NovelDownloadDiagnosticEvent] = { [] }) {
+        let committedAt = Date()
+        let committedUptime = ProcessInfo.processInfo.systemUptime
+        let reads = readBack()
+        let event = NovelDownloadDiagnosticEvent("flushCommitted",
+            ["pendingCount": pendingCount, "addedCount": added.count, "lastAdded": added.last ?? 0,
+             "readBackSampleCount": reads.count, "readBackNotSampledCount": max(0, writtenAssetCount - reads.count)],
+            chapters: Array(added.prefix(100)), at: committedAt, uptime: committedUptime)
+        add(event)
+        reads.forEach(add)
+        guard !added.isEmpty else { return }
+        lock.lock()
+        var saved = savedCurrent ?? .init(startedAt: startedDate,
+            appBuild: Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "",
+            lastCommittedAt: event.at, start: initial)
+        saved.add(added, at: event)
+        let prior = saved.recentReadBacks ?? []
+        saved.recentReadBacks = Array((prior + reads.map {
+            // A comparison token is valid for this process only.
+            .init("priorPostCommitReadBack", $0.numbers.filter { !["assetRevision", "expectedAssetRevision"].contains($0.key) },
+                  chapters: $0.chapters, status: $0.status, at: $0.at, uptime: $0.uptime)
+        }).suffix(12))
+        savedCurrent = saved
+        // Checkpoint the first commit and every bulk boundary immediately, otherwise
+        // no more than once per five seconds. The completion paths save the final state.
+        let atBoundary = added.contains { $0 % RealmStoryBulk.bulkCount == 0 }
+        if (lastCheckpointUptime.map { event.uptime - $0 >= 5 } ?? true) || atBoundary {
+            lastCheckpointUptime = event.uptime
+            history.save(novelID: novelID, value: saved)
+        }
+        lock.unlock()
+    }
+
+    func saveCheckpoint(novelID: String, ending: String? = nil) {
+        lock.lock()
+        if let ending = ending { savedCurrent?.end = .init("updateEnd", status: ending) }
+        if let saved = savedCurrent { history.save(novelID: novelID, value: saved) }
+        lock.unlock()
+    }
+
+    func add(_ event: NovelDownloadDiagnosticEvent) {
+        lock.lock()
+        defer { lock.unlock() }
+        eventCounts[event.kind, default: 0] += 1
+        if event.kind == "updateStart" { initial = event; return }
+        if events.count == 96 {
+            events.removeFirst(16)
+            discarded += 16
+        }
+        events.append(event)
+    }
+
+    func captureFailureStack() {
+        let stack = Self.backtrace()
+        lock.lock()
+        if failureStack == nil { failureStack = stack }
+        lock.unlock()
+    }
+
+    static func backtrace() -> [String] {
+        Thread.callStackReturnAddresses.dropFirst().prefix(48).map { address in
+            let pc = UInt(address.uint64Value)
+            var info = Dl_info()
+            guard let pointer = UnsafeRawPointer(bitPattern: pc),
+                  dladdr(pointer, &info) != 0, let base = info.dli_fbase, let name = info.dli_fname else {
+                return "pc=0x" + String(pc, radix: 16)
+            }
+            let image = String(cString: name).split(separator: "/").last.map(String.init) ?? "?"
+            let symbol = info.dli_sname.map { " " + String(cString: $0) } ?? ""
+            return "\(image)+0x\(String(pc &- UInt(bitPattern: base), radix: 16)) pc=0x\(String(pc, radix: 16))\(symbol)"
+        }
+    }
+
+    /// Main binary UUID allows an image offset to be matched against the archived dSYM.
+    static func executableUUID() -> String? {
+        guard let header = _dyld_get_image_header(0), header.pointee.magic == MH_MAGIC_64 else { return nil }
+        var position = UnsafeRawPointer(header).advanced(by: MemoryLayout<mach_header_64>.size)
+        var remaining = Int(header.pointee.sizeofcmds)
+        for _ in 0..<header.pointee.ncmds {
+            guard remaining >= MemoryLayout<load_command>.size else { return nil }
+            let command = position.load(as: load_command.self)
+            let size = Int(command.cmdsize)
+            guard size >= MemoryLayout<load_command>.size, size <= remaining else { return nil }
+            if command.cmd == LC_UUID, size >= MemoryLayout<uuid_command>.size {
+                return UUID(uuid: position.load(as: uuid_command.self).uuid).uuidString
+            }
+            position = position.advanced(by: size)
+            remaining -= size
+        }
+        return nil
+    }
+
+    // Captures recent receipts even before the user taps Update; scoped to this process.
+    // The internal work key is never encoded in the attachment.
+    static func recordSyncEvent(novelID: String, event: NovelDownloadDiagnosticEvent) {
+        _ = receiveHistoryStart
+        receiveLock.lock()
+        defer { receiveLock.unlock() }
+        if receives.count == 2048 {
+            receives.removeFirst(128)
+            discardedReceives += 128
+        }
+        receives.append((novelID, event))
+    }
+
+    struct Snapshot: Codable, Equatable {
+        let updateStartedAtUptime: TimeInterval?
+        let start: NovelDownloadDiagnosticEvent?
+        let events: [NovelDownloadDiagnosticEvent]
+        let discardedUpdateEvents: Int
+        let updateEventCounts: [String: Int]
+        let cloudEvents: [NovelDownloadDiagnosticEvent]
+        let cloudHistoryStartedAtUptime: TimeInterval
+        let earliestRetainedCloudEventUptime: TimeInterval?
+        let discardedGlobalCloudEvents: Int
+        let omittedOlderMatchingCloudEvents: Int
+        let failureBacktrace: [String]?
+        let previousUpdateWithAdditions: NovelDownloadAppendHistory.SavedUpdate?
+    }
+
+    static func snapshot(novelID: String, trace: NovelDownloadDiagnosticTrace?) -> Snapshot {
+        receiveLock.lock()
+        let matching = receives.compactMap { $0.0 == novelID ? $0.1 : nil }
+        let earliest = receives.first?.1.uptime
+        let globalDiscarded = discardedReceives
+        receiveLock.unlock()
+        trace?.lock.lock()
+        defer { trace?.lock.unlock() }
+        return Snapshot(updateStartedAtUptime: trace?.startedAt, start: trace?.initial, events: trace?.events ?? [],
+                        discardedUpdateEvents: trace?.discarded ?? 0, updateEventCounts: trace?.eventCounts ?? [:], cloudEvents: Array(matching.suffix(64)),
+                        cloudHistoryStartedAtUptime: receiveHistoryStart, earliestRetainedCloudEventUptime: earliest,
+                        discardedGlobalCloudEvents: globalDiscarded, omittedOlderMatchingCloudEvents: max(0, matching.count - 64),
+                        failureBacktrace: trace?.failureStack, previousUpdateWithAdditions: trace?.previousUpdate)
+    }
+}
+
 /// 更新を止めた瞬間の診断。添付用の項目を限定し、本文・URL・エラーの生文字列は持たない。
 struct NovelDownloadWriteDiagnostic: Codable, Equatable {
     static let actionType = "mailNovelDownloadWriteDiagnostic"
@@ -293,9 +607,34 @@ struct NovelDownloadWriteDiagnostic: Codable, Equatable {
     let chapter: Int?
     let firstChapterOfBulk: Int?
     let errorCode: Int?
+    let backtrace: [String]?
+    let evidence: NovelDownloadDiagnosticTrace.Snapshot?
+    let system: [String: String]?
 
-    init(error: Error, occurredAt: Date = Date()) {
-        formatVersion = 1
+    init(error: Error, occurredAt: Date = Date(), novelID: String? = nil, trace: NovelDownloadDiagnosticTrace? = nil) {
+        formatVersion = 2
+        backtrace = NovelDownloadDiagnosticTrace.backtrace()
+        evidence = novelID.map { NovelDownloadDiagnosticTrace.snapshot(novelID: $0, trace: trace) }
+        let process = ProcessInfo.processInfo
+        var machine = utsname()
+        uname(&machine)
+        let model = withUnsafeBytes(of: &machine.machine) {
+            String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        var safeSystem = ["hardwareModel": model, "uptime": String(process.systemUptime),
+                          "physicalMemoryBytes": String(process.physicalMemory),
+                          "thermalState": String(process.thermalState.rawValue),
+                          "mainThread": String(Thread.isMainThread),
+                          "calendarTimeZoneOffsetSeconds": String(TimeZone.current.secondsFromGMT(for: occurredAt)),
+                          "bulkCapacity": String(RealmStoryBulk.bulkCount)]
+        if let size = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory())[.systemFreeSize] as? NSNumber {
+            safeSystem["freeDiskBytes"] = size.stringValue
+        }
+        #if !os(watchOS)
+        safeSystem["lowPowerMode"] = String(process.isLowPowerModeEnabled)
+        #endif
+        safeSystem["executableUUID"] = NovelDownloadDiagnosticTrace.executableUUID()
+        system = safeSystem
         self.occurredAt = occurredAt
         appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         appBuild = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
@@ -378,7 +717,7 @@ struct NovelDownloadWriteDiagnostic: Codable, Equatable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         guard let diagnostic = try? decoder.decode(Self.self, from: Data(json.utf8)),
-              diagnostic.formatVersion == 1 else { return nil }
+              (1...2).contains(diagnostic.formatVersion) else { return nil }
         return diagnostic
     }
 }
@@ -389,27 +728,64 @@ class StoryBulkWritePool {
     let novelID:String
     var storyArray:[Story] = []
     
-    public init(novelID:String) {
+    let diagnosticTrace: NovelDownloadDiagnosticTrace
+
+    init(novelID:String, diagnosticTrace: NovelDownloadDiagnosticTrace = NovelDownloadDiagnosticTrace()) {
         self.novelID = novelID
+        self.diagnosticTrace = diagnosticTrace
     }
     
     public func Flush() throws {
         lock.lock()
         defer { lock.unlock() }
         guard !storyArray.isEmpty else { return }
-        let realm = try RealmUtil.GetRealm()
-        try RealmUtil.writeChecked(realm: realm) {
-            guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else {
-                throw RealmStoryBulk.DownloadWriteError.novelMissing
-            }
-            let added = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: novelID, stories: storyArray)
-            if let lastStory = added.last {
-                if lastStory.chapterNumber > (novel.lastChapterNumber ?? 0) {
-                    novel.m_lastChapterStoryID = lastStory.storyID
+        let pending = storyArray.map(\.chapterNumber)
+        diagnosticTrace.add(.init("flushStart", ["count": pending.count], chapters: Array(pending.prefix(100))))
+        do {
+            let realm = try RealmUtil.GetRealm()
+            diagnosticTrace.add(.init("realmOpened"))
+            var addedChapters: [Int] = []
+            var writtenAssets: [RealmStoryBulk.DownloadAssetWrite] = []
+            try RealmUtil.writeChecked(realm: realm) {
+                guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else {
+                    throw RealmStoryBulk.DownloadWriteError.novelMissing
                 }
-                novel.lastDownloadDate = max(novel.lastDownloadDate, lastStory.downloadDate)
-                novel.AppendDownloadDate(realm: realm, dateArray: added.map { $0.downloadDate })
+                diagnosticTrace.add(.init("novelAtWrite", ["recordedLastChapter": novel.lastChapterNumber ?? 0]))
+                let added = try RealmStoryBulk.appendDownloadedStories(realm: realm, novelID: novelID,
+                    stories: storyArray, observe: { event in
+                        self.diagnosticTrace.add(event)
+                        if ["missingPredecessor", "bulkReadFailed", "assetWriteFailed"].contains(event.kind) {
+                            self.diagnosticTrace.captureFailureStack()
+                        }
+                    }, noteWrite: { writtenAssets.append($0) })
+                if let lastStory = added.last {
+                    if lastStory.chapterNumber > (novel.lastChapterNumber ?? 0) {
+                        novel.m_lastChapterStoryID = lastStory.storyID
+                    }
+                    novel.lastDownloadDate = max(novel.lastDownloadDate, lastStory.downloadDate)
+                    novel.AppendDownloadDate(realm: realm, dateArray: added.map { $0.downloadDate })
+                }
+                addedChapters = added.map(\.chapterNumber)
+                self.diagnosticTrace.add(.init("realmTransactionPrepared", ["added": added.count]))
             }
+            let sampleStarts = diagnosticTrace.postCommitSampleStarts(added: addedChapters, writtenStarts: writtenAssets.map(\.first))
+            diagnosticTrace.didCommit(novelID: novelID, added: addedChapters, pendingCount: pending.count,
+                                      writtenAssetCount: writtenAssets.count) {
+                writtenAssets.filter { sampleStarts.contains($0.first) }
+                    .map { $0.readBack(realm: realm, novelID: self.novelID) }
+            }
+        } catch {
+            let failure = error as NSError
+            let family: String
+            switch failure.domain {
+            case NSCocoaErrorDomain: family = "cocoa"
+            case NSPOSIXErrorDomain: family = "posix"
+            case "io.realm", "io.realm.object-server": family = "realm"
+            default: family = "other"
+            }
+            diagnosticTrace.add(.init("flushFailed", ["code": failure.code], status: family))
+            diagnosticTrace.captureFailureStack()
+            throw error
         }
         storyArray.removeAll()
     }
@@ -421,9 +797,14 @@ class StoryBulkWritePool {
         lock.unlock()
         let chapterNumber = story.chapterNumber
         let maxLength = RealmStoryBulk.bulkCount - ((chapterNumber - 1) % RealmStoryBulk.bulkCount)
-        if NovelDownloadQueue.shared.currentDownloadingNovelCount <= 1 || storyArrayCount >= maxLength || RealmStoryBulk.StoryIDToNovelID(storyID: StorySpeaker.shared.storyID) == novelID {
-            try Flush()
-        }
+        let downloaders = NovelDownloadQueue.shared.currentDownloadingNovelCount
+        let single = downloaders <= 1
+        let atThreshold = storyArrayCount >= maxLength
+        let readingThisNovel = !single && !atThreshold && RealmStoryBulk.StoryIDToNovelID(storyID: StorySpeaker.shared.storyID) == novelID
+        diagnosticTrace.add(.init("buffered", ["chapter": chapterNumber, "count": storyArrayCount,
+            "limit": maxLength, "activeDownloads": downloaders],
+            status: single ? "singleDownload" : atThreshold ? "threshold" : readingThisNovel ? "currentReadingNovel" : "waiting"))
+        if single || atThreshold || readingThisNovel { try Flush() }
     }
 }
 
@@ -447,15 +828,15 @@ class NovelDownloader : NSObject {
         defer { writePoolLock.unlock() }
         for (novelID, pool) in writePool {
             do { try pool.Flush() }
-            catch { reportWriteFailure(error, novelID: novelID) }
+            catch { reportWriteFailure(error, novelID: novelID, trace: pool.diagnosticTrace) }
         }
         writePool.removeAll()
     }
     static let writePoolLock = NSLock()
-    static func addWritePool(novelID:String, story:Story) throws {
+    static func addWritePool(novelID:String, story:Story, trace: NovelDownloadDiagnosticTrace) throws {
         writePoolLock.lock()
         defer { writePoolLock.unlock() }
-        let pool = writePool[novelID] ?? StoryBulkWritePool(novelID: novelID)
+        let pool = writePool[novelID] ?? StoryBulkWritePool(novelID: novelID, diagnosticTrace: trace)
         do {
             try pool.AddStory(story: story)
             writePool[novelID] = pool
@@ -477,21 +858,25 @@ class NovelDownloader : NSObject {
     }
 
     @discardableResult
-    static func reportWriteFailure(_ error: Error, novelID: String) -> String {
+    static func reportWriteFailure(_ error: Error, novelID: String, trace: NovelDownloadDiagnosticTrace? = nil) -> String {
         let message = NSLocalizedString("NovelDownloader_ChapterWriteStopped", comment: "小説の本文を安全に保存できなかったため、更新を中止しました。")
         BehaviorLogger.AddLogSimple(description: "\(message) (novelID: \(novelID), error: \(error))")
-        let diagnostic = NovelDownloadWriteDiagnostic(error: error)
+        trace?.saveCheckpoint(novelID: novelID, ending: "writeFailed")
+        let diagnostic = NovelDownloadWriteDiagnostic(error: error, novelID: novelID, trace: trace)
         let key = diagnostic.localDedupeKey(novelID: novelID)
         AppInformationLogger.AddLogWithStruct(message: message,
             appendix: ["novelID": AnyCodable(novelID), "reason": AnyCodable(String(describing: error))],
-            isForDebug: false, dedupeKey: key, actions: diagnostic.logAction(novelID: novelID).map { [$0] })
+            isForDebug: false, dedupeKey: key, actions: diagnostic.logAction(novelID: novelID).map { [$0] }, replaceActionsOnDeduplication: true)
         return message
     }
 
-    static func startDownload(novelID:String, fetcher:StoryFetcher, currentState:StoryState? = nil, chapterNumber:Int = 0, downloadCount:Int = 0, successAction:@escaping ((_ novelID:String, _ downloadCount:Int)->Void), failedAction:@escaping ((_ novelID: String, _ downloadCount:Int, _ errorDescription:String)->Void)) {
+    static func startDownload(novelID:String, fetcher:StoryFetcher, currentState:StoryState? = nil, chapterNumber:Int = 0, downloadCount:Int = 0, trace: NovelDownloadDiagnosticTrace = NovelDownloadDiagnosticTrace(), successAction:@escaping ((_ novelID:String, _ downloadCount:Int)->Void), failedAction:@escaping ((_ novelID: String, _ downloadCount:Int, _ errorDescription:String)->Void)) {
         BehaviorLogger.AddLogSimple(description: "startDownload: \(novelID), chapter: \(chapterNumber)")
+        if downloadCount == 0 {
+            trace.loadPrevious(novelID: novelID)
+        }
         func failWrite(_ error: Error) {
-            failedAction(novelID, 0, reportWriteFailure(error, novelID: novelID))
+            failedAction(novelID, 0, reportWriteFailure(error, novelID: novelID, trace: trace))
         }
         func flushBeforeCompletion() -> Bool {
             guard let error = flushWritePool(novelID: novelID) else { return true }
@@ -506,6 +891,7 @@ class NovelDownloader : NSObject {
                     NovelSpeakerUtility.CheckAndRecoverStoryCountWith(realm: realm, novelID: novelID)
                 }
             }
+            trace.saveCheckpoint(novelID: novelID, ending: reconcile ? "finished" : "stopped")
             successAction(novelID, count)
         }
         if isDownloadStop {
@@ -520,13 +906,17 @@ class NovelDownloader : NSObject {
             guard flushBeforeCompletion() else { return }
             let msg = NSLocalizedString("NovelDownloader_InvalidNovelID", comment: "小説のダウンロードに失敗しました。") + "\n(novelID: \(novelID), hint: \(hint))"
             BehaviorLogger.AddLogSimple(description: msg)
+            trace.saveCheckpoint(novelID: novelID, ending: "novelLookupFailed")
             failedAction(novelID, 0, msg)
         }
         var lastChapter: Story?
         if chapterNumber == 0 {
             let resume = RealmUtil.RealmBlock { realm -> (Bool, Story?, Int?) in
-                guard RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) != nil else { return (false, nil, nil) }
-                let status = RealmStoryBulk.AnalyzeStorySequenceFor(realm: realm, novelID: novelID)
+                guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) else { return (false, nil, nil) }
+                let status = RealmStoryBulk.AnalyzeStorySequenceFor(realm: realm, novelID: novelID, observe: trace.add)
+                trace.add(.init("updateStart", ["continuousLast": status.continuousLastStory?.chapterNumber ?? 0,
+                    "lastInScannedBulks": status.lastChapterNumber, "scannedStoryCount": status.count,
+                    "recordedLastChapter": novel.lastChapterNumber ?? 0, "unreadableBulkFirst": status.unreadableBulkFirstChapter ?? 0]))
                 return (true, status.continuousLastStory, status.unreadableBulkFirstChapter)
             }
             guard resume.0 else {
@@ -534,6 +924,7 @@ class NovelDownloader : NSObject {
                 return
             }
             if let firstChapter = resume.2 {
+                trace.captureFailureStack()
                 failWrite(RealmStoryBulk.DownloadWriteError.unreadableBulk(firstChapter: firstChapter))
                 return
             }
@@ -587,10 +978,21 @@ class NovelDownloader : NSObject {
                     updatedState = StoryFetcher.CreateFirstStoryStateWithoutCheckLoadSiteInfoWith(siteInfoArray: updatedState.siteInfoArray, url: nextUrl, cookieString: updatedState.cookieString, previousContent: nil)
                 }
             }
+            if nextChapter != chapterNumber {
+                trace.add(.init("skipStoredRange", ["from": chapterNumber, "through": nextChapter]))
+            }
             chapterNumber = nextChapter
             state = updatedState
         }
         fetcher.novelIDForImportSetting = novelID
+        let fetchStarted = ProcessInfo.processInfo.systemUptime
+        let requestedURL = state.firstPageLink ?? state.nextUrl ?? state.url
+        trace.add(.init("fetchStart", ["chapter": chapterNumber, "steps": downloadCount]))
+        var lookupStatus: String?
+        func isStored(_ realm: Realm) -> Bool {
+            RealmStoryBulk.SearchStoryWith(realm: realm, novelID: novelID, chapterNumber: chapterNumber,
+                onLookup: { lookupStatus = $0 }) != nil
+        }
         fetcher.FetchNext(currentState: state, successAction: { (state) in
             if isDownloadStop {
                 finish(0, reconcile: false)
@@ -622,13 +1024,22 @@ class NovelDownloader : NSObject {
                 var nextChapterNumber = chapterNumber
                 // まだ保存されていない章であれば追加するために writePool に入れておきます。
                 // 既に同じ chapterNumber の Story が存在する場合は追加せず読み飛ばします。
+                let fetchInfo = ["chapter": chapterNumber,
+                    "elapsedMs": Int((ProcessInfo.processInfo.systemUptime - fetchStarted) * 1000),
+                    "hasNext": state.IsNextAlive ? 1 : 0, "fallbackSiteInfo": state.isDecodedByFallbackSiteInfo ? 1 : 0,
+                    "headless": state.isNeedHeadless ? 1 : 0, "hasFirstPageLink": state.firstPageLink == nil ? 0 : 1,
+                    "responseURLChanged": requestedURL == state.url ? 0 : 1,
+                    "nextPointsToSamePage": state.nextUrl == state.url ? 1 : 0]
+                trace.add(.init("fetchReturned", fetchInfo,
+                    status: state.content.map { $0.isEmpty ? "emptyBody" : "bodyFound" } ?? "noBody"))
                 if let content = state.content {
                     //print("NDMCT: FetchNext chapter=\(chapterNumber) hasContent=\(content.count) exists=\(RealmStoryBulk.SearchStoryWith(realm: realm, novelID: novelID, chapterNumber: chapterNumber) != nil)")
                     if content.count <= 0 {
                         // 登録できそうな章ではあったけれど内容が無い場合は登録しません。
                         // その場合は nextChapterNumber が増えることもありません。
-                    } else if RealmStoryBulk.SearchStoryWith(realm: realm, novelID: novelID, chapterNumber: chapterNumber) != nil {
+                    } else if isStored(realm) {
                         // 既に存在する章だったようなので読み飛ばします
+                        trace.add(.init("alreadyStored", ["chapter": chapterNumber], status: lookupStatus))
                         print("story \(chapterNumber) not add queue (already exists story)")
                         nextChapterNumber += 1
                     } else {
@@ -642,7 +1053,8 @@ class NovelDownloader : NSObject {
                         story.url = state.url.absoluteString
                         story.downloadDate = queuedDate
                         // storyの書き込み自体は writePool に突っ込んで後でやってもらうことにします。
-                        do { try addWritePool(novelID: novelID, story: story) }
+                        trace.add(.init("notAlreadyStored", ["chapter": chapterNumber], status: lookupStatus))
+                        do { try addWritePool(novelID: novelID, story: story, trace: trace) }
                         catch { failWrite(error); return }
                         nextChapterNumber += 1
                     }
@@ -674,11 +1086,14 @@ class NovelDownloader : NSObject {
                 }
                 let queueDelayTime = NovelDownloadQueue.shared.currentQueueDelayTime
                 delayQueue(queuedDate: dummyDate, delayTime: queueDelayTime, block: {
-                    startDownload(novelID: novelID, fetcher: fetcher, currentState: state.CreateNextState(), chapterNumber: nextChapterNumber, downloadCount: downloadCount + 1, successAction: successAction, failedAction: failedAction)
+                    startDownload(novelID: novelID, fetcher: fetcher, currentState: state.CreateNextState(), chapterNumber: nextChapterNumber, downloadCount: downloadCount + 1, trace: trace, successAction: successAction, failedAction: failedAction)
                 })
             }
         }) { (url, errorString) in
+            trace.add(.init("fetchFailed", ["chapter": chapterNumber,
+                "elapsedMs": Int((ProcessInfo.processInfo.systemUptime - fetchStarted) * 1000)]))
             guard flushBeforeCompletion() else { return }
+            trace.saveCheckpoint(novelID: novelID, ending: "fetchFailed")
             let msg = NSLocalizedString("NovelDownloader_htmlStoryIsNil", comment: "小説のダウンロードに失敗しました。") + "(novelID: \"\(novelID)\", url: \(url.absoluteString), errString: \(errorString))"
             BehaviorLogger.AddLogSimple(description: msg)
             failedAction(novelID, 0, msg)

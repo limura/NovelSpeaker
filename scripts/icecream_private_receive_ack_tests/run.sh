@@ -11,7 +11,7 @@ sdkparts=()
 for f in PrivateDatabaseManager SyncEngine DatabaseManagerProtocol ErrorHandler PublicDatabaseManager Notification+Name; do
   sdkparts+=("$classes/$f.swift")
 done
-for test in replay checkpoints cold-start; do
+for test in replay checkpoints cold-start transport; do
   cp "$tests/$test.swift" "$work/main.swift"
   if ! xcrun swiftc "${common[@]}" "$work/Syncable.swift" "${sdkparts[@]}" "$work/main.swift" -o "$work/run" > "$work/build.log" 2>&1; then
     cat "$work/build.log" >&2; exit 1

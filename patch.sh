@@ -27,5 +27,6 @@ apply_once() {
 ruby scripts/patch_icecream_worker_startup.rb
 ruby scripts/patch_icecream_storybulk_delete.rb
 ruby scripts/patch_icecream_private_receive_ack.rb
+ruby scripts/patch_icecream_storybulk_transport_diagnostics.rb
 apply_once Pods/IceCream/IceCream/Classes/CKRecordConvertible.swift IceCream_CKRecordConvertible.swift.patch
 #(cd Pods/RATreeView/RATreeView/RATreeView/Private\ Files; patch RATreeView+Enums.m ../../../../../RATreeView_RATreeView+Enums.m.patch)

@@ -495,7 +495,7 @@ final class MemoryTraceLogger {
         let realmConfiguration = RealmUtil.GetCloudRealmConfiguration()
         return SyncEngine(objects: [
             SyncObject(realmConfiguration: realmConfiguration, type: RealmCloudVersionChecker.self),
-            SyncObject(realmConfiguration: realmConfiguration, type: RealmStoryBulk.self),
+            StoryBulkDiagnosticSyncObject(configuration: realmConfiguration),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmNovel.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechModSetting.self),
             SyncObject(realmConfiguration: realmConfiguration, type: RealmSpeechWaitConfig.self),
@@ -1381,14 +1381,16 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         return CreateUniqueBulkID(novelID: StoryIDToNovelID(storyID: storyID), chapterNumber: StoryIDToChapterNumber(storyID: storyID))
     }
     
-    static func StoryZipedAssetToStoryArray(zipedData:Data) -> [Story]? {
+    static func StoryZipedAssetToStoryArray(zipedData:Data, onFailure: ((String) -> Void)? = nil) -> [Story]? {
         guard let data = NiftyUtility.decompress(data: zipedData) else {
+            onFailure?("decompressionFailed")
             MemoryTraceLogger.Add("StoryZipedAssetToStoryArray decompress_failed zipBytes=\(zipedData.count)")
             print("LoadStoryArray dataInflate() failed.")
             return nil
         }
         MemoryTraceLogger.Add("StoryZipedAssetToStoryArray decode_begin zipBytes=\(zipedData.count) rawBytes=\(data.count)")
         guard let storyDict = try? JSONDecoder().decode([Story].self, from: data) else {
+            onFailure?("decodeFailed")
             MemoryTraceLogger.Add("StoryZipedAssetToStoryArray decode_failed zipBytes=\(zipedData.count) rawBytes=\(data.count)")
             print("LoadStoryArray JSONDecoder.decode failed.")
             return nil
@@ -1397,16 +1399,17 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         return storyDict
     }
     
-    static func StoryCreamAssetToStoryArray(asset:CreamAsset) -> [Story]? {
+    static func StoryCreamAssetToStoryArray(asset:CreamAsset, onFailure: ((String) -> Void)? = nil) -> [Story]? {
         guard let zipedData = asset.storedData() else {
+            onFailure?("fileReadFailed")
             MemoryTraceLogger.Add("StoryCreamAssetToStoryArray storedData_nil file=\(asset.filePath.lastPathComponent)")
             print("LoadStoryArray storedData() return nil. filePath: \(asset.filePath.absoluteString)")
             return nil
         }
-        return StoryZipedAssetToStoryArray(zipedData: zipedData)
+        return StoryZipedAssetToStoryArray(zipedData: zipedData, onFailure: onFailure)
     }
     
-    func LoadStoryArray() -> [Story]? {
+    func LoadStoryArray(onFailure: ((String) -> Void)? = nil) -> [Story]? {
         if RealmStoryBulk.isLoadStoryArrayCacheEnabled,
            let cachedBulkID = RealmStoryBulk.bulkStoryArrayCacheID,
            cachedBulkID == self.id,
@@ -1415,12 +1418,13 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
             return cachedStoryArray
         }
         guard let asset = self.storyListAsset else {
+            onFailure?("assetMissing")
             MemoryTraceLogger.Add("LoadStoryArray asset_nil bulkID=\(self.id) novelID=\(self.novelID) bulkChapter=\(self.chapterNumber)")
             print("LoadStoryArray storyListAsset is nil")
             return nil
         }
         MemoryTraceLogger.Add("LoadStoryArray begin bulkID=\(self.id) novelID=\(self.novelID) bulkChapter=\(self.chapterNumber)")
-        guard let storyArray = RealmStoryBulk.StoryCreamAssetToStoryArray(asset: asset) else {
+        guard let storyArray = RealmStoryBulk.StoryCreamAssetToStoryArray(asset: asset, onFailure: onFailure) else {
             MemoryTraceLogger.Add("LoadStoryArray decode_failed bulkID=\(self.id) novelID=\(self.novelID) bulkChapter=\(self.chapterNumber)")
             return nil
         }
@@ -1443,7 +1447,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         self.storyListAsset = CreamAsset.create(object: self, propName: "", data: data)
     }
     @discardableResult
-    func OverrideStoryListAsset(storyArray:[Story]) -> Bool {
+    func OverrideStoryListAsset(storyArray:[Story], onSavedBytes: ((Data) -> Void)? = nil) -> Bool {
         guard let data = try? JSONEncoder().encode(storyArray),
               let zipedData = NiftyUtility.compress(data: data),
               let asset = CreamAsset.create(object: self, propName: "", data: zipedData) else {
@@ -1451,6 +1455,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
             return false
         }
         self.storyListAsset = asset
+        onSavedBytes?(zipedData)
         return true
     }
 
@@ -1461,26 +1466,138 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         case novelMissing
     }
 
+    struct DownloadAssetWrite {
+        let first: Int
+        let savedBytes: Data
+        let chapters: [Int]
+
+        /// Observe the actual file after Realm committed. Identical bytes already
+        /// prove which chapters are present, without decompressing the bulk twice.
+        func readBack(realm: Realm, novelID: String) -> NovelDownloadDiagnosticEvent {
+            let limit = NovelDownloadDiagnosticTrace.maxSampleBytes
+            var numbers = ["first": first, "expectedCount": chapters.count, "expectedCompressedBytes": savedBytes.count]
+            guard savedBytes.count <= limit else {
+                return .init("postCommitReadBack", numbers, status: "sizeLimit")
+            }
+            guard let bulk = RealmStoryBulk.SearchStoryBulkWith(realm: realm, novelID: novelID, chapterNumber: first) else {
+                return .init("postCommitReadBack", numbers, status: "noRecord")
+            }
+            guard let asset = bulk.storyListAsset else {
+                return .init("postCommitReadBack", numbers, status: "assetMissing")
+            }
+            do {
+                let file = try FileHandle(forReadingFrom: asset.filePath)
+                defer { try? file.close() }
+                let fileLength = try file.seekToEnd()
+                guard fileLength <= UInt64(limit) else {
+                    numbers["observedBytesAtLeast"] = Int(clamping: fileLength)
+                    return .init("postCommitReadBack", numbers, status: "sizeLimit")
+                }
+                try file.seek(toOffset: 0)
+                var current = Data()
+                while current.count <= limit,
+                      let chunk = try file.read(upToCount: limit + 1 - current.count), !chunk.isEmpty {
+                    current.append(chunk)
+                }
+                guard current.count <= limit else {
+                    numbers["observedBytesAtLeast"] = current.count
+                    return .init("postCommitReadBack", numbers, status: "sizeLimit")
+                }
+                numbers["compressedBytes"] = current.count
+                numbers["assetRevision"] = NovelDownloadDiagnosticTrace.assetRevision(current)
+                if current == savedBytes {
+                    return .init("postCommitReadBack", numbers, chapters: Array(chapters.prefix(100)), status: "matchesWrite")
+                }
+                numbers["expectedAssetRevision"] = NovelDownloadDiagnosticTrace.assetRevision(savedBytes)
+                var failure: String?
+                guard let entries = RealmStoryBulk.StoryZipedAssetToStoryArray(zipedData: current, onFailure: { failure = $0 }) else {
+                    return .init("postCommitReadBack", numbers, status: failure ?? "decodeFailed")
+                }
+                let observed = entries.map(\.chapterNumber).sorted()
+                numbers["observedCount"] = observed.count
+                return .init("postCommitReadBack", numbers, chapters: Array(observed.prefix(100)), status: "bytesChanged")
+            } catch {
+                numbers["cocoaCode"] = (error as NSError).code
+                return .init("postCommitReadBack", numbers, status: "fileReadFailed")
+            }
+        }
+    }
+
     /// 既存の欠番は埋められるが、新しい欠番は作らない。全件を検証してから本文に触る。
-    static func appendDownloadedStories(realm: Realm, novelID: String, stories: [Story]) throws -> [Story] {
+    static func appendDownloadedStories(realm: Realm, novelID: String, stories: [Story],
+                                        observe: ((NovelDownloadDiagnosticEvent) -> Void)? = nil,
+                                        noteWrite: ((DownloadAssetWrite) -> Void)? = nil) throws -> [Story] {
         let groups = Dictionary(grouping: stories) { CalcBulkChapterNumber(chapterNumber: $0.chapterNumber) }
+        var boundaryReads = Set<Int>()
+        if observe != nil {
+            for story in stories where NovelDownloadDiagnosticTrace.isBoundaryChapter(story.chapterNumber) {
+                boundaryReads.insert(CalcBulkChapterNumber(chapterNumber: story.chapterNumber))
+                if story.chapterNumber > 1 {
+                    boundaryReads.insert(CalcBulkChapterNumber(chapterNumber: story.chapterNumber - 1))
+                }
+            }
+        }
         var loaded: [Int: [Int: Story]] = [:]
         func contents(base: Int) throws -> [Int: Story] {
             if let cached = loaded[base] { return cached }
             var result: [Int: Story] = [:]
             if let bulk = SearchStoryBulkWith(realm: realm, novelID: novelID, chapterNumber: base + 1) {
-                // 保存判断では読み上げ用のメモではなくアセット自体を読む。
-                guard let asset = bulk.storyListAsset,
-                      let entries = StoryCreamAssetToStoryArray(asset: asset) else {
+                // Inspect the actual asset, not the playback cache. Never attach paths/errors' strings.
+                var properties = ["first": base + 1]
+                guard let asset = bulk.storyListAsset else {
+                    observe?(.init("bulkReadFailed", properties, status: "assetMissing"))
+                    throw DownloadWriteError.unreadableBulk(firstChapter: base + 1)
+                }
+                let bytes: Data
+                do { bytes = try Data(contentsOf: asset.filePath) }
+                catch {
+                    if observe != nil {
+                        properties["cocoaCode"] = (error as NSError).code
+                        properties["fileExistsAfterRead"] = FileManager.default.fileExists(atPath: asset.filePath.path) ? 1 : 0
+                        if let underlying = (error as NSError).userInfo[NSUnderlyingErrorKey] as? NSError,
+                           underlying.domain == NSPOSIXErrorDomain {
+                            properties["posixCode"] = underlying.code
+                        }
+                        observe?(.init("bulkReadFailed", properties, status: "fileReadFailed"))
+                    }
+                    throw DownloadWriteError.unreadableBulk(firstChapter: base + 1)
+                }
+                properties["compressedBytes"] = bytes.count
+                var decodeFailure: String?
+                guard let entries = StoryZipedAssetToStoryArray(zipedData: bytes, onFailure: { decodeFailure = $0 }) else {
+                    observe?(.init("bulkReadFailed", properties, status: decodeFailure))
                     throw DownloadWriteError.unreadableBulk(firstChapter: base + 1)
                 }
                 for entry in entries { result[entry.chapterNumber] = entry }
+                if observe != nil {
+                    let chapters = result.keys.sorted()
+                    if boundaryReads.contains(base), bytes.count <= NovelDownloadDiagnosticTrace.maxSampleBytes {
+                        // Reuse the bytes required for the append. Avoid hashing
+                        // full bulks on every ordinary page.
+                        properties["assetRevision"] = NovelDownloadDiagnosticTrace.assetRevision(bytes)
+                    }
+                    properties["count"] = chapters.count
+                    properties["decodedCount"] = entries.count
+                    properties["firstPresent"] = chapters.first
+                    properties["lastPresent"] = chapters.last
+                    // mtime and inode correlate file replacement without exporting any paths or content.
+                    if let attrs = try? FileManager.default.attributesOfItem(atPath: asset.filePath.path) {
+                        properties["mtimeEpochMsAfterRead"] = (attrs[.modificationDate] as? Date).map { Int($0.timeIntervalSince1970 * 1000) }
+                        properties["inodeAfterRead"] = (attrs[.systemFileNumber] as? NSNumber)?.intValue
+                    }
+                    observe?(.init("bulkRead", properties, chapters: Array(chapters.prefix(100)), status: "readable"))
+                }
+            } else if observe != nil {
+                let existsAsDeleted = realm.object(ofType: RealmStoryBulk.self,
+                    forPrimaryKey: CreateUniqueID(novelID: novelID, chapterNumber: base))?.isDeleted == true
+                observe?(.init("bulkRead", ["first": base + 1], status: existsAsDeleted ? "markedDeleted" : "noRecord"))
             }
             loaded[base] = result
             return result
         }
         var writes: [(Int, [Int: Story])] = []
         var added: [Story] = []
+        var stagedChapters: Set<Int> = []
         for base in groups.keys.sorted() {
             guard let group = groups[base] else { continue }
             var entries = try contents(base: base)
@@ -1492,11 +1609,19 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
                     let previous = number - 1
                     let previousBase = CalcBulkChapterNumber(chapterNumber: previous)
                     let previousEntries = try previousBase == base ? entries : contents(base: previousBase)
-                    guard previousEntries[previous] != nil else {
+                    let present = previousEntries[previous] != nil
+                    observe?(.init("predecessorCheck", ["chapter": previous, "attempted": number, "first": previousBase + 1],
+                                   status: !present ? "missing" : stagedChapters.contains(previous) ? "stagedInThisWrite" : "readFromAsset"))
+                    guard present else {
+                        observe?(.init("missingPredecessor", ["chapter": previous, "attempted": number,
+                            "previousBulkFirst": previousBase + 1, "targetBulkFirst": base + 1,
+                            "previousPresentCount": previousEntries.count],
+                            chapters: Array(previousEntries.keys.sorted().prefix(100))))
                         throw DownloadWriteError.missingPredecessor(previous)
                     }
                 }
                 entries[number] = story
+                if observe != nil { stagedChapters.insert(number) }
                 added.append(story)
             }
             loaded[base] = entries
@@ -1509,7 +1634,11 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
                 bulk.novelID = novelID
                 bulk.chapterNumber = base
             }
-            guard bulk.OverrideStoryListAsset(storyArray: entries.values.sorted(by: { $0.chapterNumber < $1.chapterNumber })) else {
+            let ordered = entries.values.sorted { $0.chapterNumber < $1.chapterNumber }
+            guard bulk.OverrideStoryListAsset(storyArray: ordered, onSavedBytes: { bytes in
+                noteWrite?(.init(first: base + 1, savedBytes: bytes, chapters: ordered.map(\.chapterNumber)))
+            }) else {
+                observe?(.init("assetWriteFailed", ["first": base + 1, "count": entries.count]))
                 throw DownloadWriteError.assetWriteFailed(firstChapter: base + 1)
             }
             bulkStoryArrayCacheID = nil
@@ -2159,8 +2288,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         return (currentChapter, currentStoryURL)
     }
     
-    static func SearchStoryWith(realm:Realm, novelID:String, chapterNumber:Int) -> Story? {
+    static func SearchStoryWith(realm:Realm, novelID:String, chapterNumber:Int, onLookup: ((String) -> Void)? = nil) -> Story? {
         if let cachedStory = storyCache, cachedStory.novelID == novelID && cachedStory.chapterNumber == chapterNumber {
+            onLookup?("singleStoryCache")
             MemoryTraceLogger.Add("SearchStoryWith story_cache_hit novelID=\(novelID) chapter=\(chapterNumber)")
             return cachedStory
         }
@@ -2172,6 +2302,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
             MemoryTraceLogger.Add("SearchStoryWith hit novelID=\(novelID) chapter=\(chapterNumber) bulkID=\(bulk.id)")
             return story
         }
+        onLookup?("notInBulk")
         MemoryTraceLogger.Add("SearchStoryWith miss novelID=\(novelID) chapter=\(chapterNumber) bulkID=\(bulk.id)")
         return nil
     }
@@ -2183,7 +2314,7 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         return AnalyzeStorySequenceFor(realm: realm, novelID: novelID).continuousLastStory
     }
 
-    static func AnalyzeStorySequenceFor(realm:Realm, novelID:String) -> (count: Int, lastChapterNumber: Int, overallLastStory: Story?, continuousLastStory: Story?, unreadableBulkFirstChapter: Int?) {
+    static func AnalyzeStorySequenceFor(realm:Realm, novelID:String, observe: ((NovelDownloadDiagnosticEvent) -> Void)? = nil) -> (count: Int, lastChapterNumber: Int, overallLastStory: Story?, continuousLastStory: Story?, unreadableBulkFirstChapter: Int?) {
         guard let bulkList = SearchStoryBulkWith(realm: realm, novelID: novelID) else {
             return (0, -1, nil, nil, nil)
         }
@@ -2198,7 +2329,16 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
         for bulk in bulkList {
             var shouldStop = false
             autoreleasepool {
-                guard let storyArray = bulk.LoadStoryArray() else {
+                var failure: String?
+                guard let storyArray = bulk.LoadStoryArray(onFailure: { failure = $0 }) else {
+                    if observe != nil {
+                        var numbers = ["first": bulk.chapterNumber + 1]
+                        if let asset = bulk.storyListAsset {
+                            numbers["fileExistsAfterRead"] = FileManager.default.fileExists(atPath: asset.filePath.path) ? 1 : 0
+                            numbers["fileBytesAfterRead"] = (try? asset.filePath.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+                        }
+                        observe?(.init("scanReadFailed", numbers, status: failure))
+                    }
                     unreadableBulkFirstChapter = bulk.chapterNumber + 1
                     shouldStop = true
                     return
@@ -2210,6 +2350,9 @@ extension RealmCloudVersionChecker: CanWriteIsDeleted {
                 }
                 for story in storyArray {
                     if story.chapterNumber != (prevChapter ?? 0) + 1 {
+                        observe?(.init("scanGap", ["first": bulk.chapterNumber + 1, "expected": (prevChapter ?? 0) + 1,
+                            "observed": story.chapterNumber, "decodedCount": storyArray.count],
+                            chapters: Array(storyArray.prefix(100).map(\.chapterNumber))))
                         foundMissingChapter = true
                         shouldStop = true
                         break
@@ -2310,6 +2453,112 @@ extension RealmStoryBulk: CKRecordConvertible {
 extension RealmStoryBulk: CKRecordRecoverable {
 }
 extension RealmStoryBulk: CanWriteIsDeleted {
+}
+
+/// Observe the actual inbound operation, not Realm notifications (which can coalesce
+/// local edits and remote writes). IceCream still performs the original apply/delete.
+final class StoryBulkDiagnosticSyncObject: DurablePrivateSyncable {
+    private let base: SyncObject<RealmStoryBulk, Object, Object, Object>
+    private static let installTransportObserver: Void = {
+        IceCreamStoryBulkTransportDiagnostics.setObserver { event in
+            let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: event.recordID.recordName)
+            let first = RealmStoryBulk.StoryIDToChapterNumber(storyID: event.recordID.recordName) + 1
+            var info = ["first": first, "operation": event.operation]
+            info["ckCode"] = event.cloudKitCode
+            info["serverModifiedEpochMs"] = event.modifiedAt.map { Int($0.timeIntervalSince1970 * 1000) }
+            info["serverRevision"] = event.changeTag.map { NovelDownloadDiagnosticTrace.assetRevision(Data($0.utf8)) }
+            NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID,
+                event: .init("iceCreamTransport", info, status: event.phase))
+        }
+    }()
+    var pipeToEngine: (([CKRecord], [CKRecord.ID]) -> Void)?
+
+    init(configuration: Realm.Configuration) {
+        _ = Self.installTransportObserver
+        base = SyncObject(realmConfiguration: configuration, type: RealmStoryBulk.self)
+        base.pipeToEngine = { [weak self] records, deletes in
+            guard let send = self?.pipeToEngine else { return }
+            for record in records {
+                let (novelID, numbers) = Self.diagnosticMetadata(record)
+                NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: .init("cloudUploadQueued", numbers))
+            }
+            for id in deletes {
+                let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: id.recordName)
+                let first = RealmStoryBulk.StoryIDToChapterNumber(storyID: id.recordName) + 1
+                NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: .init("cloudDeleteQueued", ["first": first]))
+            }
+            send(records, deletes)
+        }
+    }
+
+    var recordType: String { base.recordType }
+    var zoneID: CKRecordZone.ID { base.zoneID }
+    var zoneChangesToken: CKServerChangeToken? {
+        get { base.zoneChangesToken }
+        set { base.zoneChangesToken = newValue }
+    }
+    var isCustomZoneCreated: Bool {
+        get { base.isCustomZoneCreated }
+        set { base.isCustomZoneCreated = newValue }
+    }
+    func registerLocalDatabase() { base.registerLocalDatabase() }
+    func cleanUp() { base.cleanUp() }
+    func resolvePendingRelationships() { base.resolvePendingRelationships() }
+    func pushLocalObjectsToCloudKit() { base.pushLocalObjectsToCloudKit() }
+
+    func add(record: CKRecord) {
+        do { try apply(record: record) } catch { print("IceCream story bulk apply failed: \(error)") }
+    }
+
+    func delete(recordID: CKRecord.ID) {
+        do { try applyDeletion(recordID: recordID) } catch { print("IceCream story bulk deletion failed: \(error)") }
+    }
+
+    private static func diagnosticMetadata(_ record: CKRecord) -> (String, [String: Int]) {
+        let baseChapter = (record["chapterNumber"] as? NSNumber)?.intValue
+            ?? RealmStoryBulk.StoryIDToChapterNumber(storyID: record.recordID.recordName)
+        let novelID = record["novelID"] as? String ?? RealmStoryBulk.StoryIDToNovelID(storyID: record.recordID.recordName)
+        var numbers = ["first": baseChapter + 1]
+        numbers["serverModifiedEpochMs"] = record.modificationDate.map { Int($0.timeIntervalSince1970 * 1000) }
+        numbers["serverCreatedEpochMs"] = record.creationDate.map { Int($0.timeIntervalSince1970 * 1000) }
+        numbers["serverRevision"] = record.recordChangeTag.map { NovelDownloadDiagnosticTrace.assetRevision(Data($0.utf8)) }
+        numbers["markedDeleted"] = (record["isDeleted"] as? NSNumber)?.intValue
+        if let url = (record["storyListAsset"] as? CKAsset)?.fileURL {
+            numbers["assetBytes"] = (try? url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize
+        }
+        numbers["assetFieldPresent"] = record["storyListAsset"] is CKAsset ? 1 : 0
+        return (novelID, numbers)
+    }
+
+    func apply(record: CKRecord) throws {
+        let (novelID, numbers) = Self.diagnosticMetadata(record)
+        try observeReceive(novelID: novelID, kind: "cloudReceive", numbers: numbers) {
+            try base.apply(record: record)
+        }
+    }
+
+    func applyDeletion(recordID: CKRecord.ID) throws {
+        let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: recordID.recordName)
+        let first = RealmStoryBulk.StoryIDToChapterNumber(storyID: recordID.recordName) + 1
+        try observeReceive(novelID: novelID, kind: "cloudDelete", numbers: ["first": first]) {
+            try base.applyDeletion(recordID: recordID)
+        }
+    }
+
+    private func observeReceive(novelID: String, kind: String, numbers: [String: Int], _ apply: () throws -> Void) throws {
+        let start = NovelDownloadDiagnosticEvent(kind, numbers, status: "started")
+        NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: start)
+        do {
+            try apply()
+            NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: .init(kind, numbers, status: "applied"))
+        } catch {
+            // CloudKit code alone is safe; descriptions and userInfo can contain record IDs.
+            var failure = numbers
+            if (error as NSError).domain == CKErrorDomain { failure["cloudErrorCode"] = (error as NSError).code }
+            NovelDownloadDiagnosticTrace.recordSyncEvent(novelID: novelID, event: .init(kind, failure, status: "failed"))
+            throw error
+        }
+    }
 }
 
 @objc enum NovelType: Int {

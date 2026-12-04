@@ -4,11 +4,13 @@ platform :ios, '15.0'
 require_relative 'scripts/patch_icecream_storybulk_delete'
 require_relative 'scripts/patch_icecream_worker_startup'
 require_relative 'scripts/patch_icecream_private_receive_ack'
+require_relative 'scripts/patch_icecream_storybulk_transport_diagnostics'
 
 post_install do |installer|
     NovelSpeakerIceCreamWorkerStartupPatch.install(installer)
     NovelSpeakerIceCreamStoryBulkDeletePatch.install(installer)
     NovelSpeakerIceCreamPrivateReceiveACK.install(installer)
+    NovelSpeakerIceCreamStoryBulkTransportDiagnostics.install(installer)
     installer.generated_projects.each do |project|
           project.targets.each do |target|
               target.build_configurations.each do |config|
