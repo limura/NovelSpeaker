@@ -208,6 +208,9 @@ final class VoicevoxCacheGenerator {
                 report(.terminal(title:NSLocalizedString("AfterAI_AudioNotStarted",value:"Audio pre-generation did not start",comment:""),detail:reason))
             }
         }
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else {
+            return reject(NSLocalizedString("AfterAI_AudioNotStarted",value:"Audio pre-generation did not start",comment:""))
+        }
         var initialDialogueRevision:ManualDialogueRevision?
         if let throughChapter {
             guard !isRunning else {

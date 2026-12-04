@@ -82,7 +82,7 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
     private var generation=UUID()
     init(store:AIConnectionStore,http:AIConnectionHTTP){self.store=store;self.http=http}
     func cancel(){generation=UUID();busyID=nil}
-    private func start(_ id:UUID)throws->UUID{guard busyID==nil else{throw AIConnectionError.busy};generation=UUID();busyID=id;return generation}
+    private func start(_ id:UUID)throws->UUID{try StorefrontFeaturePolicy.requireOptionalFeatures();guard busyID==nil else{throw AIConnectionError.busy};generation=UUID();busyID=id;return generation}
     private func check(_ ticket:UUID)throws{try Task.checkCancellation();guard ticket==generation else{throw CancellationError()}}
     private func request(_ id:UUID,path:String,body:[String:Any]?=nil)throws->URLRequest {
         let row=try store.record(id)
@@ -217,6 +217,7 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
         guard try store.record(id).analysisIdentity==identity else{throw AIAnalysisError.stale};return capacity
     }
     func complete(_ prompt:AIAnalysisPrompt)async throws->String {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let row=try store.record(id);guard row.analysisIdentity==identity else{throw AIAnalysisError.stale}
         let value:String
         var diagnosticID:String?
@@ -234,6 +235,7 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
             throw AIAnalysisFailureContext(underlying:context?.underlying ?? error,
                                            resetDate:context?.resetDate,diagnosticLogID:diagnosticID)
         }
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         guard try store.record(id).analysisIdentity==identity else{throw AIAnalysisError.stale};return value
     }
 }
@@ -298,6 +300,7 @@ enum AIPCCError: Error, LocalizedError, Equatable {
         return (logStore ?? AIResponseLogStore.shared).record(model:"apple-pcc",reason:"PCC-"+(safe["kind"] ?? "other"),response:"",connectionID:connectionID,details:safe,request:request)
     }
     static func complete(_ prompt:AIAnalysisPrompt,timeout:TimeInterval,connectionID:String?=nil) async throws -> String {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let requestID=UUID().uuidString
         return try await completeRecordingFailures(prompt,timeout:timeout,connectionID:connectionID,requestID:requestID) { value,submitted in
             #if canImport(FoundationModels) && compiler(>=6.4)
@@ -355,6 +358,7 @@ extension AIPCCConnection {
         return (mapped,fields)
     }
     private static func generate(_ prompt:AIAnalysisPrompt,requestID:String,onSubmit:@MainActor ()->Void) async throws -> String {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         try Task.checkCancellation()
         let start=ProcessInfo.processInfo.systemUptime
         func log(_ event:String,_ fields:[String:String]=[:]) {
@@ -388,11 +392,13 @@ extension AIPCCConnection {
         guard model.isAvailable else{throw AIPCCError.unavailable}
         guard !model.quotaUsage.isLimitReached else{throw AIPCCError.quota}
         let session=LanguageModelSession(model:model,instructions:prompt.system)
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         onSubmit()
         let response=try await session.respond(to:prompt.user,options:GenerationOptions(samplingMode:nil,maximumResponseTokens:prompt.outputBudget))
         // The caller records only failed/filtered replies after checking the
         // connection's current local consent. Do not emit successful content here.
         try Task.checkCancellation()
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let usage=response.usage
         log("success",["inputTokens":String(usage.input.totalTokenCount),"cachedTokens":String(usage.input.cachedTokenCount),"outputTokens":String(usage.output.totalTokenCount),"reasoningTokens":String(usage.output.reasoningTokenCount)])
         return response.content

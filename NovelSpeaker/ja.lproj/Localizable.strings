@@ -4392,6 +4392,7 @@ Version 2.6.3
 "AIBatch_Confirm" = "確定";
 "AIBatch_ApplyNotice" = "選択した新しい人物と、適用可能なセリフ候補を保存します。確定済みの割り当ては上書きしません。";
 "AIBatch_Busy" = "別の画面でこの作品の複数ページ推測を開いています。";
+"AIBatch_StorefrontUnavailable" = "このApp Storeの地域ではAI推測を利用できません。保存済みの結果は保持されます。";
 "AIBatch_Stopped" = "停止しました。保存済みの結果は保持されます。続ける場合は再開してください。";
 "AIBatch_KeepOpen" = "この画面を開いたままにしてください。バックグラウンドにすると推測を中断します。完了した結果は保存され、続きから再開できます。";
 "AIBatch_Stopping" = "現在のリクエストの停止を待っています…";

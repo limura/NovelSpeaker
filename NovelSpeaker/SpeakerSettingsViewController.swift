@@ -46,6 +46,10 @@ struct SpeakerSettingsSummary: Equatable {
         self.id=id;self.name=name;self.engine=engine;self.voice=voice;self.people=people
         searchKey=Self.fold(([name,engine,voice]+people).joined(separator:" "))
     }
+    static func restrictedSystemVoice(_ setting: RealmSpeakerSetting, allowsOptionalFeatures: Bool) -> AVSpeechSynthesisVoice? {
+        guard !allowsOptionalFeatures, IrodoriConfiguration.isBufferedEngine(setting.type) else { return nil }
+        return SystemVoiceSelection.voice(language: setting.locale) ?? SystemVoiceSelection.osFallback(language: setting.locale)
+    }
     static func fold(_ value: String) -> String { value.folding(options:[.caseInsensitive,.diacriticInsensitive,.widthInsensitive],locale:Locale(identifier:"ja_JP")) }
     func matches(_ terms: [String]) -> Bool { let key=searchKey; return terms.allSatisfy { key.contains($0) } }
     static func precedes(_ a: Self, _ b: Self, standardID: String) -> Bool {
@@ -169,6 +173,10 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             var next:[String:SpeakerSettingsSummary]=[:]
             for setting in realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false") {
                 let id=setting.name, identifier=setting.voiceIdentifier
+                if let fallback = SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: StorefrontFeaturePolicy.allowsOptionalFeatures) {
+                    next[id] = .init(id:id,name:setting.displayTitle,engine:SpeechEngineType.avSpeechSynthesizer.localizedName,voice:fallback.name,people:people[id] ?? [])
+                    continue
+                }
                 let engine=SpeechEngineType(typeString:setting.type)?.localizedName ?? setting.type
                 var voice=NSLocalizedString("IrodoriL10n_Not_set", value: "Not set", comment: "Irodori and AI interface")
                 switch setting.type {
@@ -306,6 +314,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         self.title = NSLocalizedString("SpeakerSettingsViewController_TitleText", comment: "話者設定")
         createSettingsTable()
         registNotificationCenter()
+        NotificationCenter.default.addObserver(self, selector: #selector(storefrontDidChange), name: StorefrontFeaturePolicy.changed, object: nil)
         registNotificationToken()
         RealmObserverHandler.shared.AddDelegate(delegate: self)
         speakerSearch.obscuresBackgroundDuringPresentation=false;speakerSearch.hidesNavigationBarDuringPresentation=false
@@ -314,7 +323,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         navigationItem.searchController=speakerSearch;navigationItem.hidesSearchBarWhenScrolling=false;definesPresentationContext=true
         if let id = initialSpeakerID { pendingExpansion = id; pendingAddedScroll = id }
         loadSpeakerMetadata()
-        if VoicevoxCore.isAvailableOnThisOS && !IrodoriConfiguration.isRegistrationUITesting {
+        if StorefrontFeaturePolicy.allowsOptionalFeatures && VoicevoxCore.isAvailableOnThisOS && !IrodoriConfiguration.isRegistrationUITesting {
             Task { [weak self] in
                 let paths=await Task.detached(priority:.utility) { VoicevoxCore.currentVoiceModelFilePaths() }.value
                 try? await VoicevoxCore.shared.reloadStyleCatalog(voiceModelFilePaths:paths)
@@ -345,6 +354,11 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             for id in expandedAIProfiles {refreshAIProfileRows(id)}
             tableView.endUpdates()
         }
+    }
+
+    @objc private func storefrontDidChange() {
+        form.rowBy(tag:"AIVoiceCandidateEntry")?.evaluateHidden()
+        refreshSpeakerSettingRows()
     }
 
     private func restoreSpeakerScrollOffset() {
@@ -398,6 +412,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
     /// 先行合成との間でキーが食い違って地の文が常に無音になる原因にもなる。
     @discardableResult
     private func resolveVoicevoxStyleLabel(targetID: String) -> String? {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return nil }
         let profileStart = ProcessInfo.processInfo.systemUptime
         defer { profileSettings("voicevoxLabel",since:profileStart) }
         let availableStyleIds = SpeakerSettingsViewController.availableVoicevoxStyleIds()
@@ -516,13 +531,15 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             guard let settings = RealmSpeakerSetting.GetAllObjectsWith(realm: realm) else { return }
             self.refreshingSettingRows = true
             defer { self.refreshingSettingRows = false }
-            func stringRow(_ tag: String, value: String, options: [String]? = nil) {
+            func stringRow(_ tag: String, value: String, options: [String]? = nil, readOnly: Bool = false) {
                 #if targetEnvironment(macCatalyst)
                 guard let row = self.form.rowBy(tag: tag) as? PushRow<String> else { return }
                 #else
                 guard let row = self.form.rowBy(tag: tag) as? AlertRow<String> else { return }
                 #endif
                 if let options { row.options = options }
+                row.disabled = Condition(booleanLiteral: readOnly)
+                row.evaluateDisabled()
                 if row.value != value { row.value = value; row.updateCell() }
             }
             let languages = Set(settingsSystemVoices().map(\.language))
@@ -535,11 +552,15 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
                         row.value = value; row.updateCell()
                     }
                 }
-                let language = IrodoriConfiguration.isBufferedEngine(setting.type) ? "ja-JP" : setting.locale
+                let fallback = SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: StorefrontFeaturePolicy.allowsOptionalFeatures)
+                let language = fallback?.language ?? (IrodoriConfiguration.isBufferedEngine(setting.type) ? "ja-JP" : setting.locale)
                 let engines = SpeechLanguageEngineCatalog.engines(language:language,systemLanguages:languages,voicevox:VoicevoxCore.isAvailableOnThisOS,irodori:IrodoriConfiguration.supported).compactMap { $0.typeString }
-                stringRow("LanguageAlertRow-" + id,value:language)
-                stringRow("EngineTypeAlertRow-" + id,value:setting.type,options:engines)
-                if setting.type == "AVSpeechSynthesizer" {
+                stringRow("LanguageAlertRow-" + id,value:language,readOnly:fallback != nil)
+                let engine = fallback == nil ? setting.type : "AVSpeechSynthesizer"
+                stringRow("EngineTypeAlertRow-" + id,value:engine,options:engines,readOnly:fallback != nil)
+                if let fallback {
+                    stringRow("VoiceIdentifierAlertRow-" + id,value:fallback.name,options:[fallback.name],readOnly:true)
+                } else {
                     let voices = self.settingsSystemVoices().filter { $0.language == setting.locale }
                     let name = SystemVoiceSelection.voice(preferredIdentifier:setting.voiceIdentifier,language:setting.locale)?.name ?? ""
                     stringRow("VoiceIdentifierAlertRow-" + id,value:name,options:voices.map(\.name))
@@ -819,7 +840,9 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         // 読み替え辞書の対象エンジン選択(そちらは localizedName を使っている)と
         // 同じ選択肢が別の文字で出ていた。
         let systemLanguages = Set(settingsSystemVoices().map { $0.language })
-        let initialLanguage = IrodoriConfiguration.isBufferedEngine(currentSetting.type) ? "ja-JP" : currentSetting.locale
+        let restrictedVoice = SpeakerSettingsSummary.restrictedSystemVoice(currentSetting, allowsOptionalFeatures: StorefrontFeaturePolicy.allowsOptionalFeatures)
+        let initialLanguage = restrictedVoice?.language ?? (IrodoriConfiguration.isBufferedEngine(currentSetting.type) ? "ja-JP" : currentSetting.locale)
+        engineTypeRow.disabled = Condition(booleanLiteral: restrictedVoice != nil)
         let engineTypeOptions = SpeechLanguageEngineCatalog.engines(language: initialLanguage, systemLanguages: systemLanguages,
             voicevox: VoicevoxCore.isAvailableOnThisOS, irodori: IrodoriConfiguration.supported).compactMap { $0.typeString }
         engineTypeRow.options = engineTypeOptions
@@ -842,7 +865,9 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             guard !self.refreshingSettingRows else { return }
             guard let type = row.value else { return }
             RealmUtil.RealmBlock { (realm) -> Void in
-                guard let setting = RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetID) else { return }
+                guard let setting = RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetID),
+                      StorefrontFeaturePolicy.allowsOptionalFeatures ||
+                      (type == "AVSpeechSynthesizer" && setting.type == "AVSpeechSynthesizer") else { return }
                 RealmUtil.WriteWith(realm: realm, withoutNotifying: [self.speakerSettingNotificationToken]) { (realm) in
                     let oldType = setting.type
                     setting.type = type
@@ -890,6 +915,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         languageRow.selectorTitle = NSLocalizedString("SpeakSettingsViewController_LanguageDialogTitle", comment: "言語を選択してください")
         let languageCodeArray = Array(systemLanguages.union(["ja-JP"])).sorted()
         languageRow.options = languageCodeArray
+        languageRow.disabled = Condition(booleanLiteral: restrictedVoice != nil)
         if languageCodeArray.contains(initialLanguage) {
             languageRow.value = initialLanguage
         }else if languageCodeArray.contains("ja-JP") {
@@ -903,6 +929,11 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         })
         languageRow.onChange({ (row) in
             guard !self.refreshingSettingRows else { return }
+            if !StorefrontFeaturePolicy.allowsOptionalFeatures,
+               RealmUtil.RealmBlock(block: { realm in
+                   RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetID)
+                       .map { IrodoriConfiguration.isBufferedEngine($0.type) } ?? false
+               }) { return }
             RealmUtil.RealmBlock { (realm) -> Void in
                 guard let locale = row.value else {
                     return
@@ -953,7 +984,11 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         voiceIdentifierRow.options = voiceNameArray
         let voice = SystemVoiceSelection.voice(preferredIdentifier: currentSetting.voiceIdentifier, language: currentSetting.locale)
         let voiceName = voice?.name ?? ""
-        if voiceNameArray.contains(voiceName) {
+        voiceIdentifierRow.disabled = Condition(booleanLiteral: restrictedVoice != nil)
+        if let restrictedVoice {
+            voiceIdentifierRow.options = [restrictedVoice.name]
+            voiceIdentifierRow.value = restrictedVoice.name
+        } else if voiceNameArray.contains(voiceName) {
             voiceIdentifierRow.value = voiceName
         }else{
             voiceIdentifierRow.value = voiceNameArray.first ?? ""
@@ -972,9 +1007,8 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
                 guard let voice = self.settingsSystemVoices().filter({$0.language == currentSetting.locale && $0.name == voiceName}).first else {
                     return
                 }
-                guard  let setting = RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetID) else {
-                    return
-                }
+                guard let setting = RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetID),
+                      setting.type == "AVSpeechSynthesizer" else { return }
                 RealmUtil.WriteWith(realm: realm, withoutNotifying: [self.speakerSettingNotificationToken]) { (realm) in
                     setting.voiceIdentifier = voice.identifier
                 }
@@ -991,7 +1025,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         // その区別は resolveVoicevoxStyleLabel に閉じ込めてある。
         voicevoxStyleRow.value = self.resolveVoicevoxStyleLabel(targetID: targetID) ?? ""
         voicevoxStyleRow.hidden = Condition.function(["TitleLabelRow-\(targetID)", "EngineTypeAlertRow-\(targetID)"], { (form) -> Bool in
-            if self.hideCache[targetID] ?? false { return true }
+            if !StorefrontFeaturePolicy.allowsOptionalFeatures || (self.hideCache[targetID] ?? false) { return true }
             return self.currentEngineType(targetID: targetID) != "VOICEVOX"
         })
         voicevoxStyleRow.cellUpdate({ (cell, _) in
@@ -999,7 +1033,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             cell.editingAccessoryType = cell.accessoryType
         })
         voicevoxStyleRow.onCellSelection({ [weak self] (_, row) in
-            guard let self = self else { return }
+            guard StorefrontFeaturePolicy.allowsOptionalFeatures, let self = self else { return }
             let nextViewController = VoicevoxStyleSelectViewController.instantiate(
                 currentStyleId: SpeakerSettingsViewController.currentVoicevoxStyleId(targetID: targetID),
                 onSelected: { styleId in
@@ -1018,10 +1052,10 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         let irodoriVoiceRow = LabelRow("IrodoriVoiceRow-\(targetID)") {
             $0.title = NSLocalizedString("IrodoriL10n_Irodori_TTS_voice", value: "Irodori-TTS voice", comment: "Irodori and AI interface")
             $0.hidden = Condition.function(["TitleLabelRow-\(targetID)", "EngineTypeAlertRow-\(targetID)"], { _ in
-                (self.hideCache[targetID] ?? false) || self.currentEngineType(targetID: targetID) != "IRODORI"
+                !StorefrontFeaturePolicy.allowsOptionalFeatures || (self.hideCache[targetID] ?? false) || self.currentEngineType(targetID: targetID) != "IRODORI"
             })
         }.onCellSelection { [weak self] _, _ in
-            guard let self, #available(iOS 16, *) else { return }
+            guard StorefrontFeaturePolicy.allowsOptionalFeatures, let self, #available(iOS 16, *) else { return }
             RealmUtil.RealmBlock { realm in StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession: true) }
             let model: IrodoriVoiceRegistrationModel
             #if DEBUG && targetEnvironment(simulator)
@@ -1060,7 +1094,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         section <<< IrodoriFallbackRow("IrodoriFallbackRow-\(targetID)") {
             $0.title = NSLocalizedString("IrodoriFallback_Title", comment: "代替のシステム音声")
             $0.hidden = Condition.function(["TitleLabelRow-\(targetID)", "EngineTypeAlertRow-\(targetID)"], { _ in
-                (self.hideCache[targetID] ?? false) || self.currentEngineType(targetID: targetID) != "IRODORI"
+                !StorefrontFeaturePolicy.allowsOptionalFeatures || (self.hideCache[targetID] ?? false) || self.currentEngineType(targetID: targetID) != "IRODORI"
             })
         }.cellUpdate { cell, row in
             cell.accessoryType = .disclosureIndicator
@@ -1190,7 +1224,11 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         })
         <<< ButtonRow("AIVoiceCandidateEntry") {
             $0.title=NSLocalizedString("IrodoriL10n_Choose_speech_settings_AI_may_assign_to_characters", value: "Choose speech settings AI may assign to characters", comment: "Irodori and AI interface");$0.cell.textLabel?.numberOfLines=0
-        }.onCellSelection{[weak self] _,_ in self?.navigationController?.pushViewController(AIVoiceCandidateViewController(style:.insetGrouped),animated:true)}
+            $0.hidden = Condition.function([], { _ in !StorefrontFeaturePolicy.allowsOptionalFeatures })
+        }.onCellSelection{[weak self] _,_ in
+            guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+            self?.navigationController?.pushViewController(AIVoiceCandidateViewController(style:.insetGrouped),animated:true)
+        }
         <<< SwitchRow("SpeakerRateSync") {
             $0.title = NSLocalizedString("SpeakSettingsViewController_SyncRateSetting", comment: "速度設定を同期する")
             $0.value = SpeakerSettingsViewController.isRateSettingSync
@@ -1455,6 +1493,15 @@ final class SpeakerSelectionViewController: UITableViewController, UISearchResul
         preview.changed = { [weak self] in self?.refreshRows() }
         navigationItem.searchController = search; navigationItem.hidesSearchBarWhenScrolling = false; definesPresentationContext = true
         backgroundToken = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.stopAudition() }
+        NotificationCenter.default.addObserver(self, selector: #selector(storefrontChanged), name: StorefrontFeaturePolicy.changed, object: nil)
+        reloadVoiceInventory()
+    }
+    @objc private func storefrontChanged() {
+        stopAudition()
+        reloadVoiceInventory()
+    }
+    private func reloadVoiceInventory() {
+        inventoryTask?.cancel()
         inventoryTask = Task { [weak self] in
             let names = await Task.detached { Dictionary(AVSpeechSynthesisVoice.speechVoices().map { ($0.identifier, $0.name) }, uniquingKeysWith: { a, _ in a }) }.value
             guard let self, !Task.isCancelled else { return }
@@ -1464,11 +1511,18 @@ final class SpeakerSelectionViewController: UITableViewController, UISearchResul
                 self.rows = realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").sorted(by: RealmSpeakerSetting.displayPrecedes).compactMap { setting in
                     guard self.allowedIDs?.contains(setting.name) != false else { return nil }
                     let voice: String
-                    if setting.type == "IRODORI" { voice = realm.object(ofType: RealmIrodoriVoiceAsset.self, forPrimaryKey: setting.voiceIdentifier)?.displayName ?? NSLocalizedString("SpeakerPicker_GlobalVoice", comment: "") }
-                    else if setting.type == "VOICEVOX" { voice = styles[setting.voiceIdentifier] ?? setting.voiceIdentifier }
-                    else { voice = names[setting.voiceIdentifier] ?? setting.voiceIdentifier }
+                    let engine: String
+                    if let fallback = SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: StorefrontFeaturePolicy.allowsOptionalFeatures) {
+                        voice = fallback.name
+                        engine = SpeechEngineType.avSpeechSynthesizer.localizedName
+                    } else {
+                        engine = SpeechEngineType(typeString: setting.type)?.localizedName ?? setting.type
+                        if setting.type == "IRODORI" { voice = realm.object(ofType: RealmIrodoriVoiceAsset.self, forPrimaryKey: setting.voiceIdentifier)?.displayName ?? NSLocalizedString("SpeakerPicker_GlobalVoice", comment: "") }
+                        else if setting.type == "VOICEVOX" { voice = styles[setting.voiceIdentifier] ?? setting.voiceIdentifier }
+                        else { voice = names[setting.voiceIdentifier] ?? setting.voiceIdentifier }
+                    }
                     let people = realm.objects(RealmManualDialoguePerson.self).filter("isDeleted = false AND speakerID = %@", setting.name).map(\.name)
-                    return SpeakerSettingsSummary(id: setting.name, name: setting.displayTitle, engine: SpeechEngineType(typeString: setting.type)?.localizedName ?? setting.type, voice: voice, people: Array(people))
+                    return SpeakerSettingsSummary(id: setting.name, name: setting.displayTitle, engine: engine, voice: voice, people: Array(people))
                 }
             }
             self.refreshRows()
@@ -1485,7 +1539,7 @@ final class SpeakerSelectionViewController: UITableViewController, UISearchResul
         let recent = showRecents ? SpeakerSelectionRecents.shared.ids.compactMap { byID[$0] } : []
         let recentIDs = Set(recent.map(\.id))
         let next = [recent, filtered.filter { !recentIDs.contains($0.id) }]
-        if displayed.map({ $0.map(\.id) }) != next.map({ $0.map(\.id) }) { displayed = next; tableView.reloadData() }
+        if displayed != next { displayed = next; tableView.reloadData() }
         else { displayed = next; syncPreviewButtons() }
     }
     private func values(_ section: Int) -> [SpeakerSettingsSummary] { displayed[section] }

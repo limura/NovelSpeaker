@@ -4353,6 +4353,7 @@ First release.
 "AIBatch_Confirm" = "Confirm";
 "AIBatch_ApplyNotice" = "Only selected new characters and compatible dialogue candidates will be saved. Existing assignments will not be overwritten.";
 "AIBatch_Busy" = "This novel is already open in another batch analysis screen.";
+"AIBatch_StorefrontUnavailable" = "AI analysis is not available in this App Store region. Saved results are kept.";
 "AIBatch_Stopped" = "Stopped. Saved results are kept; resume explicitly to continue.";
 "AIBatch_KeepOpen" = "Keep this screen open. Going to the background interrupts analysis. Completed results are saved and you can resume from where you stopped.";
 "AIBatch_Stopping" = "Waiting for the current request to stop…";

@@ -47,6 +47,19 @@ struct ManualDialogueSnapshot {
         intervals = result
     }
 
+    private init(content: String, revision: UUID, intervals: [Interval]) {
+        self.content = content
+        self.revision = revision
+        self.intervals = intervals
+    }
+
+    func effectiveForStorefront(allowsOptionalFeatures: Bool) -> Self {
+        guard !allowsOptionalFeatures else { return self }
+        return Self(content: content, revision: revision, intervals: intervals.map {
+            Interval(range: $0.range, speaker: $0.speaker.effectiveForStorefront(allowsOptionalFeatures: false))
+        })
+    }
+
     func speaker(at index: String.Index) -> SpeakerSetting? {
         var low = 0, high = intervals.count
         while low < high {

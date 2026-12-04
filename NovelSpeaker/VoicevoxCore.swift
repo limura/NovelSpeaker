@@ -367,6 +367,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     nonisolated func storeSynthesizedWavToDisk(request: VoicevoxSynthesisScheduler.Request,
                                                wav: Data,
                                                destination: VoicevoxSynthesisScheduler.FillDestination?) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         let novelID: String
         let chapterNumber: Int
         let area: VoicevoxDiskCacheStore.Area
@@ -400,6 +401,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         }
         do {
             let encoded = try VoicevoxAudioCompressor.encode(wav: wav)
+            guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
             try VoicevoxDiskCacheStore.shared.store(
                 novelID: novelID,
                 chapterNumber: chapterNumber,
@@ -506,6 +508,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
                     return provider.isStoredOnDisk(key: request.key)
                 },
                 storeToMemory: { request, wav in
+                    guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
                     provider.storeToMemory(key: request.key, data: wav)
                 },
                 storeToDisk: { [unowned self] request, wav, destination in
@@ -550,7 +553,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
 
     /// 音声モデルを取得した/消した後に、話者一覧を作り直す。
     static func reloadStyleCatalogFromCurrentFiles() {
-        guard isAvailableOnThisOS else { return }
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures, isAvailableOnThisOS else { return }
         let paths = currentVoiceModelFilePaths()
         Task {
             do {
@@ -562,7 +565,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     }
 
     static func setUpFromBundleIfNeeded() async {
-        guard isAvailableOnThisOS else { return }
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures, isAvailableOnThisOS else { return }
         guard let dictPath = Bundle.main.path(forResource: "open_jtalk_dic_utf_8-1.11", ofType: nil) else { return }
         do {
             try await VoicevoxCore.shared.setUp(dictDirectoryPath: dictPath,
@@ -739,6 +742,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     ///  - 今のところ VOICEVOX がどう読むつもりなのか
     /// を出すのに使う。**実際に喋るのと同じ解析器**なので、答えは本物である。
     func analyze(text: String) throws -> [VoicevoxAccentPhrase] {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         guard let openJTalk = openJTalk else { throw VoicevoxCoreError.notSetUp }
         var json: UnsafeMutablePointer<CChar>?
         let result = text.withCString { cString in
@@ -1071,6 +1075,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     }
 
     nonisolated func synthesize(text: String, styleId: UInt32, voiceIdentifier: String? = nil, session: VoicevoxSynthesisSession? = nil) async throws -> Data {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let session = session ?? newSynthesisSession()
         try scheduler.checkSession(session)
         let key = Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
@@ -1087,6 +1092,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
                 // 捨てると、用意できていたのに再生直前で消える事になる)。
                 audioProvider.markPlayed(key: key)
             }
+            try StorefrontFeaturePolicy.requireOptionalFeatures()
             return hit.data
         }
         // ここに来た = 再生が必要な時点で先行合成が間に合っていなかった。
@@ -1102,8 +1108,10 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         // 同じ鍵が既に(先行合成や作り足しとして)積まれて・作られていれば
         // それに相乗りして同じ結果を受け取る。完成品はワーカーがディスクへも積むので、
         // 次に同じ所を聴く時には出来ている。
-        return try await scheduler.resultForPlayback(
+        let data = try await scheduler.resultForPlayback(
             request: VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session, voiceIdentifier: voiceIdentifier))
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
+        return data
     }
 
     /// 待機中の先行合成として溜めておける本数。
@@ -1184,6 +1192,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     }
 
     func synthesizeBlock(request: VoicevoxSynthesisScheduler.Request) async throws -> Data {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let engine: BufferedModelOwnership.Engine = request.styleId == IrodoriConfiguration.styleID ? .irodori : .voicevox
         let authorization: (@Sendable () async -> Bool)?
         if request.playbackContext != nil { authorization = { await self.canGeneratePlaybackFrontier(request: request) } }
@@ -1266,6 +1275,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
 
     private func synthesizeWithOwnedModel(request: VoicevoxSynthesisScheduler.Request) async throws -> Data {
         try Task.checkCancellation()
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         if !request.allowsEngineSwitch, request.playbackContext != nil {
             guard await canGeneratePlaybackFrontier(request: request) else { throw BufferedSpeculationDeferred() }
         }
@@ -1320,9 +1330,11 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
             try scheduler.checkSession(session)
             // 予算待ちの間に背景/低電力状態が変わることもある。最後のawait後に判定し、
             // native呼び出しまでactorを空けない。通知だけでは初期化しない。
+            try StorefrontFeaturePolicy.requireOptionalFeatures()
             applyThreadCountIfNeeded()
             wavs.append(try performSynthesize(text: chunk, styleId: styleId))
         }
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         guard let joined = VoicevoxWavJoiner.join(wavs: wavs) else {
             throw VoicevoxCoreError.invalidWav
         }
@@ -1369,6 +1381,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     nonisolated func synthesizeForBackgroundFill(text: String, styleId: UInt32, voiceIdentifier: String? = nil,
                                                  novelID: String, chapterNumber: Int,
                                                  isPermanent: Bool, session: VoicevoxSynthesisSession? = nil, blockIndex: Int? = nil, requiresDiskCommit:Bool=false) async throws {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let session = session ?? newSynthesisSession()
         try scheduler.checkSession(session)
         let key = Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)

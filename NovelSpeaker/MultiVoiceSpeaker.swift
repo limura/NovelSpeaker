@@ -124,7 +124,7 @@ class MultiVoiceSpeaker: SpeakRangeDelegate {
         // iCloud同期等で type == "VOICEVOX" な話者設定が来た場合でも、無音でブロックが
         // 空回りしないよう AVSpeechSynthesizer(既定話者)へフォールバックさせる。
         #if !targetEnvironment(macCatalyst) && !os(watchOS)
-        if IrodoriConfiguration.isBufferedEngine(type), type != "IRODORI" || IrodoriConfiguration.supported {
+        if StorefrontFeaturePolicy.allowsOptionalFeatures, IrodoriConfiguration.isBufferedEngine(type), type != "IRODORI" || IrodoriConfiguration.supported {
             let styleId = type == "IRODORI" ? IrodoriConfiguration.styleID : VoicevoxCore.styleId(fromVoiceIdentifier: voiceIdentifier)
             let cacheKey = type == "IRODORI" ? "IRODORI:\(voiceIdentifier ?? "irodori"):\(fallbackVoiceIdentifier):\(locale ?? "")" : "VOICEVOX:\(styleId)"
             if let speaker = speakerCache[cacheKey] {
@@ -140,7 +140,7 @@ class MultiVoiceSpeaker: SpeakRangeDelegate {
             return speaker
         }
         #endif
-        if type == "IRODORI", !fallbackVoiceIdentifier.isEmpty {
+        if StorefrontFeaturePolicy.allowsOptionalFeatures, type == "IRODORI", !fallbackVoiceIdentifier.isEmpty {
             let speaker = Speaker()
             speaker.voice = SystemVoiceSelection.individualFallbackVoice(identifier: fallbackVoiceIdentifier, language: locale)
             speaker.delegate = self

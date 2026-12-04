@@ -167,8 +167,16 @@ final class ReaderAudioColorOverlay {
 
 
 extension SpeechViewController {
+    func refreshAudioColorAvailability() {
+        audioColorsEnabled = StorefrontFeaturePolicy.allowsOptionalFeatures && ReaderAudioColorPreference.enabled
+        audioColorPreparationSerial += 1
+        audioColorPreparation?.cancel()
+        audioColorOverlay?.setEnabled(audioColorsEnabled)
+        if audioColorsEnabled { prepareAudioColors() }
+    }
+
     @objc func toggleAudioColors() {
-        guard let textView else { return }
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures, let textView else { return }
         audioColorsEnabled.toggle()
         ReaderAudioColorPreference.enabled = audioColorsEnabled
         audioColorPreparationSerial += 1; audioColorPreparation?.cancel()
@@ -178,7 +186,7 @@ extension SpeechViewController {
         syncAudioColorControls()
     }
     func prepareAudioColors(story supplied: Story? = nil) {
-        guard audioColorsEnabled, let textView, let id = storyID else { return }
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures, audioColorsEnabled, let textView, let id = storyID else { return }
         let story: Story? = supplied ?? RealmUtil.RealmBlock { RealmStoryBulk.SearchStoryWith(realm: $0, storyID: id) }
         guard let story, story.storyID == id else { return }
         if audioColorOverlay == nil { audioColorOverlay = ReaderAudioColorOverlay(textView: textView); audioColorOverlay?.setEnabled(true) }
@@ -192,7 +200,7 @@ extension SpeechViewController {
             let blocks = StoryTextClassifier.CategorizeStoryText(story: story, settings: settings, withMoreSplitTargets: targets, moreSplitMinimumLetterCount: minimum)
             guard let segments = ReaderAudioColorSegment.make(blocks: blocks, text: story.content), !Task.isCancelled else { return }
             await MainActor.run {
-                guard let self, self.audioColorsEnabled, self.audioColorPreparationSerial == expected,
+                guard let self, StorefrontFeaturePolicy.allowsOptionalFeatures, self.audioColorsEnabled, self.audioColorPreparationSerial == expected,
                       self.storyID == id, self.textView?.textStorage.string == story.content else { return }
                 self.audioColorOverlay?.configure(text: story.content, novelID: story.novelID, chapter: story.chapterNumber, segments: segments)
             }

@@ -162,6 +162,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     deinit { session.invalidateAndCancel() }
     func data(_ path: String? = nil, maximum: Int, expectedBytes: Int? = nil, expectedHash: String? = nil,
               progress: @Sendable (Int,Int) -> Void = {_,_ in}) async throws -> Data {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let url = try path.map(configuration.resolve) ?? configuration.url
         var request = URLRequest(url:url); request.cachePolicy = .reloadIgnoringLocalCacheData
         let (stream,response) = try await session.bytes(for:request)
@@ -175,6 +176,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
             if output.count % 65536 == 0 { progress(output.count,expectedBytes ?? maximum) }
         }
         try Task.checkCancellation()
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         guard expectedBytes.map({output.count == $0}) ?? true else { throw IrodoriCatalogError.size }
         if let expectedHash { guard SHA256.hash(data:output).map({String(format:"%02x",$0)}).joined() == expectedHash else { throw IrodoriCatalogError.hash } }
         progress(output.count,expectedBytes ?? output.count);return output
@@ -220,6 +222,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         })
     }
     func load() {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         active=true;cancel();guard let client else {status=IrodoriCatalogError.unconfigured.localizedDescription;return}
         busyID="list";let token=generation
         job=Task { [weak self] in
@@ -246,6 +249,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     func cancel() {generation += 1;job?.cancel();job=nil;player?.stop();player=nil;auditionID=nil;if !committingImport{busyID=nil};progress=0;if ownsAudioSession {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation);ownsAudioSession=false}}
     func close() {active=false;dismissBatchCompletion();cancel()}
     func audition(_ entry:IrodoriRemoteCatalogEntry) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         if auditionID==entry.id {cancel();return};cancel()
         guard let client else{return};busyID=entry.id;auditionID=entry.id;let token=generation
         job=Task { [weak self] in
@@ -254,6 +258,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
             do {
                 let data=try await client.data(entry.referenceWav,maximum:16*1024*1024,expectedBytes:entry.referenceBytes,expectedHash:entry.referenceSHA256)
                 try Task.checkCancellation();guard active,generation==token else{return}
+                try StorefrontFeaturePolicy.requireOptionalFeatures()
                 VoicevoxCacheGenerator.shared.stop(reason: .stoppedAutomatically(NSLocalizedString("IrodoriL10n_Catalog_preview", value: "Catalog preview", comment: "Irodori and AI interface")))
                 RealmUtil.RealmBlock { realm in StorySpeaker.shared.StopSpeech(realm:realm,stopAudioSession:true) }
                 try AVAudioSession.sharedInstance().setCategory(.playback,mode:.spokenAudio,options:.duckOthers)
@@ -269,6 +274,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     func importEntries(_ targets:[IrodoriRemoteCatalogEntry]) {runImports(targets, reportCompletion:true)}
     func cancelImports(){cancel();reloadAdded();batchLabel=NSLocalizedString("IrodoriL10n_Download_stopped_Completed_items_are_registered_Incomplete_items_can", value: "Download stopped. Completed items are registered. Incomplete items can be retried.", comment: "Irodori and AI interface")}
     private func runImports(_ targets:[IrodoriRemoteCatalogEntry], reportCompletion:Bool) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !committingImport else{return}
         dismissBatchCompletion();cancel()
         guard let client,!targets.isEmpty,Set(targets.map(\.id)).count==targets.count,targets.allSatisfy(canImport) else{status=IrodoriCatalogError.terms.localizedDescription;return}
@@ -434,6 +440,9 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         }
         .overlay {if model.busyID=="list" {VStack{ProgressView();Button("IrodoriCatalog_Cancel"){model.cancel()}}.padding().background(.regularMaterial)}}
         .task{model.load()}.onDisappear{model.close()}
+        .onReceive(NotificationCenter.default.publisher(for:StorefrontFeaturePolicy.changed)){_ in
+            if StorefrontFeaturePolicy.isRestricted {model.cancel()}
+        }
         .onChange(of:model.listRevision){_ in
             selected.formIntersection(Set(model.entries.map(\.id)))
             confirming=nil;detail=nil;confirmBatch=false

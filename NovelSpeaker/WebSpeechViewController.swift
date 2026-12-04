@@ -237,6 +237,12 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     }
     
     func registNotificationCenter() {
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: StorefrontFeaturePolicy.changed, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.resetUpperButtonFittedSlotLimit()
+            self.forceUpdateUpperButtons()
+            self.scheduleUpperButtonTrim()
+        }
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in self?.syncReaderPlaybackControls() }
 
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: VoicevoxCacheGenerator.progressDidChangeNotification, queue: .main) { [weak self] _ in
@@ -300,7 +306,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
                 return (novelID: novel.novelID, novelType: novel.type, settings: globalState.GetSpeechViewBottomButtonSetting(), overlaps: globalState.isSpeechViewBottomButtonOverlapsChapterBar)
             }
             guard let info = info else { return }
-            let signature = "\(info.novelID)/\(info.novelType)/\(info.overlaps)/\(isPlayng)/\(NovelSpeakerUtility.GetBarButtonItemSpacing())/" + info.settings.map({ "\($0.type.rawValue):\($0.isOn)" }).joined(separator: ",")
+            let signature = "\(StorefrontFeaturePolicy.allowsOptionalFeatures)/\(info.novelID)/\(info.novelType)/\(info.overlaps)/\(isPlayng)/\(NovelSpeakerUtility.GetBarButtonItemSpacing())/" + info.settings.map({ "\($0.type.rawValue):\($0.isOn)" }).joined(separator: ",")
             if self.currentBottomButtonSignature == signature { return }
             self.currentBottomButtonSignature = signature
 
@@ -1329,6 +1335,7 @@ body.NovelSpeakerBody {
                 button.accessibilityIdentifier = "ManualDialogueReaderEntry"
                 barButtonArray.append(button)
             case .voicevoxCacheGeneration:
+                guard StorefrontFeaturePolicy.allowsOptionalFeatures else { continue }
                 let button = createBarButtonItem(
                     image: UIImage(systemName: VoicevoxCacheGenerator.shared.runningNovelID == novelID ? "v.circle.fill" : "v.circle"),
                     action: #selector(self.voicevoxCacheGenerationButtonClicked(_:)),
@@ -1593,6 +1600,7 @@ body.NovelSpeakerBody {
 
     //MARK: @objc Delegate methods
     @objc func voicevoxCacheGenerationButtonClicked(_ sender: Any) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         let storyID = targetStoryID ?? StorySpeaker.shared.storyID
         guard !storyID.isEmpty else { return }
         VoicevoxCacheGenerationDialog.present(on: self, novelID: RealmStoryBulk.StoryIDToNovelID(storyID: storyID))

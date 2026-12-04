@@ -204,6 +204,7 @@ actor IrodoriModelInstaller {
         }
     }
     func download(_ entry: IrodoriModelCatalog.Entry, selectIfUnconfigured: Bool = false, progress: @escaping @Sendable(UInt64)->Void = {_ in}) async throws -> URL {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         try validate(entry);guard hasConsent(entry) else {throw ModelFailure.consent};guard !busy else {throw ModelFailure.busy};busy=true;defer {busy=false}
         let maySelectFirst = selectIfUnconfigured && IrodoriConfiguration.current.model.isEmpty
         if installed(entry) != nil,let existing=try? verifyInstalled(entry) {
@@ -239,11 +240,11 @@ actor IrodoriModelInstaller {
             var published=false
             defer {
                 if !published {
-                    if Task.isCancelled,!fm.fileExists(atPath:part.path) {try? fm.moveItem(at:checked,to:part)}
+                    if (Task.isCancelled || StorefrontFeaturePolicy.isRestricted),!fm.fileExists(atPath:part.path) {try? fm.moveItem(at:checked,to:part)}
                     else {try? fm.removeItem(at:checked)}
                 }
             }
-            try fileValidator(checked);try Task.checkCancellation()
+            try fileValidator(checked);try Task.checkCancellation();try StorefrontFeaturePolicy.requireOptionalFeatures()
             let folder=root.appendingPathComponent("DownloadedModels",isDirectory:true);try fm.createDirectory(at:folder,withIntermediateDirectories:true)
             let target=folder.appendingPathComponent(entry.sha256+"-"+UUID().uuidString+".gguf")
             try fm.moveItem(at:checked,to:target)
@@ -413,6 +414,9 @@ struct IrodoriModelCatalogView: View {
             Section { IrodoriManualModelImportButton(onImported: { model.load() }).disabled(model.busy) }
         }.navigationTitle("IrodoriUI_GetModels").onAppear { model.load() }
         .onDisappear { if details == nil && terms == nil { model.pause() } }
+        .onReceive(NotificationCenter.default.publisher(for: StorefrontFeaturePolicy.changed)) { _ in
+            if StorefrontFeaturePolicy.isRestricted { model.pause() }
+        }
         .sheet(item: $terms) { entry in
             IrodoriModelTermsView(entry: entry) { model.download(entry, agree: true) }
         }

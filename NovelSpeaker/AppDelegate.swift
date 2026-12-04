@@ -31,10 +31,28 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
         if DeveloperAuthoredProfile.selectedBundle { return DeveloperAuthoredProfile.localOnly }
         #endif
+        NotificationCenter.default.addObserver(self, selector: #selector(storefrontDidChange), name: StorefrontFeaturePolicy.changed, object: nil)
+        StorefrontFeaturePolicy.start()
         guard AppLaunchCoordinator.runPreflight() else {
             return false
         }
         return true
+    }
+
+    private var optionalAudioStartup: Task<Void, Never>?
+
+    @objc private func storefrontDidChange() {
+        if StorefrontFeaturePolicy.isRestricted {
+            optionalAudioStartup?.cancel()
+            optionalAudioStartup = nil
+            VoicevoxCacheGenerator.shared.stop()
+            VoicevoxVoiceModelDownloader.shared.cancelAll()
+            AIConnectionEnvironment.shared.connection.cancel()
+            AIConnectionEnvironment.shared.compatible.cancel()
+        } else if StorefrontFeaturePolicy.allowsOptionalFeatures, optionalAudioStartup == nil {
+            optionalAudioStartup = Task { await AppLaunchCoordinator.prepareOptionalAudio() }
+            VoicevoxVoiceModelDownloader.shared.resumePendingDownloadsIfNeeded()
+        }
     }
 
     func application(_ app: UIApplication, open url: URL,

@@ -249,7 +249,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                 return (novelID: novel.novelID, novelType: novel.type, settings: globalState.GetSpeechViewBottomButtonSetting(), overlaps: globalState.isSpeechViewBottomButtonOverlapsChapterBar)
             }
             guard let info = info else { return }
-            let signature = "\(info.novelID)/\(info.novelType)/\(info.overlaps)/\(isPlayng)/\(NovelSpeakerUtility.GetBarButtonItemSpacing())/" + info.settings.map({ "\($0.type.rawValue):\($0.isOn)" }).joined(separator: ",")
+            let signature = "\(StorefrontFeaturePolicy.allowsOptionalFeatures)/\(info.novelID)/\(info.novelType)/\(info.overlaps)/\(isPlayng)/\(NovelSpeakerUtility.GetBarButtonItemSpacing())/" + info.settings.map({ "\($0.type.rawValue):\($0.isOn)" }).joined(separator: ",")
             if self.currentBottomButtonSignature == signature { return }
             self.currentBottomButtonSignature = signature
 
@@ -303,12 +303,10 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     // 表示される直前に呼ばれる
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        audioColorsEnabled = ReaderAudioColorPreference.enabled
-        audioColorOverlay?.setEnabled(audioColorsEnabled)
+        refreshAudioColorAvailability()
         syncAudioColorControls()
         audioColorOverlay?.setActive(true)
         syncReaderPlaybackControls()
-        if audioColorsEnabled { prepareAudioColors() }
         configureCompactBackButton()
         self.navigationController?.navigationBar.backgroundColor = UIColor.clear
         applyTheme()
@@ -650,6 +648,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                 )
                 barButtonArray.append(button)
             case .audioCacheColors:
+                guard StorefrontFeaturePolicy.allowsOptionalFeatures else { continue }
                 let button = createBarButtonItem(image: UIImage(systemName: audioColorsEnabled ? "paintpalette.fill" : "paintpalette"), action: #selector(toggleAudioColors), accessibilityLabel: NSLocalizedString("ReaderAudioColors_Toggle", comment: ""))
                 button.accessibilityIdentifier = isForBottomBar ? "ReaderAudioColorsBottomToggle" : "ReaderAudioColorsToggle"
                 button.accessibilityValue = NSLocalizedString(audioColorsEnabled ? "ReaderAudioColors_On" : "ReaderAudioColors_Off", comment: "")
@@ -665,6 +664,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                 button.accessibilityIdentifier = "ManualDialogueReaderEntry"
                 barButtonArray.append(button)
             case .voicevoxCacheGeneration:
+                guard StorefrontFeaturePolicy.allowsOptionalFeatures else { continue }
                 // 生成中は塗り潰し(v.circle.fill)にして、どの画面からでも
                 // 「今作っている」事が分かるようにする。
                 let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: self.storyID ?? "")
@@ -1113,6 +1113,12 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     }
     
     func registNotificationCenter() {
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: StorefrontFeaturePolicy.changed, queue: .main) { [weak self] _ in
+            guard let self = self else { return }
+            self.invalidateUpperButtonBudget()
+            self.forceUpdateUpperButtons()
+            self.refreshAudioColorAvailability()
+        }
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in
             self?.syncReaderPlaybackControls()
             if self?.viewIfLoaded?.window != nil { self?.audioColorOverlay?.setActive(true) }
@@ -1610,6 +1616,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
 
     /// VOICEVOX音声の事前生成を、本文画面から始めたり止めたりする。
     @objc func voicevoxCacheGenerationButtonClicked(_ sender: Any) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard let storyID = self.storyID else { return }
         let novelID = RealmStoryBulk.StoryIDToNovelID(storyID: storyID)
         VoicevoxCacheGenerationDialog.present(on: self, novelID: novelID)

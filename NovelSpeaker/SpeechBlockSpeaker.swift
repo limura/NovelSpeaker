@@ -767,9 +767,18 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
     }
     
     #if !os(watchOS)
+    private var preparedWithOptionalFeatures: Bool?
+    var storyNeedsStorefrontRefresh: Bool {
+        guard let preparedWithOptionalFeatures else { return false }
+        return preparedWithOptionalFeatures != StorefrontFeaturePolicy.allowsOptionalFeatures
+    }
+
     func SetStory(story:Story, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) {
-        let blockArray = StoryTextClassifier.CategorizeStoryText(story: story, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
+        // Keep the exact policy used to prepare speech, not the policy by the time it returns.
+        let allowed = StorefrontFeaturePolicy.allowsOptionalFeatures
+        let blockArray = StoryTextClassifier.CategorizeStoryText(story: story, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, allowsOptionalFeatures: allowed)
         setSpeechBlockArray(blockArray: blockArray)
+        preparedWithOptionalFeatures = allowed
     }
 
     func SetStory(story:Story) {

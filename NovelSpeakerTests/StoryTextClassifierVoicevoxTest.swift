@@ -14,6 +14,138 @@ import RealmSwift
 
 class StoryTextClassifierVoicevoxTest: XCTestCase {
 
+    func testStorefrontPendingNilAndChinaHaveDistinctPolicies() {
+        typealias State = StorefrontFeaturePolicy.State
+        XCTAssertFalse(State.pending.allowsOptionalFeatures)
+        XCTAssertFalse(State.resolved("CHN").allowsOptionalFeatures)
+        XCTAssertTrue(State.resolved("JPN").allowsOptionalFeatures)
+        XCTAssertTrue(State.resolved(nil).allowsOptionalFeatures)
+    }
+
+    func testStorefrontSpeakerDisplayFallsBackWithoutChangingTheSavedVoice() {
+        let setting = RealmSpeakerSetting()
+        setting.locale = "ja-JP"
+        setting.voiceIdentifier = "saved-voice"
+        for engine in ["IRODORI", "VOICEVOX"] {
+            setting.type = engine
+            XCTAssertNotNil(SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: false))
+            XCTAssertNil(SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: true))
+            XCTAssertEqual(setting.type, engine)
+            XCTAssertEqual(setting.voiceIdentifier, "saved-voice")
+        }
+        setting.type = "AVSpeechSynthesizer"
+        XCTAssertNil(SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: false))
+    }
+
+    func testStorefrontUsesSystemSpeechBeforeEngineSpecificReplacements() {
+        let text = "一二"
+        let saved = SpeakerSetting(rate: 0.9, volume: 0.8, type: "VOICEVOX", voiceIdentifier: "5", locale: "ja-JP")
+        let person = SpeakerSetting(type: "IRODORI", voiceIdentifier: "private", locale: "ja-JP")
+        let snapshot = ManualDialogueSnapshot(content: text, spans: [.init(range: NSRange(location: 1, length: 1), speaker: person)])
+        let mods = StoryTextClassifier.IndexSpeechModArray(sortedSpeechModArray: [
+            SpeechModSetting(before: "一", after: "標準", isUseRegularExpression: false, targetSpeechEngineTypeArray: [.avSpeechSynthesizer]),
+            SpeechModSetting(before: "一", after: "別音声", isUseRegularExpression: false, targetSpeechEngineTypeArray: [.voicevox]),
+            SpeechModSetting(before: "二", after: "人物", isUseRegularExpression: false, targetSpeechEngineTypeArray: [.irodori])
+        ])
+        func blocks(_ allowed: Bool) -> [CombinedSpeechBlock] {
+            StoryTextClassifier.CategorizeStoryText(content: text, withMoreSplitTargets: [], moreSplitMinimumLetterCount: 1,
+                defaultSpeaker: saved, sectionConfigList: [], waitConfigList: [], indexedSpeechModArray: mods,
+                manualSnapshot: snapshot, allowsOptionalFeatures: allowed)
+        }
+        XCTAssertEqual(blocks(false).map(\.speechText).joined(), "標準二")
+        XCTAssertTrue(blocks(false).allSatisfy { $0.type == "AVSpeechSynthesizer" })
+        XCTAssertEqual(blocks(true).map(\.speechText).joined(), "別音声人物")
+        XCTAssertEqual(saved.voiceIdentifier, "5")
+        XCTAssertEqual(snapshot.intervals.first?.speaker.voiceIdentifier, "private")
+    }
+
+    #if targetEnvironment(simulator)
+    @MainActor
+    private func assertStorefrontCancellation(_ operation: () async throws -> Void,
+                                               file: StaticString = #filePath, line: UInt = #line) async {
+        do {
+            try await operation()
+            XCTFail("Restricted operation succeeded", file: file, line: line)
+        } catch {
+            XCTAssertTrue(error is CancellationError, "Unexpected error: \(error)", file: file, line: line)
+        }
+    }
+
+    @MainActor
+    func testStorefrontBlocksCachedVoicevoxWithoutLosingIt() async throws {
+        let core = VoicevoxCore()
+        let text = "店員の声"
+        let style: UInt32 = 1
+        let key = VoicevoxCore.cacheKey(text: text, styleId: style)
+        let fixture = Data([1, 2, 3])
+        core.audioProvider.storeToMemory(key: key, data: fixture)
+
+        for storefront in [StorefrontFeaturePolicy.State.resolved("JPN"), .resolved("CHN"), .resolved("JPN")] {
+            try await StorefrontFeaturePolicy.$testState.withValue(storefront) {
+                if storefront == .resolved("CHN") {
+                    await assertStorefrontCancellation { _ = try await core.synthesize(text: text, styleId: style) }
+                } else {
+                    let audio = try await core.synthesize(text: text, styleId: style)
+                    XCTAssertEqual(audio, fixture)
+                }
+            }
+        }
+        XCTAssertEqual(core.audioProvider.memoryAudio(key: key), fixture)
+    }
+
+    private final class StorefrontFixtureHTTP: URLProtocol, @unchecked Sendable {
+        override class func canInit(with request: URLRequest) -> Bool { true }
+        override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+        override func startLoading() {
+            let body = Data("fixture".utf8)
+            let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: ["Content-Length": String(body.count)])!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: body)
+            client?.urlProtocolDidFinishLoading(self)
+        }
+        override func stopLoading() {}
+    }
+
+    @MainActor
+    func testStorefrontRejectsAIAndCatalogTransportBeforeUsingTheConnection() async throws {
+        let url = try XCTUnwrap(URL(string: "https://storefront-test.invalid/catalog.json"))
+        let http = AIURLSessionHTTP(protocolClasses: [StorefrontFixtureHTTP.self])
+        let catalog = IrodoriCatalogClient(try .init(url: url), protocolClasses: [StorefrontFixtureHTTP.self])
+
+        await StorefrontFeaturePolicy.$testState.withValue(.resolved("CHN")) {
+            await assertStorefrontCancellation { _ = try await http.send(URLRequest(url: url)) }
+            await assertStorefrontCancellation { _ = try await http.sendMetadata(URLRequest(url: url)) }
+            await assertStorefrontCancellation { _ = try await catalog.data(maximum: 128) }
+            await assertStorefrontCancellation {
+                _ = try await AIPCCConnection.complete(.init(system: "", user: "fixture", outputBudget: 1), timeout: 1)
+            }
+        }
+        try await StorefrontFeaturePolicy.$testState.withValue(.resolved("JPN")) {
+            let (data, status) = try await http.send(URLRequest(url: url))
+            XCTAssertEqual(status, 200)
+            XCTAssertEqual(data, Data("fixture".utf8))
+            let catalogData = try await catalog.data(maximum: 128)
+            XCTAssertEqual(catalogData, data)
+        }
+    }
+
+    @MainActor
+    func testStorefrontStopsIrodoriBeforeItUsesTheModelOrWritesVoice() async {
+        await StorefrontFeaturePolicy.$testState.withValue(.resolved("CHN")) {
+            await assertStorefrontCancellation {
+                _ = try await IrodoriRuntime.shared.synthesizeWithOwnedModel(text: "標準の声")
+            }
+            let missingSource = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            let destination = missingSource.appendingPathExtension("voice.gguf")
+            await assertStorefrontCancellation {
+                try await IrodoriRuntime.shared.makeVoiceWithOwnedModel(reference: missingSource, destination: destination)
+            }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: destination.path))
+        }
+    }
+    #endif
+
     private func makeBlock(text: String, type: String) -> SpeechBlockInfo {
         return SpeechBlockInfo(speechText: text, displayText: text, voiceIdentifier: "1", locale: "ja-JP", pitch: 1, rate: 1, volume: 1, delay: 0, isMod: false, type: type)
     }

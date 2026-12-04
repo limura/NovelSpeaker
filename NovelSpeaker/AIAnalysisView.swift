@@ -247,6 +247,9 @@ struct AIBatchProgressHistory {
             .onChange(of:session.result){_ in showFullReview=true}
             .onDisappear {audition.stop();if session.running{session.cancel()}}
             .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)){_ in audition.stop();session.becameInactive()}
+            .onReceive(NotificationCenter.default.publisher(for:StorefrontFeaturePolicy.changed)){_ in
+                if StorefrontFeaturePolicy.isRestricted {audition.stop();if session.running{session.cancel()}}
+            }
             .sheet(isPresented:Binding(get:{session.running || (failurePresentation == .modal && session.failure != nil && session.failure?.id != dismissedFailureID)},set:{if !$0 {if session.running{session.cancel()}else{dismissedFailureID=session.failure?.id}}}),onDismiss:{
                 if returnToSource {
                     returnToSource=false
@@ -788,6 +791,7 @@ struct AIBatchRunSummary: Equatable {
     @StateObject private var session=AIBatchRunSession()
     @State private var foreground=true
     @State private var presentedRun:UUID?
+    @State private var storefrontAllowsAnalysis=StorefrontFeaturePolicy.allowsOptionalFeatures
     @State private var owner=UUID()
     private var leaseOwner:UUID {sharedOwner ?? owner}
     @State private var locked=false
@@ -905,6 +909,16 @@ struct AIBatchRunSummary: Equatable {
     // this hosting controller. Observe its actual window scene instead.
     private var actuallyForeground:Bool {UIApplication.shared.applicationState == .active && (windowScene.map{$0.activationState == .foregroundActive} ?? true)}
     var body:some View {
+        Group {
+            if storefrontAllowsAnalysis { analysisList }
+            else { List { Text(l("StorefrontUnavailable","AI analysis is not available in this App Store region. Saved results are kept.")) } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for:StorefrontFeaturePolicy.changed)){_ in
+            storefrontAllowsAnalysis=StorefrontFeaturePolicy.allowsOptionalFeatures
+            if !storefrontAllowsAnalysis {cancelConsentPreparation();confirmSend=false;sendAfterLongConsentDismisses=false;stop()}
+        }
+    }
+    private var analysisList:some View {
         List {
             Section {
                 Text(l("Introduction","The selected AI reads the novel text to find characters or infer who is speaking. Results are added only for new characters and unassigned dialogue. Existing characters and assignments are kept. Requests may fail, take time, use your allowance, or incur charges.")).font(.footnote)
@@ -1110,7 +1124,7 @@ struct AIBatchRunSummary: Equatable {
         actionNotice=ActionNotice(title:l("CannotStart","Could not start AI analysis"),detail:error.localizedDescription)
     }
     private func prepareConsent() {
-        guard !busy,readyForChosenMode else{return}
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures,!busy,readyForChosenMode else{return}
         if draft==nil {
             guard let range=checkedRange else{return}
             setRange(range.lowerBound,range.upperBound);rangeField=nil
@@ -1169,7 +1183,7 @@ struct AIBatchRunSummary: Equatable {
         }
     }
     private func start(){
-        guard locked,!busy,foreground,actuallyForeground,readyForChosenMode,let row,row.analysisIdentity==consentIdentity else{return}
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures,locked,!busy,foreground,actuallyForeground,readyForChosenMode,let row,row.analysisIdentity==consentIdentity else{return}
         failure=nil
         do {
             let activeRule=try rule()
@@ -1195,6 +1209,7 @@ struct AIBatchRunSummary: Equatable {
         }catch{showActionFailure(error)}
     }
     private func startApproved(_ approved:AIBatchDraft,connection row:AIConnectionRecord)throws {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         var initial=approved
         initial.prepareAudioAfterAI=prepareAudioAfterAI && initial.phases.infersSpeakers ? true : nil
         try reviews.save(initial);draft=initial;extensionLast=nil
@@ -1218,6 +1233,7 @@ struct AIBatchRunSummary: Equatable {
             else{throw AIAnalysisError.stale}
             return true
         },checkpoint:{value in
+            try StorefrontFeaturePolicy.requireOptionalFeatures()
             try reviews.save(value);draft=value
             if value.directRunID != nil,let frontier=value.latestDirectPhase,frontier != appliedFrontier {
                 guard let publishDirect else{throw AIAnalysisError.stale}

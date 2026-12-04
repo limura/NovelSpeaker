@@ -991,6 +991,7 @@ extension IrodoriVoiceAssetStore {
         return "IrodoriVoice-" + value + "-" + voiceID + "." + Self.archiveExtension
     }
     func exportVoice(realm: Realm, voiceID: String, includeOriginal: Bool) throws -> SharedVoice {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         mutationLock.lock(); defer { mutationLock.unlock() }
         let lease = try beginUse(voiceID); defer { withExtendedLifetime(lease) {} }
         realm.refresh()
@@ -1129,6 +1130,7 @@ extension IrodoriVoiceAssetStore {
     static let maximumSharedVoices = 100
     func exportVoices(realm: Realm, voiceIDs: [String], includeOriginals: Bool,
                       progress: @Sendable (Int, Int) -> Void = { _,_ in }) throws -> SharedVoice {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         mutationLock.lock(); defer { mutationLock.unlock() }
         guard !voiceIDs.isEmpty, voiceIDs.count <= Self.maximumSharedVoices, Set(voiceIDs).count == voiceIDs.count else { throw IrodoriAssetFailure(code: "format") }
         realm.refresh()
@@ -1320,6 +1322,7 @@ extension IrodoriVoiceAssetStore {
     @discardableResult func importSharedVoices(realm: Realm, source: URL,
                          progress: @Sendable (Int, Int) -> Void = { _,_ in }, catalogInfo: IrodoriCatalogProvenance? = nil,
                          catalogCompatibility: IrodoriVoiceCompatibility? = nil) throws -> [String] {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let scoped = source.startAccessingSecurityScopedResource(); defer { if scoped { source.stopAccessingSecurityScopedResource() } }
         let fm = FileManager.default
         let container = fm.temporaryDirectory.appendingPathComponent("IrodoriVoiceImport-" + UUID().uuidString)

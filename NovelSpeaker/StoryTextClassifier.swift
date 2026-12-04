@@ -11,6 +11,110 @@ import Foundation
 import RealmSwift
 #endif
 import AVFoundation
+#if os(iOS)
+import StoreKit
+#endif
+
+/// The storefront is not the device locale or physical location. A completed
+/// read of nil is allowed; while the first read is pending use system speech.
+enum StorefrontFeaturePolicy {
+    enum State: Equatable {
+        case pending
+        case resolved(String?)
+        var allowsOptionalFeatures: Bool {
+            switch self {
+            case .pending: return false
+            case .resolved(let country): return country != "CHN"
+            }
+        }
+    }
+
+    static let changed = Notification.Name("StorefrontFeaturePolicy.changed")
+    #if DEBUG && targetEnvironment(simulator)
+    // XCTest can exercise the actual guards without changing StoreKit or any other task.
+    @TaskLocal static var testState: State?
+    #endif
+    #if os(iOS)
+    private static let lock = NSLock()
+    private static var state: State = .pending
+    private static var started = false
+
+    static func start() {
+        lock.lock()
+        guard !started else { lock.unlock(); return }
+        started = true
+        lock.unlock()
+        Task {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    for await _ in Storefront.updates {
+                        await refresh()
+                    }
+                }
+                await refresh()
+            }
+        }
+    }
+
+    // Serialize reads, including foreground refresh and StoreKit changes, so a
+    // late initial read cannot overwrite an update from a later read.
+    private actor Reader {
+        static let shared = Reader()
+        private var serial = 0
+        func refresh() async {
+            serial += 1
+            let ticket = serial
+            let next = State.resolved(await Storefront.current?.countryCode)
+            guard ticket == serial else { return }
+            StorefrontFeaturePolicy.apply(next)
+        }
+    }
+
+    static func refresh() async { await Reader.shared.refresh() }
+
+    private static func apply(_ next: State) {
+        lock.lock()
+        let previous = state
+        state = next
+        lock.unlock()
+        if previous != next {
+            DispatchQueue.main.async {
+                NotificationCenter.default.post(name: changed, object: nil)
+            }
+        }
+    }
+
+    static var isRestricted: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return state == .resolved("CHN")
+    }
+
+    static var allowsOptionalFeatures: Bool {
+        #if DEBUG && targetEnvironment(simulator)
+        if let testState { return testState.allowsOptionalFeatures }
+        #endif
+        lock.lock()
+        defer { lock.unlock() }
+        return state.allowsOptionalFeatures
+    }
+    #else
+    static var isRestricted: Bool { false }
+    static var allowsOptionalFeatures: Bool { true }
+    #endif
+
+    static func requireOptionalFeatures() throws {
+        guard allowsOptionalFeatures else { throw CancellationError() }
+    }
+}
+
+extension SpeakerSetting {
+    func effectiveForStorefront(allowsOptionalFeatures: Bool) -> SpeakerSetting {
+        guard !allowsOptionalFeatures, type == "VOICEVOX" || type == "IRODORI" else { return self }
+        // Buffered engines have different rate/pitch scales. Never rewrite Realm.
+        return SpeakerSetting(volume: volume, locale: locale)
+    }
+}
 
 struct SpeechBlockInfo {
     let speechText:String
@@ -131,7 +235,7 @@ enum SpeechEngineType: Int, CaseIterable {
     }
 
     /// 利用者に選ばせる対象(`any` は「全部選んだ」状態として組み立てるので出さない)。
-    static var selectableTypes: [SpeechEngineType] { return IrodoriConfiguration.supported ? [.avSpeechSynthesizer, .voicevox, .irodori] : [.avSpeechSynthesizer, .voicevox] }
+    static var selectableTypes: [SpeechEngineType] { guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return [.avSpeechSynthesizer] }; return IrodoriConfiguration.supported ? [.avSpeechSynthesizer, .voicevox, .irodori] : [.avSpeechSynthesizer, .voicevox] }
 
     /// 画面に出す名前。
     var localizedName: String {
@@ -155,6 +259,7 @@ enum SpeechLanguageEngineCatalog {
                         descriptors: [Descriptor] = descriptors) -> [SpeechEngineType] {
         var result: [SpeechEngineType] = systemLanguages.contains(language) ? [.avSpeechSynthesizer] : []
         let prefix = language.replacingOccurrences(of: "_", with: "-").split(separator: "-").first.map(String.init) ?? language
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return result }
         for item in descriptors where item.languages.contains(prefix) {
             if item.engine == .voicevox && !voicevox || item.engine == .irodori && !irodori { continue }
             if !result.contains(item.engine) { result.append(item.engine) }
@@ -888,8 +993,15 @@ class StoryTextClassifier {
     ///
     /// 索引作り(5000件超)はページごとにやると馬鹿にならないので、
     /// 何ページも続けて処理する時は作った物を使い回す。
-    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedSpeechModArray:[Character:[SpeechModSetting]], manualSnapshot: ManualDialogueSnapshot? = nil) -> [CombinedSpeechBlock] {
+    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedSpeechModArray:[Character:[SpeechModSetting]], manualSnapshot: ManualDialogueSnapshot? = nil, allowsOptionalFeatures: Bool = StorefrontFeaturePolicy.allowsOptionalFeatures) -> [CombinedSpeechBlock] {
         guard content.count > 0 else { return [] }
+        let allow = allowsOptionalFeatures
+        let defaultSpeaker = defaultSpeaker.effectiveForStorefront(allowsOptionalFeatures: allow)
+        let sectionConfigList = allow ? sectionConfigList : sectionConfigList.map {
+            SpeechSectionConfig(startText: $0.startText, endText: $0.endText,
+                                speakerSetting: $0.speakerSetting.effectiveForStorefront(allowsOptionalFeatures: false))
+        }
+        let manualSnapshot = manualSnapshot?.effectiveForStorefront(allowsOptionalFeatures: allow)
         
         //let startDate = Date()
         var result:[SpeechBlockInfo] = []
@@ -1489,11 +1601,11 @@ class StoryTextClassifier {
 
     /// 設定を渡してブロック分割する。まとめて処理する側はこちらを使う
     /// (設定の組み立てを小説ごとに1回で済ませられる)。
-    static func CategorizeStoryText(story:Story, settings:StorySpeechSettings, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
-        return CategorizeStoryText(prepared: PrepareStorySpeech(story: story, settings: settings), withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
+    static func CategorizeStoryText(story:Story, settings:StorySpeechSettings, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, allowsOptionalFeatures: Bool = StorefrontFeaturePolicy.allowsOptionalFeatures) -> [CombinedSpeechBlock] {
+        return CategorizeStoryText(prepared: PrepareStorySpeech(story: story, settings: settings), withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, allowsOptionalFeatures: allowsOptionalFeatures)
     }
 
-    static func CategorizeStoryText(prepared: PreparedStorySpeech, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
+    static func CategorizeStoryText(prepared: PreparedStorySpeech, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, allowsOptionalFeatures: Bool = StorefrontFeaturePolicy.allowsOptionalFeatures) -> [CombinedSpeechBlock] {
         let story = prepared.story
         let settings = prepared.settings
         // 本文に依らない分は settings が並べ替え済みで持っているので、
@@ -1506,11 +1618,11 @@ class StoryTextClassifier {
         if settings.isOverrideRubyEnabled {
             contentDependent.append(contentsOf: GenerateRubyModString(text: story.content, notRubyString: settings.notRubyCharactorStringArray, isDisableNarouRuby: settings.isDisableNarouRuby))
         }
-        return CategorizeStoryText(content: story.content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: settings.defaultSpeaker, sectionConfigList: settings.sectionConfigList, waitConfigList: settings.waitConfigList, indexedPreSortedSpeechModArray: settings.indexedPreSortedSpeechModArray, contentDependentSpeechModArray: contentDependent, manualSnapshot: prepared.manualSnapshot)
+        return CategorizeStoryText(content: story.content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: settings.defaultSpeaker, sectionConfigList: settings.sectionConfigList, waitConfigList: settings.waitConfigList, indexedPreSortedSpeechModArray: settings.indexedPreSortedSpeechModArray, contentDependentSpeechModArray: contentDependent, manualSnapshot: prepared.manualSnapshot, allowsOptionalFeatures: allowsOptionalFeatures)
     }
 
-    static func CategorizeStoryText(story:Story, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int) -> [CombinedSpeechBlock] {
-        return CategorizeStoryText(story: story, settings: RealmUtil.RealmBlock{realm in GatherStorySpeechSettings(realm:realm,novelID:story.novelID,page:story.chapterNumber)}, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount)
+    static func CategorizeStoryText(story:Story, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, allowsOptionalFeatures: Bool = StorefrontFeaturePolicy.allowsOptionalFeatures) -> [CombinedSpeechBlock] {
+        return CategorizeStoryText(story: story, settings: RealmUtil.RealmBlock{realm in GatherStorySpeechSettings(realm:realm,novelID:story.novelID,page:story.chapterNumber)}, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, allowsOptionalFeatures: allowsOptionalFeatures)
     }
     #endif
 
@@ -1550,10 +1662,10 @@ class StoryTextClassifier {
     /// 本文に依らない分を並べ替え済みで受け取る版。
     /// 本文ごとに変わる分(正規表現の展開結果とルビ)だけを並べ替えて併合する。
     /// 結果は上の版と同一になる(StoryTextClassifierSpeechModOrderTest で確認している)。
-    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedPreSortedSpeechModArray:[Character:[SpeechModSetting]], contentDependentSpeechModArray:[SpeechModSetting], manualSnapshot: ManualDialogueSnapshot? = nil) -> [CombinedSpeechBlock] {
+    static func CategorizeStoryText(content:String, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, defaultSpeaker:SpeakerSetting, sectionConfigList:[SpeechSectionConfig], waitConfigList:[SpeechWaitConfig], indexedPreSortedSpeechModArray:[Character:[SpeechModSetting]], contentDependentSpeechModArray:[SpeechModSetting], manualSnapshot: ManualDialogueSnapshot? = nil, allowsOptionalFeatures: Bool = StorefrontFeaturePolicy.allowsOptionalFeatures) -> [CombinedSpeechBlock] {
         let expanded = SpeechModArraySort(speechModArray: ExpandSpeechModArray(content: content, speechModArray: contentDependentSpeechModArray))
         let indexed = MergeIntoIndexedSpeechModArray(indexedPreSortedSpeechModArray, sortedContentDependentArray: expanded)
 
-        return CategorizeStoryText(content: content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: defaultSpeaker, sectionConfigList: sectionConfigList, waitConfigList: waitConfigList, indexedSpeechModArray: indexed, manualSnapshot: manualSnapshot)
+        return CategorizeStoryText(content: content, withMoreSplitTargets: withMoreSplitTargets, moreSplitMinimumLetterCount: moreSplitMinimumLetterCount, defaultSpeaker: defaultSpeaker, sectionConfigList: sectionConfigList, waitConfigList: waitConfigList, indexedSpeechModArray: indexed, manualSnapshot: manualSnapshot, allowsOptionalFeatures: allowsOptionalFeatures)
     }
 }

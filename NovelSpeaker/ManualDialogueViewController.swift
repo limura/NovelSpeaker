@@ -2227,7 +2227,9 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let aiItem=UIBarButtonItem(title:"AI",style:.plain,target:self,action:#selector(openAIAttribution))
         aiItem.accessibilityLabel=NSLocalizedString("IrodoriL10n_Ask_AI_to_infer_dialogue_speakers", value: "Ask AI to infer dialogue speakers", comment: "Irodori and AI interface");aiItem.accessibilityIdentifier="ManualDialogueAI"
         peopleItem.accessibilityIdentifier="ManualDialoguePeople"
-        navigationItem.rightBarButtonItems = [peopleItem, aiItem]
+        updateStorefrontButtons(people: peopleItem, ai: aiItem)
+        NotificationCenter.default.addObserver(self, selector: #selector(storefrontChanged), name: StorefrontFeaturePolicy.changed, object: nil)
+        storefrontButtons = (peopleItem, aiItem)
         let tap = UITapGestureRecognizer(target: self, action: #selector(tapDocument(_:)))
         tap.delegate = self; documentView.addGestureRecognizer(tap)
         documentView.didLayout = { [weak self] in self?.updateGutter() }
@@ -2239,6 +2241,19 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
             if self.refreshOrdinaryBatch(){self.preparePage()}
         }
         RestartObservers()
+    }
+    private var storefrontButtons: (UIBarButtonItem, UIBarButtonItem)?
+    private func updateStorefrontButtons(people: UIBarButtonItem, ai: UIBarButtonItem) {
+        navigationItem.rightBarButtonItems = StorefrontFeaturePolicy.allowsOptionalFeatures ? [people, ai] : [people]
+    }
+    @objc private func storefrontChanged() {
+        if let (people, ai) = storefrontButtons { updateStorefrontButtons(people: people, ai: ai) }
+        refreshStorefrontBatchBar()
+    }
+    private func refreshStorefrontBatchBar() {
+        let visible = StorefrontFeaturePolicy.allowsOptionalFeatures && ordinaryBatchDraft != nil
+        batchBar.isHidden = !visible
+        batchBarHeight?.constant = visible ? 44 : 0
     }
     deinit { RealmObserverHandler.shared.RemoveDelegate(delegate: self);if let userImageToken{NotificationCenter.default.removeObserver(userImageToken)};if let batchLeaseToken{NotificationCenter.default.removeObserver(batchLeaseToken)} }
     func StopObservers() { tokens.removeAll(); preparation = UUID() }
@@ -2755,8 +2770,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         let draft=ordinaryBatchDraft
         batchResumeButton.isHidden = draft==nil
         batchSummaryButton.isHidden = draft==nil
-        let visible = draft != nil
-        batchBar.isHidden = !visible;batchBarHeight?.constant=visible ? 44:0
+        refreshStorefrontBatchBar()
         recordFeedbackGeometry()
     }
     @objc private func previousPage() { if previousButton.isEnabled { savePosition(); chapterNumber -= 1; preparePage() } }
@@ -3064,6 +3078,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
 
     @available(iOS 16, *)
     private func openBatchAnalysis(testingStore:AIConnectionStore?=nil,testingCompatible:AICompatibleConnection?=nil,directlyResume:Bool=false) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         // Overview is part of this editor's flow. Share its lease and keep the
         // resumable work intact while the overview is on top.
         if !ownsOrdinaryBatch {ownsOrdinaryBatch=ordinaryBatchStore.acquire(novelID,owner:ordinaryBatchOwner)}
@@ -3681,6 +3696,7 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
         tableView.accessibilityIdentifier = "ManualDialoguePeople"
         tableView.rowHeight = UITableView.automaticDimension; tableView.estimatedRowHeight = 64
         updateNavigation()
+        NotificationCenter.default.addObserver(self, selector: #selector(storefrontChanged), name: StorefrontFeaturePolicy.changed, object: nil)
         editor?.observePeopleAudition { [weak self] in self?.syncPreviewButtons() }
         backgroundToken = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.editor?.stopPeopleAudition() }
     }
@@ -3700,6 +3716,7 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             UIAccessibility.post(notification: .layoutChanged, argument: button)
         }
     }
+    @objc private func storefrontChanged() { updateNavigation() }
     @objc private func inferPeople(){editor?.openAIAnalysis(mode:.people)}
     @objc private func addPerson() { editor?.addPerson() }
     @objc private func stopPreview() { editor?.stopPeopleAudition() }
@@ -3729,9 +3746,10 @@ private final class ManualDialoguePeopleViewController: UITableViewController {
             let add=UIButton(type:.system);add.setImage(UIImage(systemName:"plus"),for:.normal)
             add.accessibilityLabel=NSLocalizedString("Dialogue_AddPersonAccessibility",value:"Add character",comment:"");add.accessibilityIdentifier="ManualPeopleAdd"
             add.addTarget(self,action:#selector(addPerson),for:.touchUpInside)
-            let stack=UIStackView(arrangedSubviews:[ai,edit,add]);stack.axis = .horizontal;stack.distribution = .fillProportionally
-            for button in [ai,edit,add] { button.widthAnchor.constraint(greaterThanOrEqualToConstant:44).isActive=true;button.heightAnchor.constraint(equalToConstant:44).isActive=true }
-            stack.frame.size=CGSize(width:144,height:44)
+            let buttons = StorefrontFeaturePolicy.allowsOptionalFeatures ? [ai,edit,add] : [edit,add]
+            let stack=UIStackView(arrangedSubviews:buttons);stack.axis = .horizontal;stack.distribution = .fillProportionally
+            for button in buttons { button.widthAnchor.constraint(greaterThanOrEqualToConstant:44).isActive=true;button.heightAnchor.constraint(equalToConstant:44).isActive=true }
+            stack.frame.size=CGSize(width:48 * buttons.count,height:44)
             navigationItem.rightBarButtonItems=[UIBarButtonItem(customView:stack)]
             deleteItem=nil;toolbarItems=nil;navigationController?.setToolbarHidden(true,animated:false)
         }

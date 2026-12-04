@@ -83,16 +83,21 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         addNotificationCenter()
+        refreshStorefrontRows()
         updateRequiredSettingsRepairRow()
     }
     
+    private func refreshStorefrontRows() {
+        ["StorefrontBufferedAudio", "StorefrontAI"].forEach { form.sectionBy(tag: $0)?.evaluateHidden() }
+    }
+
     func handleAppInformationLogAction(action: AppInformationLogAction) {
         if action.actionType == NovelDownloadWriteDiagnostic.actionType {
             presentNovelDownloadDiagnosticMail(action: action)
             return
         }
         // 音声モデルが無いまま読み上げた時のお知らせから、取得画面へ。
-        if let styleId = VoicevoxMissingModelNotice.styleId(from: action) {
+        if StorefrontFeaturePolicy.allowsOptionalFeatures, let styleId = VoicevoxMissingModelNotice.styleId(from: action) {
             let manageViewController = VoicevoxVoiceModelManageViewController()
             self.navigationController?.pushViewController(manageViewController, animated: true)
             // 画面が出てから、その話者の音声モデルの取得を促す。
@@ -230,6 +235,9 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     
     // TODO: バックアップファイルからのデータ読み込み完了後にこの Notification を呼ぶ
     func addNotificationCenter(){
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: StorefrontFeaturePolicy.changed, queue: .main) { [weak self] _ in
+            self?.refreshStorefrontRows()
+        }
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: Notification.Name.NovelSpeaker.GlobalStateChanged, queue: .main) { (notification) in
             DispatchQueue.main.async {
                 self.form.removeAll()
@@ -1711,6 +1719,8 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
             }
             form +++ section
             section = Section(NSLocalizedString("IrodoriUI_AudioSection", comment: ""))
+            section.tag = "StorefrontBufferedAudio"
+            section.hidden = Condition.function([], { _ in !StorefrontFeaturePolicy.allowsOptionalFeatures })
             section <<< ButtonRow() {
                 $0.title = NSLocalizedString("PreGeneratedAudio_Settings", comment: "")
                 $0.cell.textLabel?.numberOfLines = 0
@@ -1735,6 +1745,8 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
             form +++ section
             if #available(iOS 16, *) {
                 let aiSection = Section("AI")
+                aiSection.tag = "StorefrontAI"
+                aiSection.hidden = Condition.function([], { _ in !StorefrontFeaturePolicy.allowsOptionalFeatures })
                 aiSection <<< ButtonRow() {
                     $0.title = NSLocalizedString("IrodoriL10n_AI_connections", value: "AI connections", comment: "Irodori and AI interface")
                     $0.cell.textLabel?.numberOfLines = 0

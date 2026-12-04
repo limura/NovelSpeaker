@@ -142,6 +142,19 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
         let center = NotificationCenter.default
         center.addObserver(self, selector: #selector(audioEngineConfigurationDidChange(notification:)),
                            name: .AVAudioEngineConfigurationChange, object: nil)
+        center.addObserver(self, selector: #selector(storefrontDidChange), name: StorefrontFeaturePolicy.changed, object: nil)
+    }
+
+    @objc private func storefrontDidChange() {
+        guard StorefrontFeaturePolicy.isRestricted, m_IsUtteranceActive, !isUsingFallbackSpeaker else { return }
+        let text = currentSpeechText
+        let wasPaused = m_IsPaused
+        if !wasPaused && !text.isEmpty {
+            Stop()
+            performSpeech(text: text)
+        } else {
+            playerNode.pause()
+        }
     }
 
     /// 直近で「出力先が変わった」通知が来た時刻(どの話者のエンジン宛かは問わない)。
@@ -291,6 +304,10 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
         currentSpeechText = text
         generation += 1
         let myGeneration = generation
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else {
+            speakWithFallbackSpeaker(text: text, generation: myGeneration)
+            return
+        }
         let session = synthesisSession ?? VoicevoxCore.shared.newSynthesisSession()
 
         // 今まさに再生に必要な合成なので、優先度は先行合成(.utility)より高くしておく
@@ -313,6 +330,10 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
                 #endif
                 await MainActor.run {
                     guard myGeneration == self.generation else { return }
+                    if !StorefrontFeaturePolicy.allowsOptionalFeatures {
+                        self.speakWithFallbackSpeaker(text: text, generation: myGeneration)
+                        return
+                    }
                     self.m_IsUtteranceActive = false
                     if self.styleId == IrodoriConfiguration.styleID {
                         #if !targetEnvironment(macCatalyst)
@@ -429,6 +450,11 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
 
     // A failed standard engine never follows the standard setting again: it resolves to system speech.
     func makeFallbackSpeaker(standard supplied: SpeakerSetting? = nil) -> SpeechEngineSpeaking {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else {
+            let speaker = Speaker()
+            speaker.voice = SystemVoiceSelection.osFallback(language: fallbackLanguage)
+            return speaker
+        }
         if styleId == IrodoriConfiguration.styleID {
             let speaker = Speaker()
             speaker.voice = SystemVoiceSelection.individualFallbackVoice(identifier: individualFallbackVoiceIdentifier, language: fallbackLanguage)
@@ -474,6 +500,10 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
 
     private func playBuffer(_ buffer: AVAudioPCMBuffer, generation myGeneration: Int, text: String) {
         guard myGeneration == generation else { return }
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else {
+            speakWithFallbackSpeaker(text: text, generation: myGeneration)
+            return
+        }
         do {
             try startEngineIfNeeded(format: buffer.format)
         } catch {
@@ -766,6 +796,12 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
     }
 
     func Resume() {
+        if !StorefrontFeaturePolicy.allowsOptionalFeatures && !isUsingFallbackSpeaker {
+            let text = currentSpeechText
+            Stop()
+            if !text.isEmpty { performSpeech(text: text) }
+            return
+        }
         if isUsingFallbackSpeaker {
             m_IsPaused = false
             fallbackSpeaker?.Resume()

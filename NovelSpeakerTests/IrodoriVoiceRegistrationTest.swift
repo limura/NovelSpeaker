@@ -754,7 +754,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         let store: IrodoriVoiceAssetStore
         let viewModel: IrodoriVoiceRegistrationModel
         let previous: Any?
-        init(backend: IrodoriVoicePreparing) throws {
+        init(backend: IrodoriVoicePreparing, isForeground: @escaping () -> Bool = { UIApplication.shared.applicationState == .active }) throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
             try FileManager.default.createDirectory(at: IrodoriConfiguration.directory, withIntermediateDirectories: true)
@@ -768,7 +768,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
             try localRealm.write { localRealm.add(speaker) }
             store = IrodoriVoiceAssetStore(originalsDirectory: root.appendingPathComponent("originals")); store.refresh(realm: realm)
             let config = realm.configuration
-            viewModel = IrodoriVoiceRegistrationModel(speakerID: "fixture", backend: backend, store: store, realmProvider: { try Realm(configuration: config) })
+            viewModel = IrodoriVoiceRegistrationModel(speakerID: "fixture", backend: backend, store: store, realmProvider: { try Realm(configuration: config) }, isForeground: isForeground)
         }
         func cleanup() {
             viewModel.close()
@@ -1569,7 +1569,7 @@ final class IrodoriVoiceRegistrationNativeTest: XCTestCase {
 #if targetEnvironment(simulator)
 extension IrodoriVoiceRegistrationTest {
     @MainActor func testGeneratedSourceAutomaticallyPreviewsButDoesNotAdoptAndRetainsOldCandidateWhilePreparing() async throws {
-        let backend = Backend(delay: 80_000_000), fixture = try Fixture(backend: backend)
+        let backend = Backend(delay: 80_000_000), fixture = try Fixture(backend: backend, isForeground: { true })
         defer { fixture.cleanup() }
         let model = fixture.viewModel; model.activate(); try await wait { model.capabilities != nil }
         XCTAssertEqual(model.sampleText, "窓のそばに読みかけの本があります。")
@@ -1589,7 +1589,7 @@ extension IrodoriVoiceRegistrationTest {
         defer { fixture.cleanup() }
         let config = fixture.realm.configuration
         let model = IrodoriVoiceRegistrationModel(speakerID: "fixture", backend: backend, store: fixture.store,
-            realmProvider: { try Realm(configuration: config) }, allowsAutomaticAudition: { false })
+            realmProvider: { try Realm(configuration: config) }, isForeground: { false })
         defer { model.close() }
         model.activate(); try await wait { model.capabilities != nil }
         model.prepare(); try await wait { !model.busy }
@@ -1637,7 +1637,7 @@ extension IrodoriVoiceRegistrationTest {
 #if targetEnvironment(simulator)
 extension IrodoriVoiceRegistrationTest {
     @MainActor func testShareDismissalCleansArchiveAfterSheetClearsItsBinding() async throws {
-        let fixture = try Fixture(backend: Backend()); defer { fixture.cleanup() }
+        let fixture = try Fixture(backend: Backend(), isForeground: { true }); defer { fixture.cleanup() }
         let model = fixture.viewModel; model.activate(); try await wait { model.capabilities != nil }
         model.prepare(); try await wait { !model.busy }; model.stopAudio(); model.adopt(); try await wait { !model.busy }
         try await wait { model.rows.contains { $0.id == model.lastRegisteredID } }

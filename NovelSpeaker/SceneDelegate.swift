@@ -80,6 +80,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidBecomeActive(_ scene: UIScene) {
+        Task { await StorefrontFeaturePolicy.refresh() }
         #if DEBUG && IRODORI_LOCAL_AUTHORED_PREVIEW && os(iOS)
         if DeveloperAuthoredProfile.selectedBundle { return }
         #endif

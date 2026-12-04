@@ -990,7 +990,9 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         if let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: self.storyID) {
             updatePlayngInfo(realm: realm, story: story)
             // story をここでも参照するので怪しくこの if の中に入れます
-            if self.isNeedApplySpeechConfigs {
+            // A chapter opened under a different storefront must be prepared again on
+            // the next start. Do not replace the block array during playback.
+            if self.isNeedApplySpeechConfigs || (!self.isPlayng && self.speaker.storyNeedsStorefrontRefresh) {
                 self.ApplyStoryToSpeaker(story: story, withMoreSplitTargets: self.withMoreSplitTargets, moreSplitMinimumLetterCount: self.moreSplitMinimumLetterCount, readLocation: story.readLocation(realm: realm))
                 self.isNeedApplySpeechConfigs = false
             }

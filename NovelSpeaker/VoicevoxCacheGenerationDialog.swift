@@ -13,6 +13,7 @@ enum VoicevoxCacheGenerationDialog {
 
     /// 生成中なら「進捗と停止」、そうでなければ「開始の確認」を出す。
     static func present(on viewController: UIViewController, novelID: String) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         if VoicevoxCacheGenerator.shared.runningNovelID == novelID {
             presentStopConfirmation(on: viewController, novelID: novelID)
             return

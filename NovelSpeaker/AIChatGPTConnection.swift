@@ -32,6 +32,7 @@ extension AIConnectionHTTP {
     }
     func sendMetadata(_ request:URLRequest)async throws->(Data,Int){try await perform(request,policy:Self.metadataTimeoutPolicy,dedicated:true)}
     private func perform(_ request:URLRequest,policy:(request:TimeInterval,resource:TimeInterval),dedicated:Bool)async throws->(Data,Int) {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         guard policy.request.isFinite,policy.request>0 else{throw AIConnectionError.invalid_timeout}
         var bounded=request;bounded.timeoutInterval=policy.request
         let target=dedicated ? Self.makeSession(request:policy.request,resource:policy.resource,protocolClasses:protocolClasses) : session
@@ -40,6 +41,7 @@ extension AIConnectionHTTP {
         guard let response=response as? HTTPURLResponse else{throw AIConnectionError.unexpected_http}
         var data=Data()
         for try await byte in bytes {try Task.checkCancellation();guard data.count<2_000_000 else{throw AIConnectionError.response_too_large};data.append(byte)}
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         return(data,response.statusCode)
     }
 }
@@ -73,7 +75,7 @@ struct AIChatGPTDiscovery {
     }
     func cancel() {generation=UUID();browser.cancel();busyID=nil}
     private func check(_ ticket:UUID)throws {try Task.checkCancellation();guard ticket==generation else{throw CancellationError()}}
-    private func start(_ id:UUID)throws->UUID {guard busyID==nil else{throw AIConnectionError.busy};generation=UUID();busyID=id;message=nil;return generation}
+    private func start(_ id:UUID)throws->UUID {try StorefrontFeaturePolicy.requireOptionalFeatures();guard busyID==nil else{throw AIConnectionError.busy};generation=UUID();busyID=id;message=nil;return generation}
     private func finish(_ ticket:UUID) {if ticket==generation{busyID=nil}}
     private func fetch(_ request:URLRequest,ticket:UUID)async throws->Data {
         let (data,status)=try await http.send(request);try check(ticket)

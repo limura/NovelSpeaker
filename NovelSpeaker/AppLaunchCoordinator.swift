@@ -80,7 +80,6 @@ final class AppLaunchCoordinator: NSObject {
         #if !targetEnvironment(macCatalyst)
         if !NiftyUtility.isTesting() {
             IrodoriVoiceAssetStore.shared.startObserving()
-            Task.detached(priority: .utility) { try? IrodoriVoiceAssetStore.shared.prepareModel() }
         }
         #endif
         PhoneWidgetDataUpdater.startObserving()
@@ -97,38 +96,45 @@ final class AppLaunchCoordinator: NSObject {
             RealmSpeakerSetting.ClearCachedBestVoiceIdentifier()
         }
         #endif
-        if !NiftyUtility.isTesting() {
-            Task {
-                // 使われない音声モデルの取り残しを掃除する。
-                // 新しい形式を置いた直後に消しているので普通は何も無いが、
-                // その最中にアプリが落ちると60MB級が居座ってしまうため、念のため。
-                // (ディレクトリを2回読むだけなので、何も無ければ一瞬で終わる)
-                let freed = VoicevoxVoiceModelStore.shared.removeSupersededDuplicates()
-                if freed > 0 {
-                    AppInformationLogger.AddLog(
-                        message: "使われていない音声モデルを片付けました(\(freed / 1024 / 1024)MB)",
-                        isForDebug: true)
-                }
-                // 音に影響する入力が変わって版が上がった時、古い版を丸ごと捨てる。
-                // これが無いと「辞書を直したのに古い音が鳴り続ける」事になる。
-                // 「読みの修正」で指定された VOICEVOX 用の読みとアクセントを先に組み立てる。
-                // ディスクキャッシュの鍵にはこれが混ざるので、この後の後始末や
-                // setUp より**前**に済ませておかないと、鍵の食い違いで
-                // 作り置きを取り違える(古い方を消してしまう)。
-                // 配布されている音声モデルの一覧を取り直す。
-                // 新しいキャラが増えた時にアプリの更新を待たせないため。
-                // 取れなくても同梱の一覧を使うので、ここで失敗しても支障は無い。
-                await VoicevoxVoiceModelCatalogLoader.refreshRemoteFile()
-                NovelSpeakerUtility.ReloadVoicevoxUserDictionary()
-                let staleAudio = VoicevoxDiskCacheStore.shared.removeOutdatedLayouts()
-                if staleAudio > 0 {
-                    AppInformationLogger.AddLog(
-                        message: "古い作り方のVOICEVOX音声を片付けました(\(staleAudio / 1024 / 1024)MB)",
-                        isForDebug: true)
-                }
-                await VoicevoxCore.setUpFromBundleIfNeeded()
-            }
+    }
+
+    @nonobjc @MainActor
+    static func prepareOptionalAudio() async {
+        guard !NiftyUtility.isTesting(), !Task.isCancelled,
+              StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+        #if !targetEnvironment(macCatalyst)
+        _ = await Task.detached(priority: .utility) { try? IrodoriVoiceAssetStore.shared.prepareModel() }.value
+        #endif
+        guard !Task.isCancelled, StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+        // 使われない音声モデルの取り残しを掃除する。
+        // 新しい形式を置いた直後に消しているので普通は何も無いが、
+        // その最中にアプリが落ちると60MB級が居座ってしまうため、念のため。
+        // (ディレクトリを2回読むだけなので、何も無ければ一瞬で終わる)
+        let freed = VoicevoxVoiceModelStore.shared.removeSupersededDuplicates()
+        if freed > 0 {
+            AppInformationLogger.AddLog(
+                message: "使われていない音声モデルを片付けました(\(freed / 1024 / 1024)MB)",
+                isForDebug: true)
         }
+        // 音に影響する入力が変わって版が上がった時、古い版を丸ごと捨てる。
+        // これが無いと「辞書を直したのに古い音が鳴り続ける」事になる。
+        // 「読みの修正」で指定された VOICEVOX 用の読みとアクセントを先に組み立てる。
+        // ディスクキャッシュの鍵にはこれが混ざるので、この後の後始末や
+        // setUp より**前**に済ませておかないと、鍵の食い違いで
+        // 作り置きを取り違える(古い方を消してしまう)。
+        // 配布されている音声モデルの一覧を取り直す。
+        // 新しいキャラが増えた時にアプリの更新を待たせないため。
+        // 取れなくても同梱の一覧を使うので、ここで失敗しても支障は無い。
+        await VoicevoxVoiceModelCatalogLoader.refreshRemoteFile()
+        guard !Task.isCancelled, StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+        NovelSpeakerUtility.ReloadVoicevoxUserDictionary()
+        let staleAudio = VoicevoxDiskCacheStore.shared.removeOutdatedLayouts()
+        if staleAudio > 0 {
+            AppInformationLogger.AddLog(
+                message: "古い作り方のVOICEVOX音声を片付けました(\(staleAudio / 1024 / 1024)MB)",
+                isForDebug: true)
+        }
+        await VoicevoxCore.setUpFromBundleIfNeeded()
     }
 
     /// 前回の実行が強制終了で終わっていた場合に、控えておいた読み上げ位置を栞へ書き戻す。

@@ -1255,6 +1255,7 @@ class NovelSpeakerUtility: NSObject {
 
     // The Scene (cold/warm Open In), legacy app delegate and document picker share this route.
     @discardableResult static func ProcessIrodoriVoiceArchive(url: URL) -> Bool {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return false }
         let scoped = url.startAccessingSecurityScopedResource()
         Task { @MainActor in
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }

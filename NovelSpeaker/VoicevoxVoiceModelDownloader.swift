@@ -97,6 +97,10 @@ final class VoicevoxVoiceModelDownloader: NSObject {
     func resumePendingDownloadsIfNeeded() {
         session.getAllTasks { [weak self] tasks in
             guard let self = self else { return }
+            if StorefrontFeaturePolicy.isRestricted {
+                tasks.forEach { $0.cancel() }
+                return
+            }
             // OS が引き継いでいるタスクがあれば、それが「走っている物」。
             if let running = tasks.compactMap({ $0 as? URLSessionDownloadTask }).first {
                 self.taskLock.lock()
@@ -260,6 +264,7 @@ final class VoicevoxVoiceModelDownloader: NSObject {
     }
 
     private func startNextIfPossible() {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard let request = queue.startNext() else { return }
         let allowsCellularAccess = Self.allowsCellularAccess
         let urlRequest = VoicevoxVoiceModelDownloadPolicy.urlRequest(

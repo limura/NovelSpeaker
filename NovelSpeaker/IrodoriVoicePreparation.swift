@@ -106,7 +106,8 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
         return try await operation()
     }
     func prepare(source: URL?, generation: IrodoriVoiceGenerationParameters?, directory: URL) async throws -> IrodoriPreparedVoice {
-        try await withBackend {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
+        return try await withBackend {
             try await VoicevoxCore.shared.withIrodoriVoicePreparation {
                 let fm = FileManager.default
                 let scoped = source?.startAccessingSecurityScopedResource() ?? false
@@ -155,7 +156,7 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
         }
     }
     func audition(voice: URL?, identifier: String?, text: String) async throws -> Data {
-        try await withBackend {
+        return try await withBackend {
             try await VoicevoxCore.shared.withIrodoriVoicePreparation {
                 try await IrodoriRuntime.shared.synthesizeWithOwnedModel(text: text, voiceIdentifier: identifier, referenceOverride: voice)
             }

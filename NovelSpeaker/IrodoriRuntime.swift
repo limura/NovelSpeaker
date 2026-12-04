@@ -378,6 +378,9 @@ final class IrodoriRuntime: @unchecked Sendable {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.setForeground(false) })
         }
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.setForeground(true) })
+        observers.append(NotificationCenter.default.addObserver(forName: StorefrontFeaturePolicy.changed, object: nil, queue: .main) { [weak self] _ in
+            if StorefrontFeaturePolicy.isRestricted { self?.cancel() }
+        })
     }
     private func setForeground(_ value: Bool) {
         lock.lock(); foreground = value
@@ -425,6 +428,7 @@ final class IrodoriRuntime: @unchecked Sendable {
         try await synthesizeResultWithOwnedModel(text: generation.text, generation: generation)
     }
     private func synthesizeResultWithOwnedModel(text: String, voiceIdentifier: String? = nil, generation: IrodoriVoiceGenerationParameters? = nil, referenceOverride: URL? = nil) async throws -> GeneratedAudio {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         try Task.checkCancellation()
         let voiceLease = try IrodoriVoiceAssetStore.shared.beginUse(voiceIdentifier)
         defer { withExtendedLifetime(voiceLease) {} }
@@ -462,6 +466,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                     print("[IrodoriFlow] runtime.begin id=\(flowID) t=\(Date().timeIntervalSince1970) foreground=\(self.canGenerate) chars=\(text.count) model_cached=\(self.loadedModel == resolvedInput.modelSHA256) ownership=\(allocationOwner ?? "none") model=\(resolvedInput.modelSHA256.prefix(12))")
                     #endif
                     try cancellation.check()
+                    try StorefrontFeaturePolicy.requireOptionalFeatures()
                     guard IrodoriConfiguration.supported || self.testingCPU else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later", value: "Irodori-TTS requires Apple GPU Family 7 or later (A14 or M1 and later).", comment: "Irodori and AI interface")) }
                     guard self.canGenerate else { throw IrodoriBackgroundAudioExhausted() }
                     guard !capturedConfig.model.isEmpty else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_Import_an_Irodori_TTS_model_in_settings", value: "Import an Irodori-TTS model in settings.", comment: "Irodori and AI interface")) }
@@ -515,6 +520,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                     for input in chunks {
                         let chunk = input.text
                         try cancellation.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
                         guard self.canGenerate else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_Irodori_TTS_synthesis_stopped_because_the_app_entered_the_background", value: "Irodori-TTS: synthesis stopped because the app entered the background.", comment: "Irodori and AI interface")) }
                         var req: OpaquePointer?
                         try irodoriChecked(speech_request_new(self.model, &req))
@@ -527,7 +533,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                         if let speed = generation?.speed { try irodoriChecked(speech_request_set_float(req, SPEECH_OPT_SPEED, speed)) }
                         if let weight = generation?.captionWeight { try irodoriChecked(speech_request_set_float(req, SPEECH_OPT_CFG_SCALE_INSTRUCTIONS, weight)) }
                         self.lock.lock(); self.request = req
-                        if !self.foreground || cancellation.isCancelled { speech_request_cancel(req) }
+                        if !self.foreground || cancellation.isCancelled || !StorefrontFeaturePolicy.allowsOptionalFeatures { speech_request_cancel(req) }
                         self.lock.unlock()
                         let sink = IrodoriPCMSink()
                         #if DEBUG
@@ -557,6 +563,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                         }
                     }
                     try cancellation.check()
+                    try StorefrontFeaturePolicy.requireOptionalFeatures()
                     guard capturedConfig.revision == IrodoriConfiguration.current.revision else { throw CancellationError() }
                     if generation == nil && referenceOverride == nil, resolvedInput.signature != IrodoriVoiceIdentity.signature(voiceIdentifier: voiceIdentifier) { throw CancellationError() }
                     let wav = try generation == nil ? Self.wav(pcm, rate: self.sampleRate) : Self.referenceWav(pcm, rate: self.sampleRate)
@@ -598,6 +605,7 @@ final class IrodoriRuntime: @unchecked Sendable {
     /// Caller holds the same native-model lease as playback. The encoder call has no
     /// native cancellation API; cancellation discards its output when it returns.
     func makeVoiceWithOwnedModel(reference: URL, destination: URL) async throws {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         let config = IrodoriConfiguration.current
         let cancellation = IrodoriCancellation()
         try await withTaskCancellationHandler(operation: {
@@ -608,6 +616,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                     defer { if !finished && ownsDestination { try? FileManager.default.removeItem(at: destination) } }
                     do {
                         try cancellation.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
                         guard self.canGenerate, !config.model.isEmpty,
                               !FileManager.default.fileExists(atPath: destination.path) else { throw IrodoriAssetFailure(code: "model") }
                         ownsDestination = true
@@ -620,6 +629,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                             try irodoriChecked(speech_voice_make(IrodoriConfiguration.directory.appendingPathComponent(config.model).path, reference.path, destination.path, params))
                         }
                         try cancellation.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
                         guard self.canGenerate, config.revision == IrodoriConfiguration.current.revision else { throw CancellationError() }
                         finished = true; continuation.resume()
                     } catch { continuation.resume(throwing: error) }

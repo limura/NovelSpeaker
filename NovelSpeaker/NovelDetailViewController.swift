@@ -60,6 +60,8 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
         VoicevoxCacheGenerationDialog.present(on: self, novelID: novelID)
     }
 
+    @objc private func storefrontDidChange() { form.rowBy(tag: Self.voicevoxCacheRowTag)?.evaluateHidden() }
+
     @objc private func voicevoxCacheProgressDidChange() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
@@ -78,6 +80,7 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
         super.viewDidLoad()
 
         self.title = NSLocalizedString("NovelDetailViewController_PageTitle", comment: "小説の詳細")
+        NotificationCenter.default.addObserver(self, selector: #selector(storefrontDidChange), name: StorefrontFeaturePolicy.changed, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(voicevoxCacheProgressDidChange), name: VoicevoxCacheGenerator.progressDidChangeNotification, object: nil)
         createCells()
         observeNovel()
@@ -539,6 +542,7 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
             // 読み上げが途切れ途切れになる。事前に作って置いておく以外に手が無い。
             if VoicevoxCore.isAvailableOnThisOS {
                 actionSection <<< ButtonRow(Self.voicevoxCacheRowTag) {
+                    $0.hidden = Condition.function([], { _ in !StorefrontFeaturePolicy.allowsOptionalFeatures })
                     $0.title = Self.voicevoxCacheRowTitle(novelID: self.novelID)
                     $0.cell.textLabel?.numberOfLines = 0
                 }.cellUpdate({ [weak self] cell, _ in

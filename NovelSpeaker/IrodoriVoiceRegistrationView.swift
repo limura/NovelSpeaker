@@ -73,7 +73,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
                 }
                 do {
                     let output = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
-                    guard !closed, !Task.isCancelled, UIApplication.shared.applicationState == .active else {
+                    guard !closed, !Task.isCancelled, isForeground(), StorefrontFeaturePolicy.allowsOptionalFeatures else {
                         try? FileManager.default.removeItem(at: output.directory); return
                     }
                     shareDirectory = output.directory; shareOutput = output
@@ -82,6 +82,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         } catch { busy = false; archiveWork = false; reportLibraryError(error) }
     }
     func importSharedVoice(_ source: URL) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy else { return }
         guard IrodoriVoiceAssetStore.isVoiceArchive(source) else { status = NSLocalizedString("IrodoriShare_DedicatedRequired", comment: ""); return }
         stopAudio(); busy = true; archiveWork = true; batchWorking = true; batchProgress = NSLocalizedString("IrodoriBatch_ImportPreparing", comment: "")
@@ -180,7 +181,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
             guard let self else { return }
             defer { busy = false; archiveWork = false; batchWorking = false; work = nil; reload() }
             for (row, name) in jobs {
-                if Task.isCancelled || closed { break }
+                if Task.isCancelled || closed || !StorefrontFeaturePolicy.allowsOptionalFeatures { break }
                 let token = tokens[row.id]!
                 if let existing = speakerCreationRequests[token] {
                     batchResults.append(.init(id: row.id, name: name, speakerID: existing, error: nil))
@@ -214,7 +215,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
                 }
                 do {
                     let output = try await withTaskCancellationHandler(operation: { try await worker.value }, onCancel: { worker.cancel() })
-                    guard !closed, !Task.isCancelled, UIApplication.shared.applicationState == .active else { try? FileManager.default.removeItem(at: output.directory); return }
+                    guard !closed, !Task.isCancelled, isForeground(), StorefrontFeaturePolicy.allowsOptionalFeatures else { try? FileManager.default.removeItem(at: output.directory); return }
                     shareDirectory = output.directory; shareOutput = output
                 } catch { reportLibraryError(error) }
             }
@@ -358,6 +359,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         status = NSLocalizedString("IrodoriL10n_Set_the_source_audio_playback_position_as_the", value: "Set the source audio playback position as the ", comment: "Irodori and AI interface") + (start ? NSLocalizedString("IrodoriL10n_start", value: "start", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_end", value: "end", comment: "Irodori and AI interface")) + NSLocalizedString("IrodoriL10n_point_Preview_the_changed_range_again", value: " point. Preview the changed range again.", comment: "Irodori and AI interface")
     }
     func auditionSource() {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy, let url = candidate?.audition else { return }
         stopAudio()
         do { try play(Data(contentsOf: url)) }
@@ -375,6 +377,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     func isAuditionActive(_ row: IrodoriVoiceAssetRow) -> Bool { auditioningVoiceID == row.id && (busy || playing) }
     func canAudition(_ row: IrodoriVoiceAssetRow) -> Bool { isAuditionActive(row) || (!busy && !playing && auditioningVoiceID == nil && row.state == .ready) }
     func toggleAudition(_ row: IrodoriVoiceAssetRow) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         if isAuditionActive(row) { stopLibraryAudition() }
         else if canAudition(row) { audition(row: row) }
     }
@@ -403,12 +406,12 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     private var closed = false
     private var preparationSerial: UInt64 = 0
     private var preserveMediaOnCancellation = false
-    private let allowsAutomaticAudition: () -> Bool
+    private let isForeground: () -> Bool
     init(speakerID: String? = nil, backend: IrodoriVoicePreparing = IrodoriNativeVoicePreparer(), store: IrodoriVoiceAssetStore = .shared,
          realmProvider: @escaping () throws -> Realm = { try RealmUtil.GetRealm() },
-         allowsAutomaticAudition: @escaping () -> Bool = { UIApplication.shared.applicationState == .active }) {
+         isForeground: @escaping () -> Bool = { UIApplication.shared.applicationState == .active }) {
         Self.removePreviousProcessDrafts()
-        self.speakerID = speakerID; self.backend = backend; self.store = store; self.realmProvider = realmProvider; self.allowsAutomaticAudition = allowsAutomaticAudition
+        self.speakerID = speakerID; self.backend = backend; self.store = store; self.realmProvider = realmProvider; self.isForeground = isForeground
     }
     // App-private tmp only; once before this process creates any drafts. Registered assets live elsewhere.
     static func removeAbandonedDrafts(in directory: URL) {
@@ -438,7 +441,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     }
     func newDraft() -> IrodoriVoiceRegistrationModel {
         let model = IrodoriVoiceRegistrationModel(speakerID: speakerID, backend: backend, store: store,
-            realmProvider: realmProvider, allowsAutomaticAudition: allowsAutomaticAudition)
+            realmProvider: realmProvider, isForeground: isForeground)
         model.confirmationText = confirmationText
         return model
     }
@@ -528,13 +531,14 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         } catch { status = error.localizedDescription }
     }
     func choose(_ row: IrodoriVoiceAssetRow) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard let speakerID else { return }
         guard !closed, !busy, row.state == .ready else { status = row.status; return }
         do { try store.assign(realm: realmProvider(), speakerID: speakerID, assetID: row.id); selectedID = row.id; status = NSLocalizedString("IrodoriL10n_Voice_selected", value: "Voice selected", comment: "Irodori and AI interface") }
         catch { reportLibraryError(error) }
     }
     func canCreateSpeaker(_ row: IrodoriVoiceAssetRow) -> Bool {
-        !closed && !busy && !playing && !creatingSpeaker && rows.contains { $0.id == row.id && $0.state == .ready }
+        StorefrontFeaturePolicy.allowsOptionalFeatures && !closed && !busy && !playing && !creatingSpeaker && rows.contains { $0.id == row.id && $0.state == .ready }
     }
     @discardableResult func createSpeaker(_ row: IrodoriVoiceAssetRow, displayName: String, requestID: UUID) -> String? {
         guard !closed else { return nil }
@@ -563,6 +567,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         catch { status = error.localizedDescription; return false }
     }
     func prepare(source: URL? = nil) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy else { return }
         preserveMediaOnCancellation = false
         let generation: IrodoriVoiceGenerationParameters?
@@ -585,7 +590,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
                 let result = try await backend.prepare(source: source, generation: generation, directory: directory)
                 if Task.isCancelled || closed || serial != preparationSerial { try? FileManager.default.removeItem(at: result.directory); status = NSLocalizedString("IrodoriL10n_Cancelled", value: "Cancelled", comment: "Irodori and AI interface"); return }
                 discard(); candidate = result; status = NSLocalizedString("IrodoriL10n_A_voice_candidate_is_ready_Preview_it_and_choose_a_name", value: "A voice candidate is ready. Preview it and choose a name.", comment: "Irodori and AI interface")
-                if source == nil, allowsAutomaticAudition(), serial == preparationSerial,
+                if source == nil, isForeground(), serial == preparationSerial,
                    !closed, !Task.isCancelled, let audio = result.audition {
                     try play(Data(contentsOf: audio))
                 }
@@ -593,6 +598,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         }
     }
     func inspectMedia(source: URL) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy else { return }
         preserveMediaOnCancellation = false
         if IrodoriVoiceAssetStore.isVoiceArchive(source) { importSharedVoice(source); return }
@@ -615,6 +621,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         try await withTaskCancellationHandler(operation: { try await task.value }, onCancel: { task.cancel() })
     }
     func previewMedia() {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy, let media else { return }
         preserveMediaOnCancellation = false
         do { try IrodoriMediaImporter.validate(start: mediaStart, end: mediaEnd, duration: media.duration) }
@@ -634,6 +641,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         }
     }
     func prepareMedia() {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy, let media else { return }
         preserveMediaOnCancellation = false
         do { try IrodoriMediaImporter.validate(start: mediaStart, end: mediaEnd, duration: media.duration) }
@@ -655,6 +663,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     }
     private func discardMedia() { if let media { try? FileManager.default.removeItem(at: media.directory) }; media = nil; previousMediaRange = nil; committedMediaRange = (0, 0) }
     private func play(_ data: Data) throws {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
         try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.duckOthers])
         try AVAudioSession.sharedInstance().setActive(true); ownsAudioSession = true
         lastPlaybackSHA256 = IrodoriVoiceAssetStore.digest(data)
@@ -663,6 +672,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         if !playing { stopAudio() }
     }
     func audition(row: IrodoriVoiceAssetRow? = nil) {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy else { return }
         if let row, !canAudition(row) || auditioningVoiceID != nil { return }
         if let row, row.state != .ready { status = row.status; return }
@@ -695,6 +705,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         }
     }
     func adopt() {
+        guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy, let candidate else { return }
         let displayName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !displayName.isEmpty else { status = NSLocalizedString("IrodoriL10n_Enter_a_voice_name", value: "Enter a voice name.", comment: "Irodori and AI interface"); return }
@@ -707,6 +718,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
                 defer { busy = false; adopting = false; work = nil; if closed { discard(); discardMedia() } }
                 do {
                     let id = try await Task.detached(priority: .utility) {
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
                         let realm = try Realm(configuration: configuration)
                         return try store.create(realm: realm, displayName: displayName, voice: candidate.voice, originalPackage: candidate.originalPackage, generationRecipe: candidate.generationRecipe)
                     }.value
@@ -922,6 +934,9 @@ private struct IrodoriVoiceCreationScreen: View {
             if !importing && !browsing { model.pauseDraft() }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in if !importing { model.pauseDraft() } }
+        .onReceive(NotificationCenter.default.publisher(for: StorefrontFeaturePolicy.changed)) { _ in
+            if StorefrontFeaturePolicy.isRestricted { model.pauseDraft() }
+        }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.audio, .movie, IrodoriVoiceAssetStore.voiceFileContentType, IrodoriVoiceAssetStore.archiveContentType]) { result in
             switch result { case .success(let url): model.inspectMedia(source: url); case .failure(let error): model.status = error.localizedDescription }
         }
@@ -1268,6 +1283,9 @@ struct IrodoriVoiceLibraryView: View {
         }
         .scrollDismissesKeyboard(.immediately)
         .onReceive(NotificationCenter.default.publisher(for: Notification.Name("IrodoriVoiceImportCompleted"))) { _ in model.reload() }
+        .onReceive(NotificationCenter.default.publisher(for: StorefrontFeaturePolicy.changed)) { _ in
+            if StorefrontFeaturePolicy.isRestricted { model.stopLibraryAudition() }
+        }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in model.reload() }
         .navigationTitle(model.isSelectionMode ? Text(NSLocalizedString("IrodoriL10n_Registered_voices", value: "Registered voices", comment: "Irodori and AI interface")) : Text("IrodoriVoice_ManagementTitle"))
         .navigationBarTitleDisplayMode(.inline)
