@@ -139,6 +139,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     private var normalScrollInsets: UIEdgeInsets?
     private var normalTabBarHidden: Bool?
     private(set) var isReaderInterfaceHidden = false
+    private var isTogglingReaderInterface = false
     var bottomButtonBar:SpeechViewBottomButtonBar? = nil {
         didSet { bottomButtonBar?.isHidden = isReaderInterfaceHidden }
     }
@@ -409,6 +410,28 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     }
     // background から redume した時に何故かWebViewの中身が空(真っ白)になる事があるぽいのでそれに対抗するために redume した時に呼ばれて再描画？する関数を用意しておきます。(´・ω・`)
     @objc func RedisplayWebView() {
+        let storyID = StorySpeaker.shared.storyID
+        let viewType = currentViewTypeCache
+        if viewType == .webViewVertical || viewType == .webViewVertical2Column || viewType == .webViewHorizontal {
+            webSpeechTool.checkGeneratedReaderOnResume(keep: { _ in }, recover: { [weak self] in
+                guard let self, StorySpeaker.shared.storyID == storyID, self.currentViewTypeCache == viewType else { return }
+                if viewType == .webViewVertical2Column {
+                    // 2段の境目を座標で探さず、以前と同じく保存済みの発話位置で開き直す。
+                    RealmUtil.RealmBlock { realm in
+                        if let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) {
+                            self.loadStoryWithoutStorySpeakerWith(story: story)
+                        }
+                    }
+                } else {
+                    self.redisplayUsingViewportPoint(storyID: storyID)
+                }
+            })
+            return
+        }
+        redisplayUsingViewportPoint(storyID: storyID)
+    }
+
+    private func redisplayUsingViewportPoint(storyID: String) {
         // MEMO: getCurrentDisplayLocation() でスクロールする起点を取得して、
         // overrideLocation にそれを渡す事で再表示しながら「現在表示されている部分へスクロールする」ようになるんだけれど……
         // WebViewOriginal みたいなのだと表示されている部分を検出できない可能性があるのよね。(´・ω・`)
@@ -418,7 +441,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
         let xRaito:Double
         let yRaito:Double
         let scrollRaito:Double
-        if self.currentViewTypeCache == .webViewVertical || self.currentViewTypeCache == .webViewVertical2Column {
+        if self.currentViewTypeCache == .webViewVertical {
             xRaito = 0.99
             yRaito = 0.5
             scrollRaito = 0.95
@@ -428,8 +451,9 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
             scrollRaito = 0.95
         }
         self.webSpeechTool.getCurrentDisplayLocation(xRatio: xRaito, yRatio: yRaito) { currentDisplayLocation in
+            guard StorySpeaker.shared.storyID == storyID else { return }
             RealmUtil.RealmBlock { realm in
-                if let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: StorySpeaker.shared.storyID) {
+                if let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) {
                     self.loadStoryWithoutStorySpeakerWith(story: story, overrideLocation: currentDisplayLocation, scrollRatio: scrollRaito)
                 }
             }
@@ -909,11 +933,9 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
                     self.updateReaderColorOptions()
                     self.audioColors.setDocument(self.webSpeechTool.audioColorDocument, story: story)
                     self.webSpeechTool.highlightSpeechLocation(location: readLocation, length: 1) {
-                        if let overrideLocation = overrideLocation, overrideLocation > 0 {
-                            self.webSpeechTool.scrollToIndex(location: overrideLocation, length: 1, scrollRatio: scrollRatio ?? 0.5)
-                        }else{
-                            self.webSpeechTool.scrollToIndex(location: readLocation, length: 1, scrollRatio: 0.3)
-                        }
+                        let measured = (overrideLocation ?? 0) > 0
+                        let index = measured ? (overrideLocation ?? readLocation) : readLocation
+                        self.webSpeechTool.scrollToIndex(location: index, length: 1, scrollRatio: measured ? (scrollRatio ?? 0.5) : 0.3)
                     }
                 }
             }
@@ -1850,22 +1872,31 @@ body.NovelSpeakerBody {
     }
 
     @objc func toggleInterfaceButtonClicked(_ sender: UIButton) {
+        guard !isTogglingReaderInterface, webSpeechTool.wkWebView != nil else { return }
+        isTogglingReaderInterface = true
         let storyID = StorySpeaker.shared.storyID
         let vertical = currentViewTypeCache == .webViewVertical || currentViewTypeCache == .webViewVertical2Column
-        webSpeechTool.getReaderVisibleAnchor { [weak self] anchor in
-            guard let self, StorySpeaker.shared.storyID == storyID else { return }
-            self.webSpeechTool.getCurrentDisplayLocation(xRatio: vertical ? 0.99 : 0.5, yRatio: vertical ? 0.5 : 0.03) { currentLocation in
-                guard StorySpeaker.shared.storyID == storyID else { return }
+        webSpeechTool.getReaderVisibleAnchor(reuseSectionAnchor: true) { [weak self] anchor in
+            guard let self else { return }
+            func finish() { self.isTogglingReaderInterface = false }
+            guard StorySpeaker.shared.storyID == storyID else { finish(); return }
+            func toggle(currentLocation: Int?) {
+                guard StorySpeaker.shared.storyID == storyID else { finish(); return }
                 func restore() {
-                    guard StorySpeaker.shared.storyID == storyID else { return }
+                    guard StorySpeaker.shared.storyID == storyID else { finish(); return }
                     RealmUtil.RealmBlock { realm in
-                        guard let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) else { return }
+                        guard let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID) else { finish(); return }
                         let readLocation = story.readLocation(realm: realm)
-                        self.webSpeechTool.highlightSpeechLocation(location: readLocation, length: 1) {
+                        self.webSpeechTool.highlightSpeechLocation(location: readLocation, length: 1, preserveSelection: anchor?.vertical == true) {
                             if let anchor {
-                                self.webSpeechTool.restoreReaderVisibleAnchor(anchor)
+                                self.webSpeechTool.restoreReaderVisibleAnchor(anchor, retainSectionAnchor: true) {
+                                    finish()
+                                }
                             } else {
-                                self.webSpeechTool.scrollToIndex(location: currentLocation ?? readLocation, length: 1, scrollRatio: 0.95)
+                                let index = currentLocation ?? readLocation
+                                self.webSpeechTool.scrollToIndex(location: index, length: 1, scrollRatio: 0.95) {
+                                    finish()
+                                }
                             }
                         }
                     }
@@ -1875,6 +1906,11 @@ body.NovelSpeakerBody {
                 } else {
                     self.hideTopAndDownComponents(animated: false, animateCompletion: restore)
                 }
+            }
+            if anchor != nil {
+                toggle(currentLocation: nil)
+            } else {
+                self.webSpeechTool.getCurrentDisplayLocation(xRatio: vertical ? 0.99 : 0.5, yRatio: vertical ? 0.5 : 0.03) { toggle(currentLocation: $0) }
             }
         }
     }

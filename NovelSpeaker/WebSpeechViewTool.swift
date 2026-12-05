@@ -360,8 +360,8 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     func getSpeechText(completionHandler:((String?) -> Void)?) {
         evaluateJsToString(jsString: "GenerateWholeText(elementArray,0);", completionHandler: completionHandler)
     }
-    func highlightSpeechLocation(location:Int, length:Int, completionHandler:(()->Void)? = nil) {
-        evaluateJsToString(jsString: "HighlightFromIndex(\(location), \(length)); \"OK\";", completionHandler: { _ in completionHandler?() })
+    func highlightSpeechLocation(location:Int, length:Int, preserveSelection: Bool = false, completionHandler:(()->Void)? = nil) {
+        evaluateJsToString(jsString: "HighlightFromIndex(\(location), \(length), \(preserveSelection)); \"OK\";", completionHandler: { _ in completionHandler?() })
     }
     func scrollToIndex(location:Int, length:Int, scrollRatio:Double, followingSpeech: Bool = false, completionHandler:(()->Void)? = nil){
         evaluateJsToString(jsString: "ScrollToIndex(\(location), \(scrollRatio), \(followingSpeech)); \"OK\";", completionHandler: { _ in completionHandler?() })
@@ -374,8 +374,8 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         let snapsBySection: Bool
     }
 
-    func getReaderVisibleAnchor(completionHandler: @escaping (VisibleReaderAnchor?) -> Void) {
-        evaluateJsToStringDoubleDictionary(jsString: "GetReaderVisibleAnchor();") { result in
+    func getReaderVisibleAnchor(reuseSectionAnchor: Bool = false, completionHandler: @escaping (VisibleReaderAnchor?) -> Void) {
+        evaluateJsToStringDoubleDictionary(jsString: "GetReaderVisibleAnchor(\(reuseSectionAnchor));") { result in
             guard let result, let index = result["index"], let x = result["xRatio"], let y = result["yRatio"], let vertical = result["vertical"] else {
                 completionHandler(nil); return
             }
@@ -383,24 +383,40 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         }
     }
 
-    func restoreReaderVisibleAnchor(_ anchor: VisibleReaderAnchor, completionHandler: (() -> Void)? = nil) {
+    // 正常な本文を読み直すと、復帰直後のWKWebView自身の位置復元と競合する。
+    func checkGeneratedReaderOnResume(keep: @escaping (VisibleReaderAnchor) -> Void, recover: @escaping () -> Void) {
+        guard let web = wkWebView, !web.isLoading else { return }
+        getReaderVisibleAnchor(reuseSectionAnchor: true) { [weak self, weak web] anchor in
+            guard let self, let web, self.wkWebView === web, !web.isLoading else { return }
+            if let anchor { keep(anchor) }
+            else { recover() }
+        }
+    }
+
+    func restoreReaderVisibleAnchor(_ anchor: VisibleReaderAnchor, retainSectionAnchor: Bool = false, completionHandler: (() -> Void)? = nil) {
         if anchor.snapsBySection {
-            scrollToIndex(location: anchor.index, length: 1, scrollRatio: 0, completionHandler: completionHandler)
+            evaluateJsToString(jsString: "NovelSpeakerSectionSnap.restoreLeading(\(anchor.index), \(retainSectionAnchor)); \"OK\";") { _ in completionHandler?() }
+            return
+        }
+        if anchor.vertical, let web = wkWebView {
+            Task { @MainActor in
+                _ = try? await web.callAsyncJavaScript(
+                    "await NovelSpeakerVerticalPosition.restore(index, xRatio, retain);",
+                    arguments: ["index": anchor.index, "xRatio": anchor.xRatio, "retain": retainSectionAnchor],
+                    in: nil, contentWorld: .page
+                )
+                completionHandler?()
+            }
             return
         }
         // DOMの再配置後の矩形差分をnative scrollViewへ適用する。CSS smooth scrollや
-        // 保存済み発話位置を変更せず、縦書きは横方向、横書きは縦方向だけを調整する。
+        // 保存済み発話位置を変更せず、横書きの縦方向だけを調整する。
         evaluateJsToStringDoubleDictionary(jsString: "GetReaderAnchorRect(\(anchor.index));") { [weak self] result in
-            guard let web = self?.wkWebView, let result, let x = result["x"], let y = result["y"] else { completionHandler?(); return }
+            guard let web = self?.wkWebView, let result, let y = result["y"] else { completionHandler?(); return }
             let scroll = web.scrollView
             var offset = scroll.contentOffset
-            if anchor.vertical {
-                offset.x += CGFloat(x - anchor.xRatio * Double(web.bounds.width))
-                offset.x = min(max(0, offset.x), max(0, scroll.contentSize.width - scroll.bounds.width))
-            } else {
-                offset.y += CGFloat(y - anchor.yRatio * Double(web.bounds.height))
-                offset.y = min(max(0, offset.y), max(0, scroll.contentSize.height - scroll.bounds.height))
-            }
+            offset.y += CGFloat(y - anchor.yRatio * Double(web.bounds.height))
+            offset.y = min(max(0, offset.y), max(0, scroll.contentSize.height - scroll.bounds.height))
             scroll.setContentOffset(offset, animated: false)
             completionHandler?()
         }

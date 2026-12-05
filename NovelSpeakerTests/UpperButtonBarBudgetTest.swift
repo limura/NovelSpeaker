@@ -993,12 +993,30 @@ final class WebReaderFullscreenTest: XCTestCase {
         XCTAssertEqual(search["visible"], 1)
         let restored = try await evaluate("NovelSpeakerPageSearch.end('test'); ({y: scrollY})")
         XCTAssertEqual(try XCTUnwrap(restored["y"]), firstStep, accuracy: 1)
+        _ = try await evaluate("window.scrollTo({top: \(firstStep * 3), behavior: 'instant'}); ({y: scrollY})")
 
         let anchor: WebSpeechViewTool.VisibleReaderAnchor? = await withCheckedContinuation { loaded in
             tool.getReaderVisibleAnchor { loaded.resume(returning: $0) }
         }
         let saved = try XCTUnwrap(anchor)
         XCTAssertTrue(saved.snapsBySection)
+
+        // Returning from a system share screen reloads the same chapter. From
+        // the document start, merely revealing the saved character would put it
+        // in the lower section and look like the reader moved back one section.
+        await withCheckedContinuation { (loaded: CheckedContinuation<Void, Never>) in
+            tool.applyFromNovelSpeakerString(webView: web, content: text, foregroundColor: .black,
+                                            backgroundColor: .white, font: .systemFont(ofSize: 20),
+                                            viewType: .webViewVertical2Column, lineSpacingDisplayValue: 3, baseURL: nil) { loaded.resume() }
+        }
+        _ = try await settled(height: 660, columns: 2, step: 355)
+        await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
+            tool.restoreReaderVisibleAnchor(saved) { restored.resume() }
+        }
+        let reloaded = try await evaluate("({y: scrollY, index: GetReaderVisibleAnchor()?.index ?? -1})")
+        XCTAssertEqual(try XCTUnwrap(reloaded["y"]), 3 * firstStep, accuracy: 1)
+        XCTAssertEqual(reloaded["index"], Double(saved.index))
+
         web.frame.size = CGSize(width: 700, height: 350)
         web.layoutIfNeeded()
         let rotated = try await settled(height: 350, columns: 1, step: 350)
@@ -1007,8 +1025,113 @@ final class WebReaderFullscreenTest: XCTestCase {
         await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
             tool.restoreReaderVisibleAnchor(saved) { restored.resume() }
         }
-        let visible = try await evaluate("const r = ReaderCharacterRect(\(saved.index)); ({ok: r.top >= 0 && r.bottom <= innerHeight ? 1 : 0})")
-        XCTAssertEqual(visible["ok"], 1)
+        let visible = try await evaluate("const r = ReaderCharacterRect(\(saved.index)); ({ok: r.top >= -1 && r.bottom <= innerHeight + 1 ? 1 : 0, top: r.top, bottom: r.bottom, y: scrollY, height: innerHeight})")
+        XCTAssertEqual(visible["ok"], 1, "Anchor \(saved.index): \(visible)")
+
+        // Reflow in both directions. Emulate WebKit keeping the old physical
+        // scroll position with the anchor already visible, but in the lower section.
+        for (fullscreen, height, pitch) in [(false, 660.0, 355.0), (true, 730, 390), (false, 660, 355)] {
+            web.frame.size = CGSize(width: 390, height: height)
+            web.layoutIfNeeded()
+            tool.isReaderFullscreen = fullscreen
+            await withCheckedContinuation { (updated: CheckedContinuation<Void, Never>) in
+                tool.updateReaderFullscreenStyle { updated.resume() }
+            }
+            let layout = try await settled(height: height, columns: 2, step: pitch)
+            let step = try XCTUnwrap(layout["step"])
+            XCTAssertEqual(step, pitch, accuracy: 1)
+            let before = try await evaluate("""
+            (() => {
+                const r = ReaderCharacterRect(\(saved.index));
+                const section = Math.floor((scrollY + r.top + r.height / 2) / \(step));
+                window.scrollTo({top: (section - 1) * \(step), behavior: 'instant'});
+                return {section, y: scrollY, top: ReaderCharacterRect(\(saved.index)).top};
+            })()
+            """)
+            let section = try XCTUnwrap(before["section"])
+            XCTAssertGreaterThanOrEqual(section, 1)
+            XCTAssertEqual(try XCTUnwrap(before["y"]), (section - 1) * step, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(before["top"]), step - 1)
+            await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
+                tool.restoreReaderVisibleAnchor(saved) { restored.resume() }
+            }
+            let target = section * step
+            let arrived = try await waitForSpeechScroll(to: target)
+            let after = try await evaluate("({y: scrollY, top: ReaderCharacterRect(\(saved.index)).top})")
+            XCTAssertEqual(arrived, target, accuracy: 1)
+            XCTAssertGreaterThanOrEqual(try XCTUnwrap(after["top"]), -1)
+            XCTAssertLessThan(try XCTUnwrap(after["top"]), step)
+        }
+
+        // Use the same capture/restore policy as the toggle button, without
+        // screenshots, document reloads or synthetic section resets in between.
+        func captureForFullscreen() async -> WebSpeechViewTool.VisibleReaderAnchor? {
+            await withCheckedContinuation { captured in
+                tool.getReaderVisibleAnchor(reuseSectionAnchor: true) { captured.resume(returning: $0) }
+            }
+        }
+        _ = try await evaluate("window.scrollTo({top: \(firstStep * 3), behavior: 'instant'}); ({y: scrollY})")
+        let initialAnchor = await captureForFullscreen()
+        let original = try XCTUnwrap(initialAnchor)
+        var reflowChangedFirstCharacter = false
+        for fullscreen in (0..<10).map({ $0 % 2 == 0 }) {
+            let captured = await captureForFullscreen()
+            let retained = try XCTUnwrap(captured)
+            XCTAssertEqual(retained.index, original.index)
+            let height = fullscreen ? 730.0 : 660.0
+            web.frame.size = CGSize(width: 390, height: height)
+            web.layoutIfNeeded()
+            tool.isReaderFullscreen = fullscreen
+            await withCheckedContinuation { (updated: CheckedContinuation<Void, Never>) in
+                tool.updateReaderFullscreenStyle { updated.resume() }
+            }
+            _ = try await settled(height: height, columns: 2, step: fullscreen ? 390 : 355)
+            await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
+                tool.restoreReaderVisibleAnchor(retained, retainSectionAnchor: true) { restored.resume() }
+            }
+            let state = try await evaluate("({y: scrollY, first: GetReaderVisibleAnchor()?.index ?? -1})")
+            if fullscreen {
+                reflowChangedFirstCharacter = reflowChangedFirstCharacter || state["first"] != Double(original.index)
+            } else {
+                XCTAssertEqual(try XCTUnwrap(state["y"]), firstStep * 3, accuracy: 1)
+                XCTAssertEqual(state["first"], Double(original.index))
+            }
+        }
+        XCTAssertTrue(reflowChangedFirstCharacter, "The round trip must exercise different section boundaries")
+        // The device log showed the new viewport height while the CSS body
+        // still had the old fullscreen height. Hold the body height for one
+        // transition to deterministically reproduce that ordering.
+        web.frame.size = CGSize(width: 390, height: 730)
+        web.layoutIfNeeded()
+        tool.isReaderFullscreen = true
+        await withCheckedContinuation { (updated: CheckedContinuation<Void, Never>) in
+            tool.updateReaderFullscreenStyle { updated.resume() }
+        }
+        _ = try await settled(height: 730, columns: 2, step: 390)
+        await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
+            tool.restoreReaderVisibleAnchor(original, retainSectionAnchor: true) { restored.resume() }
+        }
+        _ = try await evaluate("document.body.style.height = '730px'; ({y: scrollY})")
+        web.frame.size = CGSize(width: 390, height: 660)
+        web.layoutIfNeeded()
+        tool.isReaderFullscreen = false
+        await withCheckedContinuation { (updated: CheckedContinuation<Void, Never>) in
+            tool.updateReaderFullscreenStyle { updated.resume() }
+        }
+        _ = try await settled(height: 660, columns: 2, step: 390)
+        await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
+            tool.restoreReaderVisibleAnchor(original, retainSectionAnchor: true) { restored.resume() }
+        }
+        _ = try await evaluate("document.body.style.removeProperty('height'); ({y: scrollY})")
+        _ = try await settled(height: 660, columns: 2, step: 355)
+        let finalY = try await waitForSpeechScroll(to: firstStep * 3)
+        XCTAssertEqual(finalY, firstStep * 3, accuracy: 1)
+        let final = try await evaluate("({first: GetReaderVisibleAnchor()?.index ?? -1})")
+        XCTAssertEqual(final["first"], Double(original.index))
+
+        _ = try await evaluate("window.scrollTo({top: \(firstStep * 4), behavior: 'instant'}); ({y: scrollY})")
+        let moved = await captureForFullscreen()
+        XCTAssertGreaterThan(try XCTUnwrap(moved).index, original.index)
     }
 
     func testFullscreenMarginRestoresAndSurvivesChapterReload() {
@@ -1045,6 +1168,139 @@ final class WebReaderFullscreenTest: XCTestCase {
 
     func testVerticalVisibleAnchorSurvivesViewportResize() { checkAnchorResize(.webViewVertical) }
     func testHorizontalVisibleAnchorSurvivesViewportResize() { checkAnchorResize(.webViewHorizontal) }
+
+    func testGeneratedReaderResumePreservesLiveTextAndRecoversMissingText() {
+        let done = expectation(description: "all generated reader modes")
+        Task { @MainActor in
+            defer { done.fulfill() }
+            do {
+                for type: RealmDisplaySetting.ViewType in [.webViewHorizontal, .webViewVertical, .webViewVertical2Column] {
+                    try await checkGeneratedReaderResume(type)
+                }
+            } catch { XCTFail(String(describing: error)) }
+        }
+        wait(for: [done], timeout: 20)
+    }
+
+    private func checkGeneratedReaderResume(_ type: RealmDisplaySetting.ViewType) async throws {
+        let (window, web, tool) = makeReader()
+        defer { window.isHidden = true }
+        web.frame.size = CGSize(width: 390, height: 660)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        let text = String(repeating: "復帰時に本文を描き直さず位置を保つことを確認します。", count: 180)
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            tool.applyFromNovelSpeakerString(webView: web, content: text, foregroundColor: .black, backgroundColor: .white,
+                                            font: .systemFont(ofSize: 20), viewType: type,
+                                            lineSpacingDisplayValue: 3, baseURL: nil) { ready.resume() }
+        }
+        try await Task.sleep(nanoseconds: 650_000_000)
+        _ = try await web.evaluateJavaScript("""
+            window.resumeMarker = 42;
+            window.scrollTo({left: \(type == .webViewVertical ? -1400 : 0), top: \(type == .webViewVertical ? 0 : 710), behavior: 'instant'});
+            'OK';
+            """)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let coords = "({x: scrollX, y: scrollY, marker: window.resumeMarker ?? -1})"
+        let initial = try await web.evaluateJavaScript(coords)
+        let before = try XCTUnwrap(initial as? [String: Double])
+        XCTAssertGreaterThan(abs(before["x"] ?? 0) + abs(before["y"] ?? 0), 0, "\(type)")
+        func positionOnResume() async -> Int? {
+            await withCheckedContinuation { checked in
+                tool.checkGeneratedReaderOnResume(keep: { checked.resume(returning: $0.index) },
+                                                  recover: { checked.resume(returning: nil) })
+            }
+        }
+        let kept = await positionOnResume()
+        XCTAssertGreaterThan(try XCTUnwrap(kept), 0, "\(type)")
+        let after = try await web.evaluateJavaScript(coords)
+        XCTAssertEqual(after as? [String: Double], before, "\(type)")
+        _ = try await web.evaluateJavaScript("document.body.replaceChildren(); 'OK';")
+        let missing = await positionOnResume()
+        XCTAssertNil(missing, "Missing text must take the recovery path in \(type)")
+    }
+
+    func testVerticalSingleColumnRetainsPositionAcrossFullscreenAndReload() {
+        let done = expectation(description: "vertical reader round trip")
+        Task { @MainActor in
+            defer { done.fulfill() }
+            do { try await checkVerticalSingleColumnRoundTrip() }
+            catch { XCTFail(String(describing: error)) }
+        }
+        wait(for: [done], timeout: 20)
+    }
+
+    private func checkVerticalSingleColumnRoundTrip() async throws {
+        let (window, web, _) = makeReader()
+        defer { window.isHidden = true }
+        let reader = WebSpeechViewController()
+        reader.currentViewTypeCache = .webViewVertical
+        reader.textWebView = web
+        let tool = reader.webSpeechTool
+        web.frame.size = CGSize(width: 424, height: 699)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        let text = String(repeating: "読みかけの位置を引き継ぎます。\n\n小説の本文を縦書きで表示しています。\n", count: 200)
+        func load() async {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                tool.applyFromNovelSpeakerString(webView: web, content: text, foregroundColor: .black, backgroundColor: .white,
+                                                font: .systemFont(ofSize: 20), viewType: .webViewVertical,
+                                                lineSpacingDisplayValue: 3, baseURL: nil) { done.resume() }
+            }
+        }
+        func capture() async -> WebSpeechViewTool.VisibleReaderAnchor? {
+            await withCheckedContinuation { done in
+                tool.getReaderVisibleAnchor(reuseSectionAnchor: true) { done.resume(returning: $0) }
+            }
+        }
+        func restore(_ anchor: WebSpeechViewTool.VisibleReaderAnchor) async {
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                tool.restoreReaderVisibleAnchor(anchor, retainSectionAnchor: true) { done.resume() }
+            }
+        }
+        await load()
+        // The fresh document's first native scroll restore can reset an
+        // initial test scroll while the first layer tree is still arriving.
+        try await Task.sleep(nanoseconds: 500_000_000)
+        _ = try await web.evaluateJavaScript("window.scrollTo({left: -2400, behavior: 'instant'}); 0")
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let start = await capture()
+        let original = try XCTUnwrap(start)
+        XCTAssertGreaterThan(original.index, 0)
+        let initialScroll = try await web.evaluateJavaScript("scrollX")
+        let firstX = try XCTUnwrap(initialScroll as? Double)
+        XCTAssertLessThan(firstX, 0)
+        for fullscreen in (0..<6).map({ $0 % 2 == 0 }) {
+            let current = await capture()
+            let anchor = try XCTUnwrap(current)
+            XCTAssertEqual(anchor.index, original.index)
+            web.frame.size.height = fullscreen ? 894 : 699
+            web.layoutIfNeeded()
+            tool.isReaderFullscreen = fullscreen
+            await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                tool.updateReaderFullscreenStyle { done.resume() }
+            }
+            await restore(anchor)
+            let geometry = try await web.evaluateJavaScript("({x: scrollX, characterX: ReaderCharacterRect(\(anchor.index)).left, width: innerWidth})")
+            let values = try XCTUnwrap(geometry as? [String: Double])
+            XCTAssertEqual(try XCTUnwrap(values["characterX"]), anchor.xRatio * (try XCTUnwrap(values["width"])), accuracy: 1.5)
+            if !fullscreen { XCTAssertEqual(try XCTUnwrap(values["x"]), firstX, accuracy: 1.5) }
+        }
+        // Exercise the controller's actual foreground callback. It should not
+        // replace the DOM or reset the position if visible text is still available.
+        _ = try await web.evaluateJavaScript("window.resumeMarker = 42; 0")
+        reader.RedisplayWebView()
+        reader.RedisplayWebView()
+        try await Task.sleep(nanoseconds: 400_000_000)
+        let resumed = try await web.evaluateJavaScript("({marker: window.resumeMarker ?? -1, x: scrollX})")
+        let resumedValues = try XCTUnwrap(resumed as? [String: Double])
+        XCTAssertEqual(resumedValues["marker"], 42)
+        XCTAssertEqual(try XCTUnwrap(resumedValues["x"]), firstX, accuracy: 1.5)
+
+        let beforeReload = await capture()
+        await load()
+        await restore(try XCTUnwrap(beforeReload))
+        let reloadedX = try await web.evaluateJavaScript("scrollX")
+        XCTAssertEqual(try XCTUnwrap(reloadedX as? Double), firstX, accuracy: 1.5)
+    }
 
     private func checkAnchorResize(_ type: RealmDisplaySetting.ViewType) {
         let (window, web, tool) = makeReader()

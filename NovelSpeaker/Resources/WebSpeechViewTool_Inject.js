@@ -82,7 +82,7 @@ let highligtElement = document.createElement("canvas");
 highligtElement.style.cssText = "user-select: none; background: rgba(0,255,0,0.3); z-index: 10000; position: absolute; border-radius: 3px;";
 document.body.appendChild(highligtElement);
 
-function HighlightSpeechSentence(element, text, index, length){
+function HighlightSpeechSentence(element, text, index, length, preserveSelection = false){
   if (typeof NovelSpeakerPageSearch !== "undefined" && NovelSpeakerPageSearch.isActive()) return;
   //element.parentNode.scrollIntoView(true); // TEXT_NODE には scrollIntoView が無いっぽい(´・ω・`)
   let range = new Range();
@@ -125,7 +125,7 @@ function HighlightSpeechSentence(element, text, index, length){
     //console.log(`left: ${rect.x + window.pageXOffset}(${rect.x} + ${window.pageXOffset}) -> ${left}, top: ${rect.y + window.pageYOffset}(${rect.y} + ${window.pageYOffset}) -> ${top}, width: ${rect.width}, height: ${rect.height}, wh: ${w}/${h}, window: ${window.innerWidth}, ${window.innerHeight}, pageOffset: ${window.pageXOffset}, ${window.pageYOffset}`);
   }
 
-  if(!novelSpeakerKeepUserSelection){
+  if(!novelSpeakerKeepUserSelection && !preserveSelection){
     let selection = window.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
@@ -358,7 +358,7 @@ function GetSelectedString(){
     return undefined;
 }
 
-function HighlightFromIndex(index, length){
+function HighlightFromIndex(index, length, preserveSelection = false){
     // index がコンテンツの最大文字数以上になってると undefined を返すのが通常の動作なのだけれど、
     // 内部データ的に index が最大文字数と同じ値かそれ以上になる事があるぽい？ので
     // 怪しく 最大文字数 - 1 にまるめてしまいます(´・ω・`)
@@ -368,7 +368,7 @@ function HighlightFromIndex(index, length){
     }
     let elementData = SearchElementFromIndex(elementArray, index);
     if(elementData){
-      HighlightSpeechSentence(elementData.element, elementData.text, elementData.index, length);
+      HighlightSpeechSentence(elementData.element, elementData.text, elementData.index, length, preserveSelection);
     }
 }
 
@@ -425,9 +425,18 @@ const novelSpeakerSectionTextLength = document.body.hasAttribute('data-ns-sectio
 "OK";
 
 // 生成本文の可視位置を保存する。保存済み発話位置/selectionとは別の一時アンカー。
-function GetReaderVisibleAnchor() {
+function GetReaderVisibleAnchor(reuseSectionAnchor = false) {
     if (!document.body.classList.contains('NovelSpeakerBody')) return null;
     const vertical = getComputedStyle(document.body).writingMode.startsWith('vertical');
+    if (reuseSectionAnchor && NovelSpeakerSectionSnap.enabled) {
+        const index = NovelSpeakerSectionSnap.retainedAnchor();
+        const rect = index !== null ? ReaderCharacterRect(index) : null;
+        if (rect?.width > 0 && rect.height > 0) return {index, xRatio: 0, yRatio: 0, vertical: 1, sectionSnap: 1};
+    } else if (reuseSectionAnchor && vertical) {
+        const anchor = NovelSpeakerVerticalPosition.retained();
+        const rect = anchor ? ReaderCharacterRect(anchor.index) : null;
+        if (rect?.width > 0 && rect.height > 0) return anchor;
+    }
     let index = 0;
     for (const data of elementArray) {
         const node = data.element, text = data.text;
@@ -452,7 +461,7 @@ function GetReaderVisibleAnchor() {
 
 function ReaderCharacterRect(index) {
     const data = SearchElementFromIndex(elementArray, index);
-    if (!data || data.element.nodeType !== Node.TEXT_NODE || data.index >= data.text.length) return null;
+    if (!data || !data.element.isConnected || data.element.nodeType !== Node.TEXT_NODE || data.index >= data.text.length) return null;
     const range = document.createRange(); range.setStart(data.element, data.index); range.setEnd(data.element, data.index + 1);
     return range.getBoundingClientRect();
 }
@@ -461,6 +470,58 @@ function GetReaderAnchorRect(index) {
     const rect = ReaderCharacterRect(index);
     return rect ? {x: rect.left, y: rect.top} : null;
 }
+
+// Keep vertical-rl Range geometry and scrolling on the same side of WKWebView.
+const NovelSpeakerVerticalPosition = (() => {
+    let saved = null, cancel = null;
+    function retained() {
+        if (saved && Math.abs(scrollX - saved.x) <= 1 &&
+            innerWidth === saved.width && innerHeight === saved.height) return saved.anchor;
+        saved = null;
+        return null;
+    }
+    function restore(index, xRatio, retain) {
+        cancel?.();
+        saved = null;
+        return new Promise(resolve => {
+            let frame = 0, count = 0, stable = 0, previous = null;
+            const finish = () => {
+                cancelAnimationFrame(frame);
+                clearTimeout(timeout);
+                cancel = null;
+                resolve();
+            };
+            const timeout = setTimeout(finish, 350);
+            cancel = finish;
+            function place() {
+                const rect = ReaderCharacterRect(index);
+                if (!rect) { finish(); return; }
+                const scroller = document.scrollingElement;
+                const min = Math.min(0, scroller.clientWidth - scroller.scrollWidth);
+                const requested = scrollX + rect.left - xRatio * innerWidth;
+                const target = Math.max(min, Math.min(0, requested));
+                const geometry = [innerWidth, innerHeight, scroller.scrollWidth, target];
+                const same = previous && geometry.every((value, i) => Math.abs(value - previous[i]) <= 1);
+                const atTarget = Math.abs(scrollX - target) <= 1;
+                stable = same && atTarget ? stable + 1 : 0;
+                if (!atTarget) window.scrollTo({left: target, top: scrollY, behavior: 'instant'});
+                previous = geometry;
+                if (stable >= 3 || ++count >= 12) {
+                    if (retain) saved = {x: scrollX, width: innerWidth, height: innerHeight,
+                        anchor: {index, xRatio, yRatio: 0, vertical: 1, sectionSnap: 0}};
+                    finish();
+                } else {
+                    frame = requestAnimationFrame(place);
+                }
+            }
+            frame = requestAnimationFrame(place);
+        });
+    }
+    function cancelForInput() { cancel?.(); saved = null; }
+    window.addEventListener('touchstart', cancelForInput, {passive: true});
+    window.addEventListener('wheel', cancelForInput, {passive: true});
+    return {restore, retained};
+})();
 
 // Multicolumn fragments do not expose snap targets. Put inert targets at
 // their computed pitch, outside the body so search and speech never see them.
@@ -472,8 +533,9 @@ const NovelSpeakerSectionSnap = (function () {
     markers.setAttribute('aria-hidden', 'true');
     markers.style.cssText = 'position:absolute;right:0;top:0;width:0;height:0;pointer-events:none;';
     root.appendChild(markers);
-    let pitch = 0, visible = 2, last = 0, width = 0, height = 0;
+    let pitch = 0, visible = 2, last = 0, width = 0, height = 0, bodyHeight = 0;
     let speechTarget = null, speechFrame = 0;
+    let layoutAnchor = null;
     const snapClass = 'NovelSpeakerSectionSnapReady';
     const speechScrollDuration = 280; // 目で追える長さにする(ms)。
     const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
@@ -490,11 +552,16 @@ const NovelSpeakerSectionSnap = (function () {
         if (innerHeight <= 1) return;
         const css = getComputedStyle(document.body);
         const count = Number(css.columnCount) || 2;
-        const step = (parseFloat(css.height) + (parseFloat(css.columnGap) || 0)) / count;
+        const newBodyHeight = parseFloat(css.height);
+        const step = (newBodyHeight + (parseFloat(css.columnGap) || 0)) / count;
         if (!Number.isFinite(step) || step <= 1) return;
-        if (width === innerWidth && height === innerHeight && step === pitch && count === visible) return;
-        width = innerWidth; height = innerHeight;
+        if (width === innerWidth && height === innerHeight && step === pitch && count === visible && bodyHeight === newBodyHeight) return;
         const previousY = scrollY, wasAnimating = speechTarget !== null;
+        // WKWebView may deliver the new viewport before its 100dvh body has
+        // reflowed. Keep the logical position for that second geometry change.
+        const anchor = layoutAnchor && !wasAnimating &&
+            (layoutAnchor.awaitingReflow || Math.abs(previousY - layoutAnchor.top) <= 1) ? layoutAnchor : null;
+        width = innerWidth; height = innerHeight; bodyHeight = newBodyHeight;
         cancelSpeechScroll();
         pitch = step; visible = count;
         root.classList.remove(snapClass);
@@ -516,7 +583,12 @@ const NovelSpeakerSectionSnap = (function () {
         }
         markers.appendChild(nodes);
         root.classList.add(snapClass);
-        if (previousY > 0 || wasAnimating) jump(Math.round(previousY / pitch));
+        if (anchor) {
+            placeLeading(anchor.index, true);
+        } else {
+            layoutAnchor = null;
+            if (previousY > 0 || wasAnimating) jump(Math.round(previousY / pitch));
+        }
     }
     function jump(index, smooth = false) {
         if (pitch <= 0) return;
@@ -563,14 +635,45 @@ const NovelSpeakerSectionSnap = (function () {
             else settleSpeechScroll();
         }
     }
-    window.addEventListener('touchstart', cancelSpeechScroll, {passive: true});
-    window.addEventListener('wheel', cancelSpeechScroll, {passive: true});
+    function restoreLeading(index, retainAnchor = false) {
+        refresh();
+        placeLeading(index, retainAnchor);
+    }
+    function placeLeading(index, retainAnchor) {
+        if (pitch <= 0) return;
+        if (retainAnchor && Math.abs(bodyHeight - height) > 1) {
+            layoutAnchor = {index, top: scrollY, width, height, pitch, awaitingReflow: true};
+            return;
+        }
+        const rect = ReaderCharacterRect(index);
+        if (!rect || !rect.width || !rect.height) return;
+        // 全画面切り替え・回転では、単に見えるだけでなく元の先頭文字がある段を上に戻す。
+        const section = Math.max(0, Math.min(last, Math.floor((scrollY + rect.top + rect.height / 2) / pitch)));
+        jump(section);
+        layoutAnchor = retainAnchor ? {index, top: section * pitch, width, height, pitch} : null;
+    }
+    function retainedAnchor() {
+        // 同じ段にいる間は、版面の変化で見えた別の先頭文字を次の基準にしない。
+        if (layoutAnchor && speechTarget === null &&
+            layoutAnchor.width === innerWidth && layoutAnchor.height === innerHeight &&
+            layoutAnchor.pitch === pitch && (layoutAnchor.awaitingReflow || Math.abs(scrollY - layoutAnchor.top) <= 1)) {
+            return layoutAnchor.index;
+        }
+        layoutAnchor = null;
+        return null;
+    }
+    function beginManualScroll() {
+        if (layoutAnchor?.awaitingReflow) layoutAnchor = null;
+        cancelSpeechScroll();
+    }
+    window.addEventListener('touchstart', beginManualScroll, {passive: true});
+    window.addEventListener('wheel', beginManualScroll, {passive: true});
     window.addEventListener('resize', refresh);
     // In WKWebView, the viewport event and reflow of the multicolumn body
     // can arrive in different frames (notably while rotating).
     if (window.ResizeObserver) new ResizeObserver(refresh).observe(document.body);
     refresh();
-    return { enabled, reveal, settleSpeechScroll };
+    return { enabled, reveal, restoreLeading, retainedAnchor, settleSpeechScroll };
 }());
 
 // Page search owns DOM Ranges, never speech-text offsets. It leaves text nodes and selection intact.
