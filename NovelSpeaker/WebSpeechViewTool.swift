@@ -475,6 +475,10 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
             //print("\(fontSetting), font-size: \(fontSize), lineSpacePix: \(lineSpacePix), pointSize: \(displayFont.pointSize), font.xHeight: \(displaySetting.font.xHeight), CSS line-height: \(lineHeight), UIFont.lineHeight: \(displayFont.lineHeight), lineSpacingDisplayValue: \(displaySetting.lineSpacingDisplayValue), ascender: \(displayFont.ascender), descender: \(displayFont.descender), capHeight: \(displayFont.capHeight), leading: \(displayFont.leading) vertical: \"\(verticalModeCSS)\", UIScreen.main.scale: \(UIScreen.main.scale), UIScreen.main.nativeScale: \(UIScreen.main.nativeScale), nativeBounds.size.width: \(UIScreen.main.nativeBounds.size.width), bounds.size.width: \(UIScreen.main.bounds.size.width), ")
         }
         
+        // In vertical WKWebView, proportional kana can paint glyphs at different positions
+        // from the Range rectangles used by selection, search and the speech marker.
+        let kanaFeatures = viewType == .webViewVertical || viewType == .webViewVertical2Column
+            ? "" : "font-feature-settings: 'pkna';"
         let htmledText = convertNovelSepakerStringToHTML(text: content)
         /* goole font を読み込む場合はこうするよのメモ
          <html>
@@ -503,7 +507,7 @@ html {
   letter-spacing: \(letterSpacing);
   line-height: \(lineHeight);
   overflow-wrap:break-word;
-  font-feature-settings: 'pkna';
+  \(kanaFeatures)
   \(verticalModeCSS)
 }
 ruby rt {

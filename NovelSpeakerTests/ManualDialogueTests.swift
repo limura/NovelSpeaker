@@ -1878,6 +1878,26 @@ extension ManualDialogueTests {
         return aligned
     }
 
+    @MainActor func testGeneratedWebReaderKeepsProportionalKanaOnlyInHorizontalMode() async throws {
+        let (web, tool, window) = await searchFixture("<html><body>initial</body></html>")
+        defer { window.isHidden = true }
+        let font = try XCTUnwrap(UIFont(name: "HiraMinProN-W3", size: 20.30))
+        for mode in [RealmDisplaySetting.ViewType.webViewHorizontal, .webViewVertical, .webViewVertical2Column] {
+            let ready = expectation(description: "generated mode \(mode)")
+            tool.applyFromNovelSpeakerString(webView: web, content: "あいうえお……　かきくけこ", foregroundColor: .black,
+                backgroundColor: .white, font: font, viewType: mode, lineSpacingDisplayValue: 3, baseURL: nil) { ready.fulfill() }
+            await fulfillment(of: [ready], timeout: 15)
+            let css = try await web.evaluateJavaScript("""
+                const style = getComputedStyle(document.documentElement);
+                [style.writingMode, style.fontFeatureSettings]
+                """) as? [String]
+            let horizontal = mode == .webViewHorizontal
+            XCTAssertEqual(css?.first, horizontal ? "horizontal-tb" : "vertical-rl")
+            if horizontal { XCTAssertTrue(css?.last?.contains("pkna") == true) }
+            else { XCTAssertEqual(css?.last, "normal") }
+        }
+    }
+
     @MainActor func testWebPageSearchGeneratedHTMLModesKeepSpeechDOMUnchanged() async throws {
         for mode in [RealmDisplaySetting.ViewType.webViewHorizontal, .webViewVertical, .webViewVertical2Column] {
             let (web, tool, window) = await searchFixture("<html><body>initial</body></html>")
