@@ -21,6 +21,63 @@ import Eureka
  - ダークモード・ライトモードの切り替えに追従できてないかも？(traitCollectionDidChange 辺りを確認しよう)
  */
 
+enum WebReaderFullscreenViewport {
+    static let edgeMargin: CGFloat = 8
+
+    static func insets(bounds: CGRect, occlusions: [CGRect]?, safeArea: UIEdgeInsets) -> UIEdgeInsets {
+        let margin = edgeMargin
+        let original = UIEdgeInsets(top: margin, left: margin, bottom: margin, right: margin)
+        let safe = UIEdgeInsets(top: max(margin, safeArea.top), left: max(margin, safeArea.left),
+                                bottom: max(margin, safeArea.bottom), right: max(margin, safeArea.right))
+        let base = bounds.inset(by: original)
+        guard bounds.width > 2 * margin, bounds.height > 2 * margin else { return original }
+        guard let occlusions else { return safe }
+
+        // 矩形全体が隅の1/4 × 1/4に収まる場合だけ、本文の重なりを許す。
+        // カメラの円に加えてシステムが返す周辺の領域も、個別の矩形として判定する。
+        let cornerWidth = bounds.width / 4
+        let cornerHeight = bounds.height / 4
+        let blockers = occlusions.compactMap { region -> CGRect? in
+            let visible = bounds.intersection(region)
+            guard !visible.isNull, !visible.isEmpty else { return nil }
+            let nearSide = visible.maxX <= bounds.minX + cornerWidth || visible.minX >= bounds.maxX - cornerWidth
+            let nearEnd = visible.maxY <= bounds.minY + cornerHeight || visible.minY >= bounds.maxY - cornerHeight
+            guard !(nearSide && nearEnd) else { return nil }
+            let clipped = base.intersection(visible)
+            return clipped.isNull || clipped.isEmpty ? nil : clipped
+        }
+        guard !blockers.isEmpty else { return original }
+
+        // 矩形の端を候補とし、横幅ごとに遮蔽のない縦方向の区間を探す。
+        // 複数の遮蔽があっても、読む領域は分割せず最も面積の広い矩形を使う。
+        let xs = Set([base.minX, base.maxX] + blockers.flatMap { [$0.minX, $0.maxX] }).sorted()
+        let sortedBlockers = blockers.sorted { $0.minY < $1.minY }
+        var best: CGRect?
+        var bestArea: CGFloat = 0
+        func consider(_ left: CGFloat, _ right: CGFloat, _ top: CGFloat, _ bottom: CGFloat) {
+            let area = (right - left) * (bottom - top)
+            if bottom > top, area > bestArea {
+                best = CGRect(x: left, y: top, width: right - left, height: bottom - top)
+                bestArea = area
+            }
+        }
+        for i in xs.indices.dropLast() {
+            let left = xs[i]
+            for right in xs.dropFirst(i + 1) {
+                var top = base.minY
+                for region in sortedBlockers where region.minX < right && region.maxX > left {
+                    consider(left, right, top, region.minY)
+                    top = max(top, region.maxY)
+                }
+                consider(left, right, top, base.maxY)
+            }
+        }
+        guard let best else { return safe }
+        return UIEdgeInsets(top: best.minY - bounds.minY, left: best.minX - bounds.minX,
+                            bottom: bounds.maxY - best.maxY, right: bounds.maxX - best.maxX)
+    }
+}
+
 class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserverResetDelegate, WKScriptMessageHandler, UIGestureRecognizerDelegate {
     private let manualDialogueNavigationState = ManualDialogueEditorNavigationState()
     @objc func openManualDialogue() {
@@ -74,9 +131,10 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     var speakFromHereLongPressRecognizer:UILongPressGestureRecognizer? = nil
 
     // 画面下部のボタン群(右上のボタン群とは独立した設定。既定では何も表示しない)
-    // 全画面では safeArea の外側も使い、画面の4辺から8ptを確保する。
+    // 全画面では背景を端まで表示し、本文だけ遮蔽領域を避ける。
     private var normalWebConstraints: [NSLayoutConstraint] = []
     private var fullscreenWebConstraints: [NSLayoutConstraint] = []
+    private var lastFullscreenViewportBounds: CGRect?
     private var normalScrollAdjustment: UIScrollView.ContentInsetAdjustmentBehavior?
     private var normalScrollInsets: UIEdgeInsets?
     private var normalTabBarHidden: Bool?
@@ -197,8 +255,23 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
         self.clearSearchView()
     }
 
+    override func updateViewConstraints() {
+        if isReaderInterfaceHidden {
+            updateFullscreenViewportConstraints()
+        }
+        super.updateViewConstraints()
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        if isReaderInterfaceHidden { view.setNeedsUpdateConstraints() }
+    }
+
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        if isReaderInterfaceHidden, lastFullscreenViewportBounds != view.bounds {
+            updateFullscreenViewportConstraints()
+        }
         self.forceUpdateUpperButtons()
     }
 
@@ -637,6 +710,22 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
         isReaderInterfaceHidden || super.prefersHomeIndicatorAutoHidden
     }
 
+    private func updateFullscreenViewportConstraints() {
+        guard fullscreenWebConstraints.count == 4 else { return }
+        let bounds = view.bounds
+        lastFullscreenViewportBounds = bounds
+        let occlusions: [CGRect]?
+        if #available(iOS 27.1, *) {
+            occlusions = view.reservedRegions(kind: .occlusion).map(\.frame)
+        } else {
+            occlusions = nil
+        }
+        let insets = WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: occlusions, safeArea: view.safeAreaInsets)
+        for (constraint, constant) in zip(fullscreenWebConstraints, [insets.top, -insets.bottom, insets.left, -insets.right]) {
+            if constraint.constant != constant { constraint.constant = constant }
+        }
+    }
+
     private func updateReaderFullscreenLayout(hidden: Bool) {
         guard let webView = textWebView else { return }
         if hidden {
@@ -645,7 +734,9 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
                 normalScrollInsets = webView.scrollView.contentInset
             }
             NSLayoutConstraint.deactivate(normalWebConstraints)
+            updateFullscreenViewportConstraints()
             NSLayoutConstraint.activate(fullscreenWebConstraints)
+            view.setNeedsUpdateConstraints()
             webView.scrollView.contentInsetAdjustmentBehavior = .never
             webView.scrollView.contentInset = .zero
         } else {

@@ -721,8 +721,123 @@ final class LeadingBoundaryUIKitTest: XCTestCase {
     }
 }
 
+private final class FullscreenViewportTestReader: WebSpeechViewController {
+    override func loadView() { view = UIView() }
+    override func viewDidLoad() {
+        let web = CustomWKWebView(frame: .zero, configuration: WKWebViewConfiguration())
+        textWebView = web
+        createUIComponents(webView: web)
+    }
+    override func viewWillAppear(_ animated: Bool) {}
+    override func viewDidAppear(_ animated: Bool) {}
+    override func viewWillDisappear(_ animated: Bool) {}
+    override func viewDidDisappear(_ animated: Bool) {}
+    override func forceUpdateUpperButtons() {}
+}
+
 @MainActor
 final class WebReaderFullscreenTest: XCTestCase {
+    private let fullInsets = UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 8)
+
+    func testClosedDuoSmallCornerOcclusionsKeepFullscreenInBothOrientations() {
+        let cases: [(CGSize, [CGRect])] = [
+            (CGSize(width: 466, height: 678), [
+                CGRect(x: 399.67, y: 29.33, width: 37, height: 37),
+                CGRect(x: 382, y: 0, width: 84, height: 82)
+            ]),
+            (CGSize(width: 678, height: 466), [
+                CGRect(x: 611.67, y: 399.67, width: 37, height: 37),
+                CGRect(x: 594, y: 384, width: 84, height: 82)
+            ])
+        ]
+        for (size, occlusions) in cases {
+            let bounds = CGRect(origin: .zero, size: size)
+            let safe = UIEdgeInsets(top: 0, left: 0, bottom: 34, right: 84)
+            XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: occlusions, safeArea: safe), fullInsets)
+        }
+    }
+
+    func testWideOcclusionMovesOnlyAffectedEdge() {
+        let portrait = CGRect(x: 0, y: 0, width: 440, height: 956)
+        let landscape = CGRect(x: 0, y: 0, width: 956, height: 440)
+        let top = CGRect(x: 0, y: 0, width: 440, height: 54)
+        let right = CGRect(x: 902, y: 0, width: 54, height: 440)
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: portrait, occlusions: [top], safeArea: .zero),
+                       UIEdgeInsets(top: 54, left: 8, bottom: 8, right: 8))
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: landscape, occlusions: [right], safeArea: .zero),
+                       UIEdgeInsets(top: 8, left: 8, bottom: 8, right: 54))
+    }
+
+    func testSmallCenteredOcclusionIsNotTreatedAsCorner() {
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 700)
+        let smallTopCenter = CGRect(x: 186, y: 15, width: 28, height: 28)
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: [smallTopCenter], safeArea: .zero),
+                       UIEdgeInsets(top: 43, left: 8, bottom: 8, right: 8))
+    }
+
+    func testMultipleOcclusionsLeaveLargestContinuousViewport() {
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 700)
+        let top = CGRect(x: 0, y: 0, width: 400, height: 44)
+        let bottom = CGRect(x: 125, y: 646, width: 150, height: 80)
+        let expected = UIEdgeInsets(top: 44, left: 8, bottom: 54, right: 8)
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: [top, bottom], safeArea: .zero), expected)
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: [bottom, top], safeArea: .zero), expected)
+    }
+
+    func testSafeAreaOnlyWhenOcclusionAPIIsUnavailable() {
+        let bounds = CGRect(x: 0, y: 0, width: 400, height: 700)
+        let safe = UIEdgeInsets(top: 62, left: 0, bottom: 34, right: 0)
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: nil, safeArea: safe),
+                       UIEdgeInsets(top: 62, left: 8, bottom: 34, right: 8))
+        XCTAssertEqual(WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: [], safeArea: safe), fullInsets)
+    }
+
+    func testReaderUsesViewportInFullscreenAndRestoresNormalLayout() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let previousWindow = scene.windows.first(where: \.isKeyWindow)
+        let window = UIWindow(windowScene: scene)
+        let reader = FullscreenViewportTestReader()
+        window.rootViewController = reader
+        window.makeKeyAndVisible()
+        defer {
+            reader.textWebView?.scrollView.delegate = nil
+            reader.scrollPullAndFireHandler = nil
+            window.isHidden = true
+            window.rootViewController = nil
+            previousWindow?.makeKey()
+        }
+        window.layoutIfNeeded()
+        let web = try XCTUnwrap(reader.textWebView)
+        let usualFrame = web.frame
+        let usualAdjustment = web.scrollView.contentInsetAdjustmentBehavior
+
+        let entered = expectation(description: "fullscreen viewport laid out")
+        reader.hideTopAndDownComponents { entered.fulfill() }
+        wait(for: [entered], timeout: 5)
+        let bounds = reader.view.bounds
+        let occlusions: [CGRect]?
+        if #available(iOS 27.1, *) {
+            occlusions = reader.view.reservedRegions(kind: .occlusion).map(\.frame)
+        } else {
+            occlusions = nil
+        }
+        let insets = WebReaderFullscreenViewport.insets(bounds: bounds, occlusions: occlusions, safeArea: reader.view.safeAreaInsets)
+        let expected = bounds.inset(by: insets)
+        let description = "bounds=\(bounds) occlusions=\(String(describing: occlusions)) frame=\(web.frame)"
+        print("FullscreenViewportTest: \(description)")
+        XCTAssertEqual(web.frame.minX, expected.minX, accuracy: 0.5, description)
+        XCTAssertEqual(web.frame.minY, expected.minY, accuracy: 0.5, description)
+        XCTAssertEqual(web.frame.width, expected.width, accuracy: 0.5, description)
+        XCTAssertEqual(web.frame.height, expected.height, accuracy: 0.5, description)
+        XCTAssertEqual(web.scrollView.contentInsetAdjustmentBehavior, .never)
+
+        let exited = expectation(description: "normal viewport restored")
+        reader.displayTopAndDownComponents { exited.fulfill() }
+        wait(for: [exited], timeout: 5)
+        XCTAssertEqual(web.frame, usualFrame)
+        XCTAssertEqual(web.scrollView.contentInsetAdjustmentBehavior, usualAdjustment)
+    }
+
     private func makeReader() -> (UIWindow, CustomWKWebView, WebSpeechViewTool) {
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 900, height: 900))
         let controller = UIViewController()
