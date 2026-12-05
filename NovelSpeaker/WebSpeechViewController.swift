@@ -1597,28 +1597,36 @@ body.NovelSpeakerBody {
         }
     }
     @objc func skipBackwardButtonClicked(_ sender: UIBarButtonItem) {
-        if StorySpeaker.shared.isPlayng == false { return }
-        NiftyUtility.DispatchSyncMainQueue {
-            RealmUtil.RealmBlock { (realm) -> Void in
-                StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession: false) {
-                    StorySpeaker.shared.SkipBackward(realm: realm, length: 30) {
-                        self.clearSearchView()
-                        RealmUtil.RealmBlock { realm in
-                            StorySpeaker.shared.StartSpeech(realm: realm, withMaxSpeechTimeReset: true, callerInfo: "小説本文画面.\(#function)", isNeedRepeatSpeech: true)
-                        }
-                    }
-                }
-            }
-        }
+        skipDuringSpeech(forward: false)
     }
     @objc func skipForwardButtonClicked(_ sender: UIBarButtonItem) {
-        if StorySpeaker.shared.isPlayng == false { return }
+        skipDuringSpeech(forward: true)
+    }
+
+    private func skipDuringSpeech(forward: Bool) {
         NiftyUtility.DispatchSyncMainQueue {
-            RealmUtil.RealmBlock { (realm) -> Void in
-                StorySpeaker.shared.StopSpeech(realm: realm, stopAudioSession: false) {
-                    StorySpeaker.shared.SkipForward(realm: realm, length: 30) {
-                        self.clearSearchView()
-                        StorySpeaker.shared.StartSpeech(realm: realm, withMaxSpeechTimeReset: true, callerInfo: "小説本文画面.\(#function)", isNeedRepeatSpeech: true)
+            let speaker = StorySpeaker.shared
+            guard speaker.isPlayng else { return }
+            RealmUtil.RealmBlock { realm in
+                speaker.StopSpeech(realm: realm, stopAudioSession: false) { [weak self] in
+                    DispatchQueue.main.async {
+                        guard let self else { return }
+                        // チャプターをまたぐ場合、完了は SetStoryAsync のバックグラウンドキューから来る。
+                        let resume: () -> Void = { [weak self] in
+                            DispatchQueue.main.async {
+                                guard let self else { return }
+                                self.clearSearchView()
+                                RealmUtil.RealmBlock { realm in
+                                    speaker.StartSpeech(realm: realm, withMaxSpeechTimeReset: true,
+                                                        callerInfo: forward ? "小説本文画面(少し進めるボタン)" : "小説本文画面(少し戻すボタン)",
+                                                        isNeedRepeatSpeech: true)
+                                }
+                            }
+                        }
+                        RealmUtil.RealmBlock { realm in
+                            if forward { speaker.SkipForward(realm: realm, length: 30, completion: resume) }
+                            else { speaker.SkipBackward(realm: realm, length: 30, completion: resume) }
+                        }
                     }
                 }
             }
@@ -1824,8 +1832,12 @@ body.NovelSpeakerBody {
     func storySpeakerStartSpeechEvent(storyID:String) { syncReaderPlaybackControls() }
     func storySpeakerStopSpeechEvent(storyID:String) { syncReaderPlaybackControls() }
     func storySpeakerUpdateReadingPoint(storyID:String, range:NSRange) {
-        guard pageSearchSession == nil else { return }
-        //print("storySpeakerUpdateReadingPoint(range: \(range.location), \(range.length))")
+        // 音声エンジンや章移動からはメイン以外で通知される。UIの状態確認ごとメインへ移す。
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in self?.storySpeakerUpdateReadingPoint(storyID: storyID, range: range) }
+            return
+        }
+        guard pageSearchSession == nil, StorySpeaker.shared.storyID == storyID, webSpeechTool.isPageSearchReady else { return }
         let location:Int
         if self.isNeedCollectDisplayLocation, let webViewWholeText = self.webViewDisplayWholeText, let speakerWholeText = self.speakerDisplayWholeText, webViewWholeText.count != speakerWholeText.count, speakerWholeText.count > 0 {
             location = Int(Double(webViewWholeText.count) * Double(range.location) / Double(speakerWholeText.count))
@@ -1840,7 +1852,10 @@ body.NovelSpeakerBody {
             self.webSpeechTool.highlightSpeechLocation(location: location, length: range.length, completionHandler: nil)
             return
         }
-        self.webSpeechTool.highlightSpeechLocation(location: location, length: range.length) {
+        let document = webSpeechTool.pageSearchDocumentGeneration
+        webSpeechTool.highlightSpeechLocation(location: location, length: range.length) { [weak self] in
+            guard let self, self.webSpeechTool.pageSearchDocumentGeneration == document,
+                  StorySpeaker.shared.storyID == storyID, self.pageSearchSession == nil, !self.isScrollFollowSuspended else { return }
             self.webSpeechTool.scrollToIndex(location: location, length: 1, scrollRatio: 0.3)
         }
     }

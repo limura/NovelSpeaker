@@ -243,6 +243,10 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     // JSの結果はcompletionで受け取る。メインRunLoopを回す同期待ちは
     // ロード中のNavigation policyや画面遷移の進行を妨げるため行わない。
     func evaluateJsToString(jsString:String, completionHandler:((String?) -> Void)?){
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [self] in evaluateJsToString(jsString: jsString, completionHandler: completionHandler) }
+            return
+        }
         guard let wkWebView = self.wkWebView else {
             return
         }
@@ -267,6 +271,10 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         }
     }
     func evaluateJsToDouble(jsString:String, completionHandler:((Double?) -> Void)?){
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [self] in evaluateJsToDouble(jsString: jsString, completionHandler: completionHandler) }
+            return
+        }
         guard let wkWebView = self.wkWebView else {
             return
         }
@@ -291,6 +299,10 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         }
     }
     func evaluateJsToStringDoubleDictionary(jsString:String, completionHandler:(([String:Double]?) -> Void)?){
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [self] in evaluateJsToStringDoubleDictionary(jsString: jsString, completionHandler: completionHandler) }
+            return
+        }
         guard let wkWebView = self.wkWebView else {
             return
         }

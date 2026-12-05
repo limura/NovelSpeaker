@@ -1916,6 +1916,64 @@ extension ManualDialogueTests {
             window.isHidden = true
         }
     }
+    @MainActor func testWebReaderBackgroundReadingPointHighlightsAndRespectsManualScroll() async throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 375, height: 600))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let web = CustomWKWebView(frame: host.view.bounds)
+        host.view.addSubview(web)
+        let reader = WebSpeechViewController()
+        reader.textWebView = web
+        let ready = expectation(description: "reader DOM ready")
+        reader.webSpeechTool.applyFromHtmlString(webView: web, html: "<html><body>chapter text</body></html>", baseURL: nil) {
+            ready.fulfill()
+        }
+        await fulfillment(of: [ready], timeout: 15)
+        _ = try await web.evaluateJavaScript("""
+            window.speechTrace = [];
+            HighlightFromIndex = (start, length) => window.speechTrace.push('highlight:' + start);
+            ScrollToIndex = (start) => window.speechTrace.push('scroll:' + start);
+            'OK';
+            """)
+        let oldStoryID = StorySpeaker.shared.storyID
+        let storyID = "2:web-reading-point-fixture"
+        StorySpeaker.shared.storyID = storyID
+        defer { StorySpeaker.shared.storyID = oldStoryID }
+
+        func emit(from id: String, location: Int) async {
+            let delegate: StorySpeakerDeletgate = reader
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    XCTAssertFalse(Thread.isMainThread)
+                    delegate.storySpeakerUpdateReadingPoint(storyID: id, range: NSRange(location: location, length: 1))
+                    continuation.resume()
+                }
+            }
+        }
+        func waitForTrace(_ expected: [String]) async throws {
+            let deadline = ProcessInfo.processInfo.systemUptime + 5
+            var actual = [String]()
+            repeat {
+                actual = try await web.evaluateJavaScript("window.speechTrace.slice()") as? [String] ?? []
+                if actual == expected { return }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            } while ProcessInfo.processInfo.systemUptime < deadline
+            XCTAssertEqual(actual, expected)
+        }
+        // Same delegate boundary as SetStoryAsync -> StartSpeech after a cross-chapter skip.
+        await emit(from: "1:web-reading-point-fixture", location: 1)
+        await emit(from: storyID, location: 2)
+        try await waitForTrace(["highlight:2", "scroll:2"])
+
+        reader.isScrollFollowSuspended = true
+        await emit(from: storyID, location: 4)
+        try await waitForTrace(["highlight:2", "scroll:2", "highlight:4"])
+        reader.resumeScrollFollow()
+        try await waitForTrace(["highlight:2", "scroll:2", "highlight:4", "highlight:4", "scroll:4"])
+    }
+
     @MainActor func testPageSearchBottomRefreshRetainsMountedButtonsAndUpdatesOnlyChangedMenu() throws {
         let host = UIView(frame: CGRect(x: 0, y: 0, width: 375, height: 300))
         let bar = SpeechViewBottomButtonBar()
