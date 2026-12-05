@@ -81,46 +81,21 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     
     var currentReadStoryIDChangeAlertFloatingButton:FloatingButton? = nil
     
-    var isUpperRightButtonsChanged:Bool = true
-
-    // 現在のボタン群を組み立てた時の間隔設定。設定変更(間隔)を検知して作り直すために保持する。
-    var currentBarButtonItemSpacing: CGFloat = -1
-    private let upperRightEdgeProbe = NovelSpeakerUtility.UpperButtonBarLayout.RightEdgeProbe()
-    private let upperLeadingProbe = NovelSpeakerUtility.UpperButtonBarLayout.LeadingProbe()
-    var currentUpperButtonBarLayoutSignature: String?
-    private weak var compactBackItem: UINavigationItem?
-    private var savedBackDisplayMode: Int?
-
-    private func configureCompactBackButton() {
-        guard #available(iOS 14.0, *), compactBackItem == nil,
-              let controllers = navigationController?.viewControllers,
-              let index = controllers.firstIndex(where: { $0 === self }), index > 0 else { return }
-        let item = controllers[index - 1].navigationItem
-        // 明示的なカスタム戻る項目は変更しない。その場合は従来の幅を予約する。
-        guard item.backBarButtonItem == nil else { return }
-        compactBackItem = item
-        savedBackDisplayMode = item.backButtonDisplayMode.rawValue
-        item.backButtonDisplayMode = .minimal
+    private let upperButtonBar = NovelSpeakerUtility.UpperButtonBarLayout.ReaderBar()
+    var isUpperRightButtonsChanged: Bool {
+        get { upperButtonBar.needsUpdate }
+        set { upperButtonBar.needsUpdate = newValue }
     }
 
-    private func restoreBackButtonDisplay() {
-        if #available(iOS 14.0, *), let item = compactBackItem,
-           item.backButtonDisplayMode == .minimal, let raw = savedBackDisplayMode,
-           let mode = UINavigationItem.BackButtonDisplayMode(rawValue: raw) {
-            item.backButtonDisplayMode = mode
-        }
-        compactBackItem = nil
-        savedBackDisplayMode = nil
-    }
-
-    func invalidateUpperButtonBudget() {
-        self.isUpperRightButtonsChanged = true
+    var currentUpperButtonBarLayoutSignature: String? {
+        get { upperButtonBar.signature }
+        set { upperButtonBar.signature = newValue }
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
         super.viewWillTransition(to: size, with: coordinator)
         // 回転等で幅予算が変わるので、新しい領域で再計算する。
-        self.invalidateUpperButtonBudget()
+        self.isUpperRightButtonsChanged = true
         coordinator.animate(alongsideTransition: nil) { _ in
             self.forceUpdateUpperButtons()
         }
@@ -198,10 +173,9 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         syncReaderPlaybackControls()
-        self.upperRightEdgeProbe.restartAfterExternalEvent()
-        self.upperLeadingProbe.restartAfterExternalEvent()
+        self.upperButtonBar.restartProbes()
         // 設定画面から戻った場合も幅予算を更新する。
-        self.invalidateUpperButtonBudget()
+        self.isUpperRightButtonsChanged = true
         // 画面が一度ナビゲーション階層から外れている間に設定変更が起きても、
         // 表示復帰後に現在のボタン設定で確実に再構築する。
         self.forceUpdateUpperButtons()
@@ -220,7 +194,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        restoreBackButtonDisplay()
+        upperButtonBar.restoreBackButtonDisplay()
         self.clearSearchView()
     }
     
@@ -307,7 +281,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         syncAudioColorControls()
         audioColorOverlay?.setActive(true)
         syncReaderPlaybackControls()
-        configureCompactBackButton()
+        upperButtonBar.configureCompactBackButton(for: self)
         self.navigationController?.navigationBar.backgroundColor = UIColor.clear
         applyTheme()
     }
@@ -702,214 +676,30 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         return barButtonArray
     }
 
-    var currentWindowWidth:CGFloat = 0.0
-    func assignUpperButtons(novelID: String, novelType:NovelType, aliveButtonSettings:[SpeechViewButtonSetting]) {
+    func assignUpperButtons(novelID: String, novelType: NovelType, aliveButtonSettings: [SpeechViewButtonSetting]) {
         DispatchQueue.main.async {
-            guard let view = self.viewIfLoaded, let window = view.window else {
-                return
+            self.upperButtonBar.update(on: self, retry: { [weak self] in self?.forceUpdateUpperButtons() },
+                                       refresh: self.syncReaderPlaybackControls) {
+                let mounted = (self.skipBackwardButtonItem, self.skipForwardButtonItem,
+                               self.startStopButton, self.voicevoxCacheGenerationButtonItem)
+                (self.skipBackwardButtonItem, self.skipForwardButtonItem,
+                 self.startStopButton, self.voicevoxCacheGenerationButtonItem) = (nil, nil, nil, nil)
+                let buttons = self.createSpeechViewButtonArray(novelID: novelID, novelType: novelType,
+                                                               aliveButtonSettings: aliveButtonSettings,
+                                                               buttonSize: 28, isForBottomBar: false)
+                let candidate = (self.skipBackwardButtonItem, self.skipForwardButtonItem,
+                                 self.startStopButton, self.voicevoxCacheGenerationButtonItem)
+                // Do not point playback updates at candidates unless we install the new bar.
+                (self.skipBackwardButtonItem, self.skipForwardButtonItem,
+                 self.startStopButton, self.voicevoxCacheGenerationButtonItem) = mounted
+                return (buttons, candidate.2, {
+                    (self.skipBackwardButtonItem, self.skipForwardButtonItem,
+                     self.startStopButton, self.voicevoxCacheGenerationButtonItem) = candidate
+                })
             }
-            let nowWidth = window.bounds.width
-            guard nowWidth > 1 else { return }
-            guard let bar = self.navigationController?.navigationBar, bar.window === window else { return }
-            let compactHeight = self.traitCollection.verticalSizeClass == .compact
-            let metrics = UIFontMetrics(forTextStyle: .headline)
-            let reserve = metrics.scaledValue(for: self.compactBackItem == nil ? 88 : 44, compatibleWith: self.traitCollection)
-            let edge = self.upperRightEdgeProbe.resolve(controller: self) { [weak self] in self?.forceUpdateUpperButtons() }
-            // 初回だけ「…」1個で配置する。遷移中の未取得値で既存配分を作り直さない。
-            guard edge != nil || self.currentUpperButtonBarLayoutSignature == nil || self.upperRightEdgeProbe.usesBootstrap else {
-                return
-            }
-            let leading = self.upperLeadingProbe.resolve(controller: self, stableRightEdge: edge) { [weak self] in self?.forceUpdateUpperButtons() }
-            let leftReserve = max(16, bar.layoutMargins.left - bar.safeAreaInsets.left) + reserve + 12 + (compactHeight ? 24 : 0)
-            let measured = edge.flatMap { NovelSpeakerUtility.UpperButtonBarLayout.measuredAvailableWidth(viewController: self, leadingReservedWidth: leftReserve, rightEdge: $0, leadingMeasurement: leading) }
-            let available = measured?.width ?? 28
-            let layoutSignature = measured?.signature ?? "bootstrap"
-            let center = NovelSpeakerUtility.UpperButtonBarLayout.upperTabBudget(viewController: self)?.occupied
-            if let currentSignature = self.currentUpperButtonBarLayoutSignature,
-               currentSignature != layoutSignature {
-                self.invalidateUpperButtonBudget()
-            }
-            if abs(self.currentWindowWidth - nowWidth) < 0.0001 && self.isUpperRightButtonsChanged == false && self.currentUpperButtonBarLayoutSignature == layoutSignature {
-                return
-            }
-            // Candidate creation must not detach state updates from the mounted bar.
-            let mountedBackwardButton = self.skipBackwardButtonItem
-            let mountedForwardButton = self.skipForwardButtonItem
-            let mountedPlaybackButton = self.startStopButton
-            let mountedGenerationButton = self.voicevoxCacheGenerationButtonItem
-            self.voicevoxCacheGenerationButtonItem = nil
-            self.skipBackwardButtonItem = nil
-            self.skipForwardButtonItem = nil
-            self.startStopButton = nil
-            let barButtonArray = self.createSpeechViewButtonArray(novelID: novelID, novelType: novelType, aliveButtonSettings: aliveButtonSettings, buttonSize: 28, isForBottomBar: false)
-            let candidateBackwardButton = self.skipBackwardButtonItem
-            let candidateForwardButton = self.skipForwardButtonItem
-            self.skipBackwardButtonItem = mountedBackwardButton
-            self.skipForwardButtonItem = mountedForwardButton
-            let candidatePlaybackButton = self.startStopButton
-            let candidateGenerationButton = self.voicevoxCacheGenerationButtonItem
-            self.voicevoxCacheGenerationButtonItem = mountedGenerationButton
-            self.startStopButton = mountedPlaybackButton
-
-            let spacing: CGFloat = CGFloat(NovelSpeakerUtility.GetBarButtonItemSpacing())
-            let buttonWidth: CGFloat = 28
-            let totalUnitWidth = buttonWidth + spacing
-            let maxButtons: Int = {
-                let containerMaxWidth = max(28, available)
-
-                return max(1, Int(floor((containerMaxWidth + spacing) / totalUnitWidth)))
-            }()
-            // VoiceOver 環境下 であれば重なってしまってもよしとする
-            if UIAccessibility.isVoiceOverRunning {
-                // 表示されているボタンを直接タップして使うという場面が VoiceOver でもあるようなので、あえて重ねられるような仕様は封印しておきます
-                //maxButtons = 999
-            }
-
-            let allButtons = barButtonArray
-            guard let lastButton = allButtons.last else { return }
-
-            var visibleButtons: [UIButton] = []
-            var overflowButtons: [UIButton] = []
-
-            if maxButtons == 1 && allButtons.count > 1 {
-                overflowButtons = allButtons
-            } else if allButtons.count <= maxButtons {
-                visibleButtons = allButtons
-            } else {
-                // lastButton を除いた残り
-                let others = Array(allButtons.dropLast())
-
-                // 表示可能数から lastButton と overflow 分を引く
-                let capacityForOthers = maxButtons - 2
-
-                if capacityForOthers > 0 {
-                    // 後ろから優先して残す
-                    let kept = others.suffix(capacityForOthers)
-                    overflowButtons = Array(others.prefix(others.count - kept.count))
-                    visibleButtons = Array(kept) + [lastButton]
-                } else {
-                    overflowButtons = others
-                    visibleButtons = [lastButton]
-                }
-            }
-            if !overflowButtons.isEmpty {
-                let actions = overflowButtons.map { button in
-                    UIAction(title: button.accessibilityLabel ?? "",
-                             image: button.image(for: .normal),
-                             identifier: UIAction.Identifier((button.actions(forTarget: self, forControlEvent: .touchUpInside) ?? []).contains(NSStringFromSelector(#selector(self.startStopButtonClicked(_:)))) ? "reader.playback" : (button.actions(forTarget: self, forControlEvent: .touchUpInside) ?? []).contains(NSStringFromSelector(#selector(self.toggleAudioColors))) ? "reader.audioColors" : button.accessibilityIdentifier == "ReaderGenerationUpper" ? "reader.generation" : button.accessibilityIdentifier ?? UUID().uuidString),
-                             attributes: button.isEnabled ? [] : [.disabled]) { _ in
-                        button.sendActions(for: .touchUpInside)
-                    }
-                }
-
-                let menu = UIMenu(children: actions)
-
-                let moreButton = UIButton(type: .system)
-                moreButton.setImage(UIImage(systemName: "ellipsis"), for: .normal)
-                moreButton.menu = menu
-                moreButton.showsMenuAsPrimaryAction = true
-                moreButton.accessibilityLabel = NSLocalizedString("SpeechViewController_moreButton_AccessibilityLabel", comment: "隠れたメニュー項目を表示する")
-                // 他のボタンと同じ 28pt 固定にする。これが無いと「…」だけ intrinsic 幅
-                // (Dynamic Type で変動)になり、幅見積もり(28pt×個数)と実レイアウトがズレる。
-                moreButton.translatesAutoresizingMaskIntoConstraints = false
-                let moreWidthConstraint = moreButton.widthAnchor.constraint(equalToConstant: 28)
-                moreWidthConstraint.priority = UILayoutPriority(999)
-                let moreHeightConstraint = moreButton.heightAnchor.constraint(equalToConstant: 28)
-                moreHeightConstraint.priority = UILayoutPriority(999)
-                NSLayoutConstraint.activate([moreWidthConstraint, moreHeightConstraint])
-
-                visibleButtons.insert(moreButton, at: 0)
-            }
-            
-            func isSameAction(lhs: UIButton, rhs: UIButton) -> Bool {
-                let event = UIControl.Event.touchUpInside // 判定したいイベントを指定
-
-                let lhsTargets = lhs.allTargets
-                let rhsTargets = rhs.allTargets
-                
-                // ターゲットの数が違う場合は不一致
-                guard lhsTargets == rhsTargets else { return false }
-                
-                // 各ターゲットに対するアクション名を比較
-                for target in lhsTargets {
-                    let lhsActions = lhs.actions(forTarget: target, forControlEvent: event)
-                    let rhsActions = rhs.actions(forTarget: target, forControlEvent: event)
-                    if lhsActions != rhsActions { return false }
-                }
-
-                // 「…」ボタンは通常のcontrol targetを持たず、メニューの中身が変わっても
-                // allTargetsだけでは同一ボタンと判定されてしまう。設定変更や表示数変更時に
-                // 古いメニューを再利用しないよう、メニュー項目のタイトルも比較する。
-                let lhsMenuTitles = lhs.menu?.children.map(\.title)
-                let rhsMenuTitles = rhs.menu?.children.map(\.title)
-                guard lhsMenuTitles == rhsMenuTitles else { return false }
-                
-                return true
-            }
-            // 幅が前回と同じで、同じアクションのボタンが、同じ間隔で入っているならすることはないはず。
-            // (間隔設定を変えた時に「アクションは同じ」で早期 return してしまい反映されなかったので、
-            //  spacing も一致条件に加える)
-            let epsilon: CGFloat = 0.000001
-            if abs(self.currentWindowWidth - nowWidth) < epsilon && abs(self.currentBarButtonItemSpacing - spacing) < epsilon {
-                let currentBarCustomView = NovelSpeakerUtility.UpperButtonBarLayout.rightBarCustomView(for: self.navigationItem)
-                if let currentStackView = currentBarCustomView?.subviews.first as? UIStackView {
-                    let subviews = currentStackView.arrangedSubviews.compactMap { $0 as? UIButton }
-                    let buttons = visibleButtons
-                    let isIdentical = subviews.count == buttons.count && zip(subviews, buttons).allSatisfy { isSameAction(lhs: $0, rhs: $1) }
-                    if isIdentical {
-                        self.currentUpperButtonBarLayoutSignature = layoutSignature
-                        self.isUpperRightButtonsChanged = false
-                        self.syncReaderPlaybackControls()
-                        return
-                    }
-                }
-            }
-            self.currentWindowWidth = nowWidth
-            self.currentBarButtonItemSpacing = spacing
-            self.currentUpperButtonBarLayoutSignature = layoutSignature
-            self.isUpperRightButtonsChanged = false
-
-            self.skipBackwardButtonItem = candidateBackwardButton
-            self.skipForwardButtonItem = candidateForwardButton
-            self.startStopButton = candidatePlaybackButton
-            self.voicevoxCacheGenerationButtonItem = candidateGenerationButton
-            let stack = UIStackView()
-            stack.axis = .horizontal
-            stack.alignment = .center
-            stack.spacing = spacing
-            stack.translatesAutoresizingMaskIntoConstraints = false
-            for button in visibleButtons {
-                stack.addArrangedSubview(button)
-            }
-
-            let container = UIView()
-            container.translatesAutoresizingMaskIntoConstraints = false
-            let maxWidth = max(28, available)
-            container.widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth).isActive = true
-            container.addSubview(stack)
-            let barItem = UIBarButtonItem(customView: container)
-        
-            NSLayoutConstraint.activate([
-                stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                stack.topAnchor.constraint(equalTo: container.topAnchor),
-                stack.bottomAnchor.constraint(equalTo: container.bottomAnchor)
-            ])
-            if #available(iOS 26.0, *) {
-                // iOS 26以降は、1個の customView を右BarButtonItemに入れると、
-                // NavigationBarがそれ全体をシステムの「…」へ折りたたむことがある。
-                // 内部のUIButton/UIMenuはUIKitから見えないため、その「…」からは操作できない。
-                // pinnedTrailingGroup はシステムoverflowの対象外なので、ボタン群を一体のまま
-                // 上部右端へ固定する。
-                self.navigationItem.rightBarButtonItem = nil
-                self.navigationItem.pinnedTrailingGroup = UIBarButtonItemGroup.fixedGroup(representativeItem: nil, items: [barItem])
-            } else {
-                self.navigationItem.rightBarButtonItem = barItem
-            }
-            self.syncReaderPlaybackControls()
         }
     }
-    
+
     func loadNovel(novelID: String, novelTitle: String, novelType:NovelType, aliveButtonSettings: [SpeechViewButtonSetting]) {
         NiftyUtility.DispatchSyncMainQueue {
             self.assignUpperButtons(novelID: novelID, novelType: novelType, aliveButtonSettings: aliveButtonSettings)
@@ -1115,7 +905,7 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
     func registNotificationCenter() {
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: StorefrontFeaturePolicy.changed, queue: .main) { [weak self] _ in
             guard let self = self else { return }
-            self.invalidateUpperButtonBudget()
+            self.isUpperRightButtonsChanged = true
             self.forceUpdateUpperButtons()
             self.refreshAudioColorAvailability()
         }
@@ -1139,19 +929,15 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         }
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: Notification.Name.NovelSpeaker.BarButtonSpacingChanged, queue: .main) { [weak self] (notification) in
             guard let self = self else { return }
-            self.upperRightEdgeProbe.restartAfterExternalEvent()
-            self.upperLeadingProbe.restartAfterExternalEvent()
+            self.upperButtonBar.restartProbes()
             // 間隔設定を幅予算に反映する。
             self.isUpperRightButtonsChanged = true
-            self.invalidateUpperButtonBudget()
             self.forceUpdateUpperButtons()
         }
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: Notification.Name.NovelSpeaker.SpeechViewRightTopButtonTitleChanged, queue: .main) { [weak self] (notification) in
             guard let self = self else { return }
-            self.upperRightEdgeProbe.restartAfterExternalEvent()
-            self.upperLeadingProbe.restartAfterExternalEvent()
+            self.upperButtonBar.restartProbes()
             // 表示設定からボタン群を選び直す。
-            self.invalidateUpperButtonBudget()
             self.isUpperRightButtonsChanged = true
             self.forceUpdateUpperButtons()
         }
@@ -1159,9 +945,8 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
         // 戻る操作の予約幅も再計算する。
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIContentSizeCategory.didChangeNotification, queue: .main) { [weak self] (notification) in
             guard let self = self else { return }
-            self.upperRightEdgeProbe.restartAfterExternalEvent()
-            self.upperLeadingProbe.restartAfterExternalEvent()
-            self.invalidateUpperButtonBudget()
+            self.upperButtonBar.restartProbes()
+            self.isUpperRightButtonsChanged = true
             self.forceUpdateUpperButtons()
         }
     }
@@ -1179,9 +964,8 @@ class SpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObserv
                     for property in propertys {
                         if property.name == "speechViewButtonSettingArrayData" {
                             DispatchQueue.main.async {
-                                self.upperRightEdgeProbe.restartAfterExternalEvent()
-                                self.upperLeadingProbe.restartAfterExternalEvent()
-                                self.invalidateUpperButtonBudget()
+                                self.upperButtonBar.restartProbes()
+                                self.isUpperRightButtonsChanged = true
                             }
                             RealmUtil.RealmBlock { (realm) -> Void in
                                 guard let storyID = self.storyID, let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: RealmStoryBulk.StoryIDToNovelID(storyID: storyID))?.RemoveRealmLink(), let buttonSettings = RealmGlobalState.GetInstanceWith(realm: realm)?.GetSpeechViewButtonSetting() else { return }

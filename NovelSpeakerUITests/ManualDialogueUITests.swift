@@ -431,6 +431,39 @@ extension ManualDialogueUITests {
 
 
 extension ManualDialogueUITests {
+    func testReaderUpperButtonsMatchAfterLandscapeRotation() {
+        continueAfterFailure = false
+        defer { XCUIDevice.shared.orientation = .portrait }
+        var expected: [String]?
+        for web in [false, true] {
+            XCUIDevice.shared.orientation = .portrait
+            let app = XCUIApplication()
+            app.launchArguments = ["-ManualDialogueUITesting", "-ManualDialogueUITestingReset",
+                                   "-ManualDialogueUITestingReader", "-ManualDialogueUITestingReaderOverflow",
+                                   "-UITestingAllowRotation", "-AppleLanguages", "(ja)", "-AppleLocale", "ja_JP"]
+            if web { app.launchArguments.append("-ManualDialogueUITestingReaderWeb") }
+            app.launch()
+            let navigation = app.navigationBars.firstMatch
+            XCTAssertTrue(navigation.waitForExistence(timeout: 10))
+            XCUIDevice.shared.orientation = .landscapeLeft
+
+            let contents = navigation.buttons["目次"]
+            let layout = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
+                let size = XCUIScreen.main.screenshot().image.size
+                return size.width > size.height && contents.isHittable
+            }, object: nil)
+            XCTAssertEqual(XCTWaiter.wait(for: [layout], timeout: 10), .completed, app.debugDescription)
+
+            // 旧Web版は回転直後には表示されても、再試行のたびに「…」へ移していた。
+            let disappears = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in !contents.isHittable }, object: nil)
+            disappears.isInverted = true
+            XCTAssertEqual(XCTWaiter.wait(for: [disappears], timeout: 2), .completed)
+            let labels = navigation.buttons.allElementsBoundByIndex.filter { $0.isHittable }.map(\.label)
+            if let expected { XCTAssertEqual(labels, expected) } else { expected = labels }
+            app.terminate()
+        }
+    }
+
     func testReaderButtonsNormalAndWebTopBottomOverflow() throws {
         continueAfterFailure = false
         for web in [false,true] {

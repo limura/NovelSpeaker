@@ -482,7 +482,7 @@ enum IrodoriVoiceRegistrationUITestFixture {
                 override func viewWillDisappear(_ animated: Bool) { clearSearchView() }
                 override func viewDidDisappear(_ animated: Bool) { clearSearchView() }
                 override func viewDidLayoutSubviews() {
-                    if configured { forceUpdateUpperButtons(); scheduleUpperButtonTrim() }
+                    if configured { forceUpdateUpperButtons() }
                 }
                 override func forceUpdateUpperButtons() {
                     let types: [SpeechViewButtonTypes] = overflowTop ? [.searchByText] + Array(repeating: .detail, count: 12) + [.speechStop] : [.searchByText, .speechStop]

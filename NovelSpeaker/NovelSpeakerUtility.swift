@@ -4902,14 +4902,7 @@ class NovelSpeakerUtility: NSObject {
         defaults.synchronize()
     }
 
-    // ナビバー右上のボタン群(customView + UIStackView)が実レイアウトで
-    // 「最右ボタンを黙ってクリップして消す」不具合を実測で潰すための共通ヘルパ。
-    //
-    // 事前見積もり(assignUpperButtons/assignRightBarButtons の maxButtons)だけでは、
-    // ナビバーが「中央寄せタイトル」と「戻る/検索ボタン」にどれだけ幅を割り振るかを正確に
-    // 知り得ず、実際に収まる数より多くを「収まる」と誤判定して最右ボタンをクリップし得る。
-    // そこで viewDidLayoutSubviews で実レイアウト後にこのヘルパで実残り幅を測り、はみ出して
-    // いれば1スロットずつ減らして溢れ分を「…」オーバーフローへ退避させ、収束させる。
+    // ナビゲーションバーの安定した左右端を測り、表示できる操作を配分する。
     enum UpperButtonBarLayout {
         // controllerごとの確認状態。古いsceneや画面の値は共有しない。
         final class LeadingProbe {
@@ -5320,50 +5313,167 @@ class NovelSpeakerUtility: NSObject {
             return (width, signature, false)
         }
 
-        // 右ボタン群がナビバーに収まりきらないと、UIKit は状況により2通りの潰し方をする:
-        //   (A) スピル … ボタン群がナビバー右端を越えて配置され、最右ボタンが黙ってクリップされる
-        //   (B) 圧縮   … コンテナ幅上限やスタックの制約で各ボタンの必要幅未満に押し潰される
-        // スピルは最右ボタン1個のフレームだけから判定できる。
-        // 圧縮については、ボタンの種類によって intrinsic width が異なるため、全ボタンを
-        // 28pt とみなしてはいけない。例えば「編集」のようなタイトルボタンは通常でも
-        // 24pt台になることがあり、28pt固定で比較すると正常な状態を過剰に削ってしまう。
-        //
-        // 重要: 個数×28pt の合計幅(requiredSpan)方式は使わない。オーバーフローの「…」ボタンは 28pt 制約が
-        // 無く intrinsic 幅(≒23pt)なので、合計方式だと「収まっているのに圧縮」と誤検出して過剰に削る
-        // (iPad で 6→2 まで削れる不具合の原因だった)。最右基準ならこの誤差を受けない。また、レイアウト
-        // 確定前(全ボタンが原点に重なる/幅0)でも spill は負・圧縮量は0となり、誤って削らない。
-        //
-        // 返り値(はみ出し/潰れ量。スピル量と圧縮量の大きい方):
-        //   > 0 … 収まっていない(最右がクリップ、または最右ボタンが潰されている)
-        //   <= 0 … 収まっている
-        //   nil … まだ実測できない(customView/ボタンが window に載っていない・未レイアウト)。呼び出し側は再試行。
-        static func rightmostButtonOverflow(navBar: UINavigationBar, stack: UIStackView, container: UIView?, buttonWidth: CGFloat = 28) -> CGFloat? {
-            guard let navWindow = navBar.window,
-                  let container = container,
-                  container.window === navWindow else { return nil }
-            guard let last = stack.arrangedSubviews.last else { return nil }
-            let lastInBar = last.convert(last.bounds, to: navBar)
-            // 回転・Duoの開閉途中は、UIKitがcustomViewを数ptまで一時的に潰すことがある。
-            // これは最終レイアウトではないため、幅だけでなく高さも含めて通常サイズに近い
-            // フレームになるまで測定不能として再試行する。
-            guard lastInBar.width >= 20, lastInBar.height >= 20 else { return nil }
+        /// 本文の描画方式に関わらず、同じ幅配分でツールバーを組み立てる。
+        @MainActor
+        final class ReaderBar {
+            typealias Candidate = (buttons: [UIButton], playback: UIButton?, adopt: () -> Void)
+            private static let buttonSize: CGFloat = 28
+            private let rightProbe = RightEdgeProbe()
+            private let leadingProbe = LeadingProbe()
+            private var width: CGFloat = 0
+            private var spacing: CGFloat = -1
+            var signature: String?
+            private weak var compactBackItem: UINavigationItem?
+            private var savedBackDisplayMode: UINavigationItem.BackButtonDisplayMode?
+            private weak var widthCap: NSLayoutConstraint?
+            var needsUpdate = true
 
-            // 使用可能右端は、layoutMarginsではなくNavigationBarのboundsとsafe areaから求める。
-            // UIKitがcustomViewを置く位置はlayoutMarginsの内側とは限らないため、
-            // layoutMargins.trailingを引くと「正常に見えているのに右端を越えている」と
-            // 誤判定してボタンを削り続けることがある。一方、Duoの右側TabBarのように
-            // NavigationBarのsafe area外へはみ出す領域は描画可能領域に含めない。
-            let usableRightEdge = navBar.bounds.maxX - max(0, navBar.safeAreaInsets.right)
-            // (A) スピル: 最右ボタンが使用可能右端をどれだけ越えているか
-            let spill = lastInBar.maxX - usableRightEdge
-            // (B) 圧縮: 最右ボタンが自身の intrinsic width 未満に潰されているか。
-            //   ボタンごとに必要幅が異なるため、28pt固定では比較しない。
-            //   intrinsic width が取得できないカスタムViewだけは従来の既定値を使う。
-            let intrinsicWidth = last.intrinsicContentSize.width
-            let expectedWidth = intrinsicWidth.isFinite && intrinsicWidth > 1 ? intrinsicWidth : buttonWidth
-            let compression = expectedWidth - lastInBar.width
-            return max(spill, compression)
+            func configureCompactBackButton(for controller: UIViewController) {
+                guard compactBackItem == nil, let controllers = controller.navigationController?.viewControllers,
+                      let index = controllers.firstIndex(where: { $0 === controller }), index > 0 else { return }
+                let item = controllers[index - 1].navigationItem
+                guard item.backBarButtonItem == nil else { return }
+                compactBackItem = item
+                savedBackDisplayMode = item.backButtonDisplayMode
+                item.backButtonDisplayMode = .minimal
+            }
+
+            func restoreBackButtonDisplay() {
+                if let item = compactBackItem, item.backButtonDisplayMode == .minimal, let mode = savedBackDisplayMode {
+                    item.backButtonDisplayMode = mode
+                }
+                compactBackItem = nil
+                savedBackDisplayMode = nil
+            }
+
+            func restartProbes() {
+                rightProbe.restartAfterExternalEvent()
+                leadingProbe.restartAfterExternalEvent()
+            }
+
+            func update(on controller: UIViewController, retry: @escaping () -> Void,
+                        refresh: () -> Void, makeCandidate: () -> Candidate) {
+                guard let window = controller.viewIfLoaded?.window, window.bounds.width > 1,
+                      let bar = controller.navigationController?.navigationBar, bar.window === window else { return }
+                let nowWidth = window.bounds.width
+                let edge = rightProbe.resolve(controller: controller, retry: retry)
+                // 初回は「…」を置いて測る。遷移中に端が取れなくなっても既存の配分を縮めない。
+                guard edge != nil || signature == nil || rightProbe.usesBootstrap else { return }
+                let leading = leadingProbe.resolve(controller: controller, stableRightEdge: edge, retry: retry)
+                let compactHeight = controller.traitCollection.verticalSizeClass == .compact
+                let reserve = UIFontMetrics(forTextStyle: .headline).scaledValue(
+                    for: compactBackItem == nil ? 88 : 44, compatibleWith: controller.traitCollection)
+                let leftReserve = max(16, bar.layoutMargins.left - bar.safeAreaInsets.left)
+                    + reserve + 12 + (compactHeight ? 24 : 0)
+                let measured = edge.flatMap {
+                    measuredAvailableWidth(viewController: controller, leadingReservedWidth: leftReserve,
+                                           rightEdge: $0, leadingMeasurement: leading)
+                }
+                let nowSignature = measured?.signature ?? "bootstrap"
+                let available = max(Self.buttonSize, measured?.width ?? Self.buttonSize)
+                let nowSpacing = CGFloat(NovelSpeakerUtility.GetBarButtonItemSpacing())
+                let sameWidth = abs(width - nowWidth) < 0.000001
+                let sameSpacing = abs(spacing - nowSpacing) < 0.000001
+                if !needsUpdate && sameWidth && sameSpacing && signature == nowSignature { return }
+
+                let candidate = makeCandidate()
+                let buttons = candidate.buttons
+                let selection = UpperButtonBarBudget.select(widths: Array(repeating: Self.buttonSize, count: buttons.count),
+                                                            spacing: nowSpacing, available: available)
+                var visible = Array(buttons[selection.visible])
+                if !selection.overflow.isEmpty {
+                    visible.insert(Self.moreButton(for: buttons[selection.overflow], playback: candidate.playback), at: 0)
+                }
+                width = nowWidth
+                spacing = nowSpacing
+                signature = nowSignature
+                needsUpdate = false
+
+                let item = controller.navigationItem
+                if sameWidth && sameSpacing,
+                   let stack = rightBarCustomView(for: item)?.subviews.first as? UIStackView {
+                    let mounted = stack.arrangedSubviews.compactMap { $0 as? UIButton }
+                    if mounted.count == visible.count && zip(mounted, visible).allSatisfy({ Self.haveSameActions($0.0, $0.1) }) {
+                        widthCap?.constant = available
+                        refresh()
+                        return
+                    }
+                }
+
+                candidate.adopt()
+                let barItem: UIBarButtonItem?
+                if visible.isEmpty {
+                    barItem = nil
+                    widthCap = nil
+                } else {
+                    let stack = UIStackView(arrangedSubviews: visible)
+                    stack.axis = .horizontal
+                    stack.alignment = .center
+                    stack.spacing = nowSpacing
+                    stack.translatesAutoresizingMaskIntoConstraints = false
+                    let container = UIView()
+                    container.translatesAutoresizingMaskIntoConstraints = false
+                    container.addSubview(stack)
+                    let cap = container.widthAnchor.constraint(lessThanOrEqualToConstant: available)
+                    NSLayoutConstraint.activate([
+                        cap,
+                        stack.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                        stack.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                        stack.topAnchor.constraint(equalTo: container.topAnchor),
+                        stack.bottomAnchor.constraint(equalTo: container.bottomAnchor)
+                    ])
+                    widthCap = cap
+                    barItem = UIBarButtonItem(customView: container)
+                }
+                if #available(iOS 26.0, *) {
+                    // UIKit側の「…」では customView 内の操作を扱えないので、右端に固定する。
+                    item.rightBarButtonItem = nil
+                    item.pinnedTrailingGroup = barItem.map { UIBarButtonItemGroup.fixedGroup(representativeItem: nil, items: [$0]) }
+                } else {
+                    item.rightBarButtonItem = barItem
+                }
+                refresh()
+            }
+
+            private static func moreButton(for buttons: ArraySlice<UIButton>, playback: UIButton?) -> UIButton {
+                let actions = buttons.map { button in
+                    let identifier: String
+                    if button === playback { identifier = "reader.playback" }
+                    else {
+                        switch button.accessibilityIdentifier {
+                        case "ReaderAudioColorsToggle": identifier = "reader.audioColors"
+                        case "ReaderGenerationUpper": identifier = "reader.generation"
+                        default: identifier = button.accessibilityIdentifier ?? UUID().uuidString
+                        }
+                    }
+                    return UIAction(title: button.accessibilityLabel ?? "", image: button.image(for: .normal),
+                                    identifier: UIAction.Identifier(identifier), attributes: button.isEnabled ? [] : [.disabled]) { _ in
+                        button.sendActions(for: .touchUpInside)
+                    }
+                }
+                let button = UIButton(type: .system)
+                button.setImage(UIImage(systemName: "ellipsis"), for: .normal)
+                button.menu = UIMenu(children: actions)
+                button.showsMenuAsPrimaryAction = true
+                button.accessibilityLabel = NSLocalizedString("SpeechViewController_moreButton_AccessibilityLabel", comment: "隠れたメニュー項目を表示する")
+                button.translatesAutoresizingMaskIntoConstraints = false
+                let width = button.widthAnchor.constraint(equalToConstant: buttonSize)
+                let height = button.heightAnchor.constraint(equalToConstant: buttonSize)
+                width.priority = UILayoutPriority(999)
+                height.priority = UILayoutPriority(999)
+                NSLayoutConstraint.activate([width, height])
+                return button
+            }
+
+            private static func haveSameActions(_ lhs: UIButton, _ rhs: UIButton) -> Bool {
+                let event = UIControl.Event.touchUpInside
+                let targets = lhs.allTargets
+                return targets == rhs.allTargets
+                    && targets.allSatisfy { lhs.actions(forTarget: $0, forControlEvent: event) == rhs.actions(forTarget: $0, forControlEvent: event) }
+                    && lhs.menu?.children.map(\.title) == rhs.menu?.children.map(\.title)
+            }
         }
+
     }
 
     // SiteInfo エディタの「スプレッドシート用にコピー」ボタンを表示するか。
