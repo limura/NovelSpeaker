@@ -685,4 +685,59 @@ var NovelSpeakerPageSearch = (function () {
     }
     return { begin: begin, search: search, clear: clear, end: end, isActive: function () { return state !== null; } };
 })();
+
+// Color ranges refer to the saved source text, not the flattened ruby/line break text.
+// Never replace body nodes: speech, search and user selection keep live DOM Ranges.
+const novelSpeakerAudioHighlightPrefix = "ns-audio-";
+let novelSpeakerAudioHighlightNames = [];
+let novelSpeakerAudioSourceRuns;
+function ApplyNovelSpeakerAudioColors(documentID, marks) {
+    if (document.body?.dataset.nsAudioDocument !== documentID || !window.CSS?.highlights || !window.Highlight) return false;
+    for (const name of novelSpeakerAudioHighlightNames) CSS.highlights.delete(name);
+    novelSpeakerAudioHighlightNames = [];
+    let style = document.getElementById("ns-audio-colors");
+    if (!marks.length) { style?.remove(); return true; }
+
+    novelSpeakerAudioSourceRuns ??= Array.from(document.body.querySelectorAll("[data-ns-source]"), element => {
+        const [start, length, padding] = element.dataset.nsSource.split(":").map(Number);
+        const node = element.firstChild;
+        return node?.nodeType === Node.TEXT_NODE && node.length >= length + padding
+            ? { start, end: start + length, padding, node } : null;
+    }).filter(Boolean);
+    const byStyle = new Map();
+    let firstRun = 0;
+    for (const {start, length, color, foreground} of marks) {
+        if (!/^rgba\([0-9., ]+\)$/.test(color) || length <= 0) continue;
+        const end = start + length;
+        while (firstRun < novelSpeakerAudioSourceRuns.length && novelSpeakerAudioSourceRuns[firstRun].end <= start) firstRun++;
+        for (let i = firstRun; i < novelSpeakerAudioSourceRuns.length; i++) {
+            const run = novelSpeakerAudioSourceRuns[i];
+            if (run.start >= end) break;
+            const range = new Range();
+            range.setStart(run.node, run.padding + Math.max(start, run.start) - run.start);
+            range.setEnd(run.node, run.padding + Math.min(end, run.end) - run.start);
+            const key = (foreground ? "color:" : "background-color:") + color;
+            if (!byStyle.has(key)) {
+                const highlight = new Highlight();
+                if (foreground) highlight.priority = 1;
+                byStyle.set(key, highlight);
+            }
+            byStyle.get(key).add(range);
+        }
+    }
+    const rules = [];
+    for (const [declaration, highlight] of byStyle) {
+        const name = novelSpeakerAudioHighlightPrefix + rules.length;
+        CSS.highlights.set(name, highlight);
+        novelSpeakerAudioHighlightNames.push(name);
+        rules.push("::highlight(" + name + ") { " + declaration + "; }");
+    }
+    if (!style) {
+        style = document.createElement("style");
+        style.id = "ns-audio-colors";
+        document.head.appendChild(style);
+    }
+    style.textContent = rules.join("\n");
+    return true;
+}
 "OK";

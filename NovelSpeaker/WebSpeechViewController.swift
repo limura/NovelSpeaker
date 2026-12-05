@@ -35,6 +35,10 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     var isNeedUpdateReadDate:Bool = true
     var textWebView:CustomWKWebView? = nil
     let webSpeechTool = WebSpeechViewTool()
+    private lazy var audioColors = WebReaderAudioColors(tool: webSpeechTool)
+    private var offersAudioColors: Bool {
+        StorefrontFeaturePolicy.allowsOptionalFeatures && WebSpeechViewTool.supportsAudioColors(currentViewTypeCache)
+    }
     // 「全て選択」後に標準の編集メニュー(コピー等)を出すための UIEditMenuInteraction(iOS16+)。
     // availability で型を書けないので AnyObject で保持しておく。
     private var selectionEditMenuInteraction: AnyObject? = nil
@@ -182,6 +186,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
         self.resumeTheme()
+        audioColors.setActive(false)
         self.cancelScrollFollowSuspend()
         StorySpeaker.shared.RemoveDelegate(delegate: self)
         self.displayTopAndDownComponents(animated: false)
@@ -201,6 +206,8 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         syncReaderPlaybackControls()
+        updateReaderColorOptions()
+        audioColors.setActive(true)
         self.upperButtonBar.restartProbes()
         self.isUpperRightButtonsChanged = true
         // 画面が一度ナビゲーション階層から外れている間に設定変更が起きても、
@@ -223,9 +230,20 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: StorefrontFeaturePolicy.changed, queue: .main) { [weak self] _ in
             guard let self = self else { return }
             self.isUpperRightButtonsChanged = true
+            self.updateReaderColorOptions()
             self.forceUpdateUpperButtons()
         }
-        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in self?.syncReaderPlaybackControls() }
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didBecomeActiveNotification, queue: .main) { [weak self] _ in
+            guard let self, self.viewIfLoaded?.window != nil else { return }
+            self.audioColors.setActive(true)
+            self.syncReaderPlaybackControls()
+        }
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: UIApplication.didEnterBackgroundNotification, queue: .main) { [weak self] _ in
+            self?.audioColors.setActive(false)
+        }
+        NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: VoicevoxCacheAvailabilityChanges.notification, queue: .main) { [weak self] _ in
+            self?.audioColors.refreshCacheAvailability()
+        }
 
         NovelSpeakerNotificationTool.addObserver(selfObject: ObjectIdentifier(self), name: VoicevoxCacheGenerator.progressDidChangeNotification, queue: .main) { [weak self] _ in
             guard let self = self else { return }
@@ -729,13 +747,23 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     }
 
     func loadStoryWithoutStorySpeakerWith(story:Story, overrideLocation:Int? = nil, scrollRatio: Double? = nil) {
-        NiftyUtility.DispatchSyncMainQueue { self.clearSearchView() }
+        NiftyUtility.DispatchSyncMainQueue {
+            self.clearSearchView()
+            self.audioColors.setDocument(nil, story: nil)
+        }
         guard let webView = self.textWebView else { return }
         RealmUtil.RealmBlock { realm in
             guard let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: story.novelID) else { return }
             let displaySetting = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultDisplaySettingWith(realm: realm)
             let readLocation = story.readLocation(realm: realm)
-            self.currentViewTypeCache = displaySetting?.viewType
+            if self.currentViewTypeCache != displaySetting?.viewType {
+                self.currentViewTypeCache = displaySetting?.viewType
+                DispatchQueue.main.async {
+                    self.isUpperRightButtonsChanged = true
+                    self.currentBottomButtonSignature = nil
+                    self.assignBottomButtons()
+                }
+            }
             let novelTitle = novel.title
             DispatchQueue.main.async {
                 self.title = novelTitle
@@ -786,6 +814,8 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
             let lineSpacingDisplayValue = displaySetting?.lineSpacingDisplayValue
             DispatchQueue.main.async {
                 self.webSpeechTool.applyFromNovelSpeakerString(webView: webView, content: story.content, foregroundColor: fg, backgroundColor: bg, font: font, viewType: viewType, lineSpacingDisplayValue: lineSpacingDisplayValue, baseURL: nil) {
+                    self.updateReaderColorOptions()
+                    self.audioColors.setDocument(self.webSpeechTool.audioColorDocument, story: story)
                     self.webSpeechTool.highlightSpeechLocation(location: readLocation, length: 1) {
                         if let overrideLocation = overrideLocation, overrideLocation > 0 {
                             self.webSpeechTool.scrollToIndex(location: overrideLocation, length: 1, scrollRatio: scrollRatio ?? 0.5)
@@ -1296,6 +1326,14 @@ body.NovelSpeakerBody {
                     accessibilityLabel: NSLocalizedString("SpeechViewButtonType_AddPageToOtherNovel", comment: "他の小説にこのページを追加する")
                 )
                 barButtonArray.append(button)
+            case .audioCacheColors:
+                guard offersAudioColors else { continue }
+                let button = createBarButtonItem(image: nil, action: #selector(toggleAudioColors),
+                    accessibilityLabel: NSLocalizedString("ReaderAudioColors_Toggle", comment: ""))
+                button.accessibilityIdentifier = isForBottomBar ? "ReaderAudioColorsBottomToggle" : "ReaderAudioColorsToggle"
+                button.accessibilityHint = NSLocalizedString("ReaderAudioColors_Legend", comment: "")
+                updateAudioColorButton(button)
+                barButtonArray.append(button)
             case .manualDialogue:
                 let button = createBarButtonItem(
                     image: NovelSpeakerUtility.speechViewButtonImage(.manualDialogue),
@@ -1763,6 +1801,50 @@ body.NovelSpeakerBody {
     }
 
     
+    private func updateReaderColorOptions() {
+        audioColors.setOptions(audio: offersAudioColors && ReaderAudioColorPreference.enabled,
+            replacements: WebSpeechViewTool.supportsAudioColors(currentViewTypeCache) && NovelSpeakerUtility.IsDisplaySpeechModChange())
+    }
+
+    @objc private func toggleAudioColors() {
+        guard offersAudioColors else { return }
+        ReaderAudioColorPreference.enabled.toggle()
+        updateReaderColorOptions()
+        syncAudioColorControls()
+    }
+
+    private func updateAudioColorButton(_ button: UIButton) {
+        let enabled = ReaderAudioColorPreference.enabled
+        button.setImage(UIImage(systemName: enabled ? "paintpalette.fill" : "paintpalette"), for: .normal)
+        button.accessibilityValue = NSLocalizedString(enabled ? "ReaderAudioColors_On" : "ReaderAudioColors_Off", comment: "")
+        button.accessibilityTraits = enabled ? [.button, .selected] : [.button]
+    }
+
+    private func syncAudioColorControls() {
+        let enabled = ReaderAudioColorPreference.enabled
+        func visit(_ view: UIView) {
+            if let button = view as? UIButton {
+                switch button.accessibilityIdentifier {
+                case "ReaderAudioColorsToggle", "ReaderAudioColorsBottomToggle": updateAudioColorButton(button)
+                default: break
+                }
+                if let menu = button.menu, menu.children.contains(where: { ($0 as? UIAction)?.identifier.rawValue == "reader.audioColors" }) {
+                    button.menu = menu.replacingChildren(menu.children.map { entry in
+                        guard let action = entry as? UIAction, action.identifier.rawValue == "reader.audioColors" else { return entry }
+                        return UIAction(title: action.title, image: UIImage(systemName: enabled ? "paintpalette.fill" : "paintpalette"),
+                                        identifier: action.identifier, state: enabled ? .on : .off) { [weak self] _ in self?.toggleAudioColors() }
+                    })
+                }
+            }
+            for child in view.subviews { visit(child) }
+        }
+        if let bar = NovelSpeakerUtility.UpperButtonBarLayout.rightBarCustomView(for: navigationItem) { visit(bar) }
+        if let bottomButtonBar {
+            for button in bottomButtonBar.buttonsForStateUpdates { visit(button) }
+            visit(bottomButtonBar)
+        }
+    }
+
     //MARK: StorySpeakerDeletgate handler
 
     func syncPreGeneratedAudioControls(generatingNovelID: String?) {
@@ -1827,6 +1909,7 @@ body.NovelSpeakerBody {
         self.bottomSkipBackwardButton?.isEnabled = playing
         self.bottomSkipForwardButton?.isEnabled = playing
         self.bottomButtonBar?.refreshStateMenus()
+        self.syncAudioColorControls()
         if playing { self.removeCustomUIMenu() } else { self.setCustomUIMenu() }
     }
     func storySpeakerStartSpeechEvent(storyID:String) { syncReaderPlaybackControls() }

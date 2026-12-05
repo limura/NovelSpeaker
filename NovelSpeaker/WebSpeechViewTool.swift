@@ -104,6 +104,22 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     private(set) var isPageSearchReady = false
     private var contentNavigation: WKNavigation?
     var pageSearchDocumentWillChange: (() -> Void)?
+    private(set) var audioColorDocument: UUID?
+
+    static func supportsAudioColors(_ type: RealmDisplaySetting.ViewType?) -> Bool {
+        guard #available(iOS 17.2, macCatalyst 17.2, *) else { return false }
+        return type == .webViewHorizontal || type == .webViewVertical || type == .webViewVertical2Column
+    }
+
+    func paintAudioColors(document: UUID, marks: [WebReaderAudioColors.Mark], completion: ((Bool) -> Void)? = nil) {
+        guard audioColorDocument == document, isPageSearchReady, let web = wkWebView,
+              let data = try? JSONEncoder().encode(marks), let json = String(data: data, encoding: .utf8) else {
+            completion?(false); return
+        }
+        web.evaluateJavaScript("ApplyNovelSpeakerAudioColors('\(document.uuidString)', \(json))") { value, _ in
+            completion?(value as? Bool == true)
+        }
+    }
     struct PageSearchResult {
         let count: Int
         let position: Int
@@ -159,7 +175,8 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         }
     }
     
-    public func applyFromHtmlString(webView:CustomWKWebView, html:String, baseURL: URL?, siteInfoArray:[StorySiteInfo] = [], completionHandler:(() -> Void)?){
+    public func applyFromHtmlString(webView:CustomWKWebView, html:String, baseURL: URL?, siteInfoArray:[StorySiteInfo] = [], audioColorDocument: UUID? = nil, completionHandler:(() -> Void)?){
+        self.audioColorDocument = audioColorDocument
         pageSearchDocumentGeneration &+= 1; isPageSearchReady = false
         removeDelegate()
         loadCompletionHandler = completionHandler
@@ -172,8 +189,10 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     }
     
     public func applyFromNovelSpeakerString(webView:CustomWKWebView, content: String, foregroundColor: UIColor, backgroundColor: UIColor, font:UIFont?, viewType:RealmDisplaySetting.ViewType?, lineSpacingDisplayValue: CGFloat?, baseURL: URL?, siteInfoArray:[StorySiteInfo] = [], completionHandler:(() -> Void)?){
-        let html = createContentHTML(content: content, foregroundColor: foregroundColor, backgroundColor: backgroundColor, font: font, viewType: viewType, lineSpacingDisplayValue: lineSpacingDisplayValue)
-        applyFromHtmlString(webView: webView, html: html, baseURL: baseURL, completionHandler: completionHandler)
+        let document = Self.supportsAudioColors(viewType) ? UUID() : nil
+        let html = createContentHTML(content: content, foregroundColor: foregroundColor, backgroundColor: backgroundColor,
+                                     font: font, viewType: viewType, lineSpacingDisplayValue: lineSpacingDisplayValue, audioColorDocument: document)
+        applyFromHtmlString(webView: webView, html: html, baseURL: baseURL, audioColorDocument: document, completionHandler: completionHandler)
     }
     
     public func loadUrl(webView:CustomWKWebView, request:URLRequest, siteInfoArray:[StorySiteInfo] = [], completionHandler:(() -> Void)?){
@@ -182,6 +201,7 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         loadCompletionHandler = completionHandler
         self.wkWebView = webView
         self.siteInfoArray = siteInfoArray
+        audioColorDocument = nil
         self.allowUrl = request.url
         webView.navigationDelegate = self
         contentNavigation = webView.load(request)
@@ -207,6 +227,7 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         guard webView === wkWebView, navigation !== contentNavigation else { return }
         contentNavigation = navigation
+        audioColorDocument = nil
         pageSearchDocumentGeneration &+= 1; isPageSearchReady = false
         pageSearchDocumentWillChange?()
     }
@@ -424,7 +445,48 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         return text.replacingOccurrences(of: "\\|([^|(]+?)[(]([^)]+?)[)]", with: "<ruby> $1<rt> $2 </rt></ruby>", options: .regularExpression, range: text.range(of: text)).replacingOccurrences(of: "\r\n", with: "  <br>").replacingOccurrences(of: "\n", with: " <br>")
     }
     
-    func createContentHTML(content:String, foregroundColor:UIColor, backgroundColor:UIColor, font:UIFont?, viewType:RealmDisplaySetting.ViewType?, lineSpacingDisplayValue: CGFloat?) -> String {
+    // Source offsets are UTF-16, like the speech classifier. Invisible ruby syntax and
+    // line breaks are not mapped; synthetic padding keeps the existing WebView spacing.
+    static func mappedReaderHTML(_ content: String) -> String {
+        let source = content as NSString
+        let ruby = try! NSRegularExpression(pattern: #"\|([^|(]+?)[(]([^)]+?)[)]"#)
+        let newlines = try! NSRegularExpression(pattern: #"\r?\n|\r"#)
+        var html = ""
+        func appendText(_ range: NSRange, prefix: String = "", suffix: String = "") {
+            var cursor = range.location
+            var leading = prefix
+            func run(until end: Int, tail: String) {
+                let length = end - cursor
+                if length == 0 { html += leading + tail; return }
+                let value = source.substring(with: NSRange(location: cursor, length: length))
+                    .replacingOccurrences(of: "&", with: "&amp;")
+                    .replacingOccurrences(of: "<", with: "&lt;")
+                    .replacingOccurrences(of: ">", with: "&gt;")
+                html += "<span data-ns-source='\(cursor):\(length):\(leading.utf16.count)'>\(leading)\(value)\(tail)</span>"
+            }
+            for match in newlines.matches(in: content, range: range) {
+                run(until: match.range.location, tail: match.range.length == 2 ? "  " : " ")
+                html += "<br>"
+                cursor = NSMaxRange(match.range)
+                leading = ""
+            }
+            run(until: NSMaxRange(range), tail: suffix)
+        }
+        var offset = 0
+        for match in ruby.matches(in: content, range: NSRange(location: 0, length: source.length)) {
+            appendText(NSRange(location: offset, length: match.range.location - offset))
+            html += "<ruby>"
+            appendText(match.range(at: 1), prefix: " ")
+            html += "<rt>"
+            appendText(match.range(at: 2), prefix: " ", suffix: " ")
+            html += "</rt></ruby>"
+            offset = NSMaxRange(match.range)
+        }
+        appendText(NSRange(location: offset, length: source.length - offset))
+        return html
+    }
+
+    func createContentHTML(content:String, foregroundColor:UIColor, backgroundColor:UIColor, font:UIFont?, viewType:RealmDisplaySetting.ViewType?, lineSpacingDisplayValue: CGFloat?, audioColorDocument: UUID? = nil) -> String {
         var fontSetting:String = "font: -apple-system-title1;"
         var fontSize:String = "18px"
         let letterSpacing:String = "0.03em"
@@ -491,7 +553,8 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         // from the Range rectangles used by selection, search and the speech marker.
         let kanaFeatures = viewType == .webViewVertical || viewType == .webViewVertical2Column
             ? "" : "font-feature-settings: 'pkna';"
-        let htmledText = convertNovelSepakerStringToHTML(text: content)
+        let htmledText = audioColorDocument == nil ? convertNovelSepakerStringToHTML(text: content) : Self.mappedReaderHTML(content)
+        let audioColorAttribute = audioColorDocument.map { " data-ns-audio-document='\($0.uuidString)'" } ?? ""
         /* goole font を読み込む場合はこうするよのメモ
          <html>
          <head>
@@ -537,7 +600,7 @@ body.NovelSpeakerBody {
 </style>
 \(isReaderFullscreen ? "<style id='\(Self.readerFullscreenStyleID)'>\(Self.readerFullscreenCSS)</style>" : "")
 </head>
-<html><body class="NovelSpeakerBody">
+<html><body class="NovelSpeakerBody"\(audioColorAttribute)>
 """
         + htmledText
         + """

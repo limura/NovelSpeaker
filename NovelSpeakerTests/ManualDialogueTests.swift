@@ -1974,6 +1974,137 @@ extension ManualDialogueTests {
         try await waitForTrace(["highlight:2", "scroll:2", "highlight:4", "highlight:4", "scroll:4"])
     }
 
+    @MainActor func testWebReaderAudioColorsTrackSourceRangesWithoutMovingSelection() async throws {
+        guard #available(iOS 17.2, *) else { throw XCTSkip("WebKit Custom Highlight unavailable") }
+        let text = "冒頭|花婿(はなむこ)と😀\r\n次の行＆<台詞>\n最後\n" + String(repeating: "スクロール位置の検証です。\n", count: 140)
+        let source = text as NSString
+        func segment(_ phrase: String, key: String?) -> ReaderAudioColorSegment {
+            ReaderAudioColorSegment(range: source.range(of: phrase), speech: "", engine: key == nil ? "SYSTEM" : "VOICEVOX",
+                                    voice: "", speakerKey: key ?? "system", key: key)
+        }
+        let segments = [segment("|花婿(はなむこ)と😀\r\n次", key: "cached"), segment("の行＆<台詞>", key: nil)]
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let cache = VoicevoxDiskCacheStore(rootDirectory: directory)
+        for mode in [RealmDisplaySetting.ViewType.webViewHorizontal, .webViewVertical, .webViewVertical2Column] {
+            let (web, tool, window) = await searchFixture("<html><body>initial</body></html>")
+            defer { window.isHidden = true }
+            let ready = expectation(description: "color document \(mode)")
+            tool.applyFromNovelSpeakerString(webView: web, content: text, foregroundColor: .black, backgroundColor: .white,
+                font: .systemFont(ofSize: 20), viewType: mode, lineSpacingDisplayValue: 4, baseURL: nil) { ready.fulfill() }
+            await fulfillment(of: [ready], timeout: 15)
+            let document = try XCTUnwrap(tool.audioColorDocument)
+            let stateScript = """
+                JSON.stringify([document.body.innerHTML, GenerateWholeText(elementArray, 0),
+                                getSelection().toString(), scrollX, scrollY])
+                """
+            let selectionScript = """
+                (() => {
+                  const node = document.querySelector('[data-ns-source]').firstChild;
+                  const range = document.createRange();
+                  range.setStart(node, 0); range.setEnd(node, 2);
+                  getSelection().removeAllRanges(); getSelection().addRange(range);
+                  return getSelection().toString();
+                })()
+                """
+            let selection = try await web.evaluateJavaScript(selectionScript) as? String
+            XCTAssertEqual(selection, "冒頭")
+            _ = try await web.evaluateJavaScript("window.scrollTo({left: -120, top: 120, behavior: 'instant'}); 'OK'")
+            let scrolled = try await web.evaluateJavaScript("Math.abs(scrollX) + Math.abs(scrollY)") as? Double ?? 0
+            XCTAssertGreaterThan(scrolled, 0, "長い本文で元のスクロール位置を保つことも検証する")
+            let stateBefore = try await web.evaluateJavaScript(stateScript) as? String
+            func paint(documentID: UUID = document) async -> Bool {
+                let readyKeys = cache.availableKeys(novelID: "fixture-colors", chapterNumber: 1, among: ["cached"])
+                return
+                await withCheckedContinuation { continuation in
+                    let marks = WebReaderAudioColors.makeMarks(segments: segments, ready: readyKeys)
+                    tool.paintAudioColors(document: documentID, marks: marks) { continuation.resume(returning: $0) }
+                }
+            }
+            func highlighted() async throws -> [String] {
+                let evaluation = try await web.evaluateJavaScript("""
+                    Array.from(CSS.highlights.values(), group => Array.from(group, range => range.toString()).join('|'))
+                    """)
+                return try XCTUnwrap(evaluation as? [String])
+            }
+            let uncachedPaint = await paint()
+            XCTAssertTrue(uncachedPaint)
+            let uncached = try await highlighted()
+            XCTAssertEqual(uncached, ["の行＆<台詞>"])
+            try cache.store(novelID: "fixture-colors", chapterNumber: 1, key: "cached", data: Data([1]), durationSeconds: 1)
+            let generatedPaint = await paint()
+            XCTAssertTrue(generatedPaint)
+            let generated = try await highlighted()
+            XCTAssertEqual(generated, ["花婿|はなむこ|と😀|次", "の行＆<台詞>"])
+            let stale = await paint(documentID: UUID())
+            XCTAssertFalse(stale)
+            let stillGenerated = try await highlighted()
+            XCTAssertEqual(stillGenerated, generated)
+            cache.remove(novelID: "fixture-colors", chapterNumber: 1)
+            let removalPaint = await paint()
+            XCTAssertTrue(removalPaint)
+            let removed = try await highlighted()
+            XCTAssertEqual(removed, uncached)
+            let stateAfter = try await web.evaluateJavaScript(stateScript) as? String
+            XCTAssertEqual(stateAfter, stateBefore, "キャッシュ状態だけの変更で本文、読み上げ範囲、選択、位置を変えない")
+        }
+    }
+
+    @MainActor func testWebReaderReplacementForegroundDoesNotChangeAudioBackgroundOrDOM() async throws {
+        guard #available(iOS 17.2, *) else { throw XCTSkip("WebKit Custom Highlight unavailable") }
+        func speech(_ displayed: String, _ spoken: String) -> CombinedSpeechBlock {
+            CombinedSpeechBlock(block: SpeechBlockInfo(speechText: spoken, displayText: displayed,
+                voiceIdentifier: nil, locale: "ja-JP", pitch: 1, rate: 1, volume: 1,
+                delay: 0, isMod: displayed != spoken, type: "SYSTEM"))
+        }
+        let text = "😀\n小鳥遊さん"
+        let unchanged = speech("😀\n", "😀\n")
+        let changed = speech("小鳥遊", "たかなし")
+        changed.speechBlockArray.append(contentsOf: speech("さん", "さん").speechBlockArray)
+        let red = WebReaderAudioColors.makeReplacementMarks(blocks: [unchanged, changed], text: text, color: "rgba(255,0,0,1)")
+        XCTAssertEqual(red.map(\.start), [3])
+        XCTAssertEqual(red.map(\.length), [3])
+        XCTAssertTrue(red.first?.foreground == true)
+        XCTAssertTrue(WebReaderAudioColors.makeReplacementMarks(blocks: [changed], text: text, color: "rgba(255,0,0,1)").isEmpty)
+
+        let (web, tool, window) = await searchFixture("<html><body>initial</body></html>")
+        defer { window.isHidden = true }
+        let ready = expectation(description: "generated reader ready")
+        tool.applyFromNovelSpeakerString(webView: web, content: text, foregroundColor: .black, backgroundColor: .white,
+            font: .systemFont(ofSize: 20), viewType: .webViewVertical, lineSpacingDisplayValue: 4, baseURL: nil) { ready.fulfill() }
+        await fulfillment(of: [ready], timeout: 15)
+        let document = try XCTUnwrap(tool.audioColorDocument)
+        let bodyBefore = try await web.evaluateJavaScript("document.body.innerHTML") as? String
+        let background = WebReaderAudioColors.Mark(start: 0, length: text.utf16.count, color: "rgba(128,128,128,.22)")
+        func paint(_ marks: [WebReaderAudioColors.Mark]) async -> Bool {
+            await withCheckedContinuation { continuation in
+                tool.paintAudioColors(document: document, marks: marks) { continuation.resume(returning: $0) }
+            }
+        }
+        let applied = await paint([background] + red)
+        XCTAssertTrue(applied)
+        let ranges = try await web.evaluateJavaScript("Array.from(CSS.highlights.values(), h => Array.from(h, r => r.toString()).join('|'))") as? [String]
+        XCTAssertEqual(ranges, ["😀|小鳥遊さん", "小鳥遊"])
+        let rules = try await web.evaluateJavaScript("document.getElementById('ns-audio-colors').textContent") as? String
+        XCTAssertTrue(rules?.contains("background-color:rgba(128,128,128,.22)") == true)
+        XCTAssertTrue(rules?.contains("{ color:rgba(255,0,0,1); }") == true)
+        let clearedOnlyForeground = await paint([background])
+        XCTAssertTrue(clearedOnlyForeground)
+        let remaining = try await web.evaluateJavaScript("Array.from(CSS.highlights.values(), h => Array.from(h, r => r.toString()).join('|'))") as? [String]
+        XCTAssertEqual(remaining, ["😀|小鳥遊さん"])
+        let bodyAfter = try await web.evaluateJavaScript("document.body.innerHTML") as? String
+        XCTAssertEqual(bodyAfter, bodyBefore)
+    }
+
+    @MainActor func testOriginalWebReaderDoesNotPrepareAudioColorMapping() async throws {
+        let (web, tool, window) = await searchFixture("<html><body>original</body></html>")
+        defer { window.isHidden = true }
+        XCTAssertFalse(WebSpeechViewTool.supportsAudioColors(.webViewOriginal))
+        XCTAssertNil(tool.audioColorDocument)
+        let spans = try await web.evaluateJavaScript("document.querySelectorAll('[data-ns-source]').length") as? Int
+        XCTAssertEqual(spans, 0)
+    }
+
     @MainActor func testPageSearchBottomRefreshRetainsMountedButtonsAndUpdatesOnlyChangedMenu() throws {
         let host = UIView(frame: CGRect(x: 0, y: 0, width: 375, height: 300))
         let bar = SpeechViewBottomButtonBar()

@@ -28,6 +28,11 @@ struct ReaderAudioColorSegment {
         let hash = speakerKey.utf8.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }
         return UIColor(hue: CGFloat(hash % 360) / 360, saturation: 0.65, brightness: 0.95, alpha: 0.20)
     }
+    func availableFill(ready: Set<String>) -> UIColor? {
+        guard isSystem || key.map({ ready.contains($0) }) == true else { return nil }
+        return Self.fillColor(speakerKey: speakerKey, system: isSystem)
+    }
+
     private static func preparedSignature(voice: String) -> String? {
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
         return IrodoriVoiceAssetStore.shared.signatureIfPrepared(voiceIdentifier: voice)
@@ -134,9 +139,7 @@ final class ReaderAudioColorOverlay {
                 self.segments = resolved; self.snapshotCount += 1
                 var colors: [Int: UIColor] = [:]
                 for (index, segment) in resolved.enumerated() {
-                    if segment.isSystem || segment.key.map({ ready.contains($0) }) == true {
-                        colors[index] = ReaderAudioColorSegment.fillColor(speakerKey: segment.speakerKey, system: segment.isSystem)
-                    }
+                    colors[index] = segment.availableFill(ready: ready)
                 }
                 self.patch(colors)
             }
@@ -231,6 +234,147 @@ extension SpeechViewController {
     }
 }
 
+
+/// The Web reader shares the native reader's speech segmentation, cache keys and palette.
+@MainActor
+final class WebReaderAudioColors {
+    struct Mark: Encodable, Equatable {
+        let start: Int
+        let length: Int
+        let color: String
+        var foreground = false
+    }
+
+    private let tool: WebSpeechViewTool
+    private let availability: ReaderAudioColorOverlay.Availability
+    private var enabled = false
+    private var showReplacements = false
+    private var replacementMarks: [Mark] = []
+    private var active = false
+    private var input: (document: UUID, story: Story)?
+    private var segments: [ReaderAudioColorSegment]?
+    private var marks: [Mark] = []
+    private var serial = 0
+    private var task: Task<Void, Never>?
+
+    init(tool: WebSpeechViewTool, availability: @escaping ReaderAudioColorOverlay.Availability = {
+        VoicevoxCore.shared.availableAudioKeys($0, novelID: $1, chapterNumber: $2)
+    }) {
+        self.tool = tool
+        self.availability = availability
+    }
+
+    deinit { task?.cancel() }
+
+    static func makeMarks(segments: [ReaderAudioColorSegment], ready: Set<String>) -> [Mark] {
+        segments.compactMap { segment in
+            guard segment.range.length > 0, let color = segment.availableFill(ready: ready)?.cssColor else { return nil }
+            return Mark(start: segment.range.location, length: segment.range.length, color: color)
+        }
+    }
+
+    // Match the native Debug display: only changed fragments of changed speech blocks.
+    nonisolated static func makeReplacementMarks(blocks: [CombinedSpeechBlock], text: String, color: String) -> [Mark] {
+        guard blocks.map(\.displayText).joined() == text else { return [] }
+        var offset = 0
+        var result: [Mark] = []
+        for block in blocks {
+            let changed = block.displayText != block.speechText
+            for fragment in block.speechBlockArray {
+                let length = fragment.displayText.utf16.count
+                if changed && fragment.speechText != nil && length > 0 {
+                    result.append(Mark(start: offset, length: length, color: color, foreground: true))
+                }
+                offset += length
+            }
+        }
+        return result
+    }
+
+    func setDocument(_ document: UUID?, story: Story?) {
+        stop()
+        input = nil
+        segments = nil
+        replacementMarks = []
+        marks = []
+        if let document, let story {
+            input = (document, story)
+            refresh()
+        }
+    }
+
+    func setActive(_ value: Bool) {
+        guard active != value else { return }
+        active = value
+        if value { refresh() } else { stop() }
+    }
+
+    func setOptions(audio: Bool, replacements: Bool) {
+        guard enabled != audio || showReplacements != replacements else { return }
+        enabled = audio
+        showReplacements = replacements
+        stop()
+        // Turning off one layer leaves the other painted while recomputing.
+        if let input {
+            let retained = marks.filter { $0.foreground ? replacements : audio }
+            if retained != marks {
+                marks = retained
+                tool.paintAudioColors(document: input.document, marks: retained)
+            }
+        }
+        refresh()
+    }
+
+    func refreshCacheAvailability() {
+        if enabled { refresh() }
+    }
+
+    private func stop() {
+        serial &+= 1
+        task?.cancel()
+    }
+
+    func refresh() {
+        guard enabled || showReplacements, active, let input, input.document == tool.audioColorDocument else { return }
+        stop()
+        let expected = serial
+        let previous = segments
+        let existingReplacementMarks = replacementMarks
+        let red = UIColor.systemRed.cssColor
+        let checkCache = enabled
+        let includeReplacements = showReplacements
+        let query = availability
+        let targets = StorySpeaker.shared.withMoreSplitTargets
+        let minimum = StorySpeaker.shared.moreSplitMinimumLetterCount
+        task = Task.detached(priority: .utility) { [weak self] in
+            let story = input.story
+            let source: [ReaderAudioColorSegment]
+            let replacements: [Mark]
+            if let previous { source = previous; replacements = existingReplacementMarks }
+            else {
+                let settings = StoryTextClassifier.GatherStorySpeechSettings(novelID: story.novelID)
+                let blocks = StoryTextClassifier.CategorizeStoryText(story: story, settings: settings,
+                    withMoreSplitTargets: targets, moreSplitMinimumLetterCount: minimum)
+                source = ReaderAudioColorSegment.make(blocks: blocks, text: story.content) ?? []
+                replacements = red.map { Self.makeReplacementMarks(blocks: blocks, text: story.content, color: $0) } ?? []
+            }
+            guard !Task.isCancelled else { return }
+            let resolved = checkCache ? ReaderAudioColorSegment.resolvingPreparedKeys(source) : source
+            let ready = checkCache ? query(Set(resolved.compactMap(\.key)), story.novelID, story.chapterNumber) : []
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self, self.serial == expected, self.tool.audioColorDocument == input.document else { return }
+                self.segments = resolved
+                self.replacementMarks = replacements
+                let background = checkCache ? Self.makeMarks(segments: resolved, ready: ready) : []
+                let next = includeReplacements ? (background + replacements).sorted { $0.start < $1.start } : background
+                guard next != self.marks else { return }
+                self.marks = next
+                self.tool.paintAudioColors(document: input.document, marks: next)
+            }
+        }
+    }
+}
 
 enum ReaderAudioColorPreference {
     static let key = "NovelSpeaker.readerAudioColorsEnabled"
