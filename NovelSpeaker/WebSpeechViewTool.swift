@@ -363,14 +363,15 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
     func highlightSpeechLocation(location:Int, length:Int, completionHandler:(()->Void)? = nil) {
         evaluateJsToString(jsString: "HighlightFromIndex(\(location), \(length)); \"OK\";", completionHandler: { _ in completionHandler?() })
     }
-    func scrollToIndex(location:Int, length:Int, scrollRatio:Double, completionHandler:(()->Void)? = nil){
-        evaluateJsToString(jsString: "ScrollToIndex(\(location), \(scrollRatio)); \"OK\";", completionHandler: { _ in completionHandler?() })
+    func scrollToIndex(location:Int, length:Int, scrollRatio:Double, followingSpeech: Bool = false, completionHandler:(()->Void)? = nil){
+        evaluateJsToString(jsString: "ScrollToIndex(\(location), \(scrollRatio), \(followingSpeech)); \"OK\";", completionHandler: { _ in completionHandler?() })
     }
     struct VisibleReaderAnchor {
         let index: Int
         let xRatio: Double
         let yRatio: Double
         let vertical: Bool
+        let snapsBySection: Bool
     }
 
     func getReaderVisibleAnchor(completionHandler: @escaping (VisibleReaderAnchor?) -> Void) {
@@ -378,11 +379,15 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
             guard let result, let index = result["index"], let x = result["xRatio"], let y = result["yRatio"], let vertical = result["vertical"] else {
                 completionHandler(nil); return
             }
-            completionHandler(VisibleReaderAnchor(index: Int(index), xRatio: x, yRatio: y, vertical: vertical != 0))
+            completionHandler(VisibleReaderAnchor(index: Int(index), xRatio: x, yRatio: y, vertical: vertical != 0, snapsBySection: result["sectionSnap"] == 1))
         }
     }
 
     func restoreReaderVisibleAnchor(_ anchor: VisibleReaderAnchor, completionHandler: (() -> Void)? = nil) {
+        if anchor.snapsBySection {
+            scrollToIndex(location: anchor.index, length: 1, scrollRatio: 0, completionHandler: completionHandler)
+            return
+        }
         // DOMの再配置後の矩形差分をnative scrollViewへ適用する。CSS smooth scrollや
         // 保存済み発話位置を変更せず、縦書きは横方向、横書きは縦方向だけを調整する。
         evaluateJsToStringDoubleDictionary(jsString: "GetReaderAnchorRect(\(anchor.index));") { [weak self] result in
@@ -493,6 +498,7 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
         var lineHeight:String = "1.5em"
         var verticalModeCSS:String = ""
         var columnExCSS = ""
+        let sectionSnap = viewType == .webViewVertical2Column
         var minWidthHeightCSS = ""
         let foregroundColorCSS:String
         if let fgColor = foregroundColor.cssColor {
@@ -525,13 +531,15 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
                 verticalModeCSS = "writing-mode: vertical-rl; text-combine-upright: digit 2;"
             }else if viewType == .webViewVertical2Column {
                 verticalModeCSS = "writing-mode: vertical-rl; text-combine-upright: digit 2;"
-                // 上下2段で表示します。
-                // んだけどこれ、読み上げ時の読み上げ位置表示でのスクロールと壊滅的に合わないです(´・ω・`)
                 columnExCSS = """
-                    column-count: 2; /* 2段にする。又は、columns: 14em; とかで14文字で段組みする、みたいなのもできるぽい。*/
-                    column-rule: solid 1px #888888; /* 間に線を引く */
-                    column-gap: 2.5rem; /* 線から文字を離す */
-                    width: 100vw; /* 横を横幅に合わせる */
+                    column-count: 2;
+                    column-fill: auto;
+                    column-rule: solid 1px #888888;
+                    column-gap: 2.5rem;
+                    width: 100vw;
+                    height: 100vh;
+                    height: 100dvh;
+                    margin: 0;
                     """
             }
             switch viewType {
@@ -569,7 +577,19 @@ class WebSpeechViewTool: NSObject, WKNavigationDelegate {
            \(verticalModeCSS)
          }
          */
+        let sectionSnapCSS = sectionSnap ? """
+html { overflow-x: hidden; }
+html.NovelSpeakerSectionSnapReady { scroll-snap-type: y mandatory; }
+.novelSpeakerSnapPoint {
+  position: absolute; right: 0; width: 1px; height: 1px;
+  pointer-events: none; scroll-snap-align: start; scroll-snap-stop: always;
+}
+@media (orientation: landscape) {
+  body.NovelSpeakerBody { column-count: 1; column-gap: 0; column-rule: none; }
+}
+""" : ""
         let html = """
+\(sectionSnap ? "<!doctype html>" : "")
 <html>
 <head>
 <meta name='viewport' content='width=device-width, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0, user-scalable=no'>
@@ -594,13 +614,14 @@ body.NovelSpeakerBody {
   \(columnExCSS);
   \(minWidthHeightCSS);
 }
+\(sectionSnapCSS)
 * {
   scroll-behavior: smooth;
 }
 </style>
 \(isReaderFullscreen ? "<style id='\(Self.readerFullscreenStyleID)'>\(Self.readerFullscreenCSS)</style>" : "")
 </head>
-<html><body class="NovelSpeakerBody"\(audioColorAttribute)>
+<body class="NovelSpeakerBody"\(audioColorAttribute)\(sectionSnap ? " data-ns-section-snap" : "")>
 """
         + htmledText
         + """

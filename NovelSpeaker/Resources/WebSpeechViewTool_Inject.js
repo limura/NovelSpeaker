@@ -48,13 +48,18 @@ function ScrollToElement(element, index, margin) {
 }
 
 // margin はWebViewの幅や高さに対する比率(0.3とか)を指定する
-function ScrollToIndex(index, margin){
+function ScrollToIndex(index, margin, preferLeadingSection = false){
   // index がコンテンツの最大文字数以上になってると undefined を返すのが通常の動作なのだけれど、
   // 内部データ的に index が最大文字数と同じ値かそれ以上になる事があるぽい？ので
   // 怪しく 最大文字数 - 1 にまるめてしまいます(´・ω・`)
-  let textLength = GenerateWholeText(elementArray, 0).length;
+  let textLength = novelSpeakerSectionTextLength ?? GenerateWholeText(elementArray, 0).length;
   if(textLength && index >= textLength) {
     index = textLength - 1;
+  }
+  if (NovelSpeakerSectionSnap.enabled) {
+    const rect = ReaderCharacterRect(index);
+    if (rect) NovelSpeakerSectionSnap.reveal(rect, preferLeadingSection);
+    return;
   }
   let elementData = SearchElementFromIndex(elementArray, index);
   if(elementData){
@@ -357,7 +362,7 @@ function HighlightFromIndex(index, length){
     // index がコンテンツの最大文字数以上になってると undefined を返すのが通常の動作なのだけれど、
     // 内部データ的に index が最大文字数と同じ値かそれ以上になる事があるぽい？ので
     // 怪しく 最大文字数 - 1 にまるめてしまいます(´・ω・`)
-    let textLength = GenerateWholeText(elementArray, 0).length;
+    let textLength = novelSpeakerSectionTextLength ?? GenerateWholeText(elementArray, 0).length;
     if(textLength && index >= textLength) {
       index = textLength - 1;
     }
@@ -415,6 +420,8 @@ function GetCurrentDisplayLocation(xRatio, yRatio) {
 }
 
 var elementArray = CreateElementArray();
+const novelSpeakerSectionTextLength = document.body.hasAttribute('data-ns-section-snap')
+    ? elementArray.reduce((length, item) => length + item.text.length, 0) : undefined;
 "OK";
 
 // 生成本文の可視位置を保存する。保存済み発話位置/selectionとは別の一時アンカー。
@@ -433,7 +440,7 @@ function GetReaderVisibleAnchor() {
                     const range = document.createRange(); range.setStart(node, i); range.setEnd(node, i + 1);
                     const rect = range.getBoundingClientRect();
                     if (rect.width > 0 && rect.height > 0 && rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight) {
-                        return {index: index + i, xRatio: rect.left / innerWidth, yRatio: rect.top / innerHeight, vertical: vertical ? 1 : 0};
+                        return {index: index + i, xRatio: rect.left / innerWidth, yRatio: rect.top / innerHeight, vertical: vertical ? 1 : 0, sectionSnap: NovelSpeakerSectionSnap.enabled ? 1 : 0};
                     }
                 }
             }
@@ -443,13 +450,128 @@ function GetReaderVisibleAnchor() {
     return null;
 }
 
-function GetReaderAnchorRect(index) {
+function ReaderCharacterRect(index) {
     const data = SearchElementFromIndex(elementArray, index);
     if (!data || data.element.nodeType !== Node.TEXT_NODE || data.index >= data.text.length) return null;
     const range = document.createRange(); range.setStart(data.element, data.index); range.setEnd(data.element, data.index + 1);
-    const rect = range.getBoundingClientRect();
-    return {x: rect.left, y: rect.top};
+    return range.getBoundingClientRect();
 }
+
+function GetReaderAnchorRect(index) {
+    const rect = ReaderCharacterRect(index);
+    return rect ? {x: rect.left, y: rect.top} : null;
+}
+
+// Multicolumn fragments do not expose snap targets. Put inert targets at
+// their computed pitch, outside the body so search and speech never see them.
+const NovelSpeakerSectionSnap = (function () {
+    const enabled = document.body.hasAttribute('data-ns-section-snap');
+    if (!enabled) return { enabled };
+    const root = document.documentElement, scroller = document.scrollingElement;
+    const markers = document.createElement('div');
+    markers.setAttribute('aria-hidden', 'true');
+    markers.style.cssText = 'position:absolute;right:0;top:0;width:0;height:0;pointer-events:none;';
+    root.appendChild(markers);
+    let pitch = 0, visible = 2, last = 0, width = 0, height = 0;
+    let speechTarget = null, speechFrame = 0;
+    const snapClass = 'NovelSpeakerSectionSnapReady';
+    const speechScrollDuration = 280; // 目で追える長さにする(ms)。
+    const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+    function cancelSpeechScroll() {
+        if (speechTarget === null) return;
+        speechTarget = null;
+        cancelAnimationFrame(speechFrame);
+        root.classList.add(snapClass);
+    }
+    function settleSpeechScroll() {
+        if (speechTarget !== null) jump(Math.round(scrollY / pitch));
+    }
+    function refresh() {
+        if (innerHeight <= 1) return;
+        const css = getComputedStyle(document.body);
+        const count = Number(css.columnCount) || 2;
+        const step = (parseFloat(css.height) + (parseFloat(css.columnGap) || 0)) / count;
+        if (!Number.isFinite(step) || step <= 1) return;
+        if (width === innerWidth && height === innerHeight && step === pitch && count === visible) return;
+        width = innerWidth; height = innerHeight;
+        const previousY = scrollY, wasAnimating = speechTarget !== null;
+        cancelSpeechScroll();
+        pitch = step; visible = count;
+        root.classList.remove(snapClass);
+        markers.replaceChildren();
+        const overflow = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
+        last = Math.max(0, Math.ceil((overflow - 1) / pitch));
+        const nodes = document.createDocumentFragment();
+        for (let i = 0; i <= last; i++) {
+            const mark = document.createElement('i');
+            mark.className = 'novelSpeakerSnapPoint';
+            mark.style.top = (i * pitch) + 'px';
+            nodes.appendChild(mark);
+        }
+        if (last) {
+            // Reserve the rest of the last visible screen when its text is short.
+            const end = document.createElement('i');
+            end.style.cssText = 'position:absolute;right:0;width:1px;height:1px;top:' + (last * pitch + scroller.clientHeight - 1) + 'px;';
+            nodes.appendChild(end);
+        }
+        markers.appendChild(nodes);
+        root.classList.add(snapClass);
+        if (previousY > 0 || wasAnimating) jump(Math.round(previousY / pitch));
+    }
+    function jump(index, smooth = false) {
+        if (pitch <= 0) return;
+        const target = Math.max(0, Math.min(last, index)) * pitch;
+        const from = scrollY;
+        if (!smooth || reducedMotion.matches || Math.abs(target - from) < 1) {
+            cancelSpeechScroll();
+            window.scrollTo({left: 0, top: target, behavior: 'instant'});
+            return;
+        }
+        // WKWebView can snap straight to the destination with native smooth
+        // scrolling. Pause snapping only while drawing the speech transition.
+        if (speechTarget !== null) cancelAnimationFrame(speechFrame);
+        speechTarget = target;
+        root.classList.remove(snapClass);
+        const started = performance.now();
+        function paint(now) {
+            const progress = Math.max(0, Math.min(1, (now - started) / speechScrollDuration));
+            const eased = 1 - (1 - progress) ** 3;
+            window.scrollTo({left: 0, top: from + (target - from) * eased, behavior: 'instant'});
+            if (progress < 1) speechFrame = requestAnimationFrame(paint);
+            else cancelSpeechScroll();
+        }
+        speechFrame = requestAnimationFrame(paint);
+    }
+    function reveal(rect, preferLeadingSection = false) {
+        if (!rect || !rect.width || !rect.height) return;
+        const documentY = scrollY + rect.top + rect.height / 2;
+        if (width !== innerWidth || height !== innerHeight || pitch <= 0) refresh();
+        if (pitch <= 0) return;
+        const leading = Math.round(scrollY / pitch);
+        const section = Math.max(0, Math.floor(documentY / pitch));
+        if (preferLeadingSection) {
+            // Keep the following section available to read ahead. Do not add
+            // a blank section at the end just to put the last one at the top.
+            const target = Math.min(section, last);
+            // Compare to the destination while the viewport is in motion, not
+            // to an intermediate offset on every spoken-range callback.
+            const destination = speechTarget === null ? leading : Math.round(speechTarget / pitch);
+            if (target !== destination) jump(target, true);
+        } else {
+            if (section < leading) jump(section);
+            else if (section >= leading + visible) jump(section - visible + 1);
+            else settleSpeechScroll();
+        }
+    }
+    window.addEventListener('touchstart', cancelSpeechScroll, {passive: true});
+    window.addEventListener('wheel', cancelSpeechScroll, {passive: true});
+    window.addEventListener('resize', refresh);
+    // In WKWebView, the viewport event and reflow of the multicolumn body
+    // can arrive in different frames (notably while rotating).
+    if (window.ResizeObserver) new ResizeObserver(refresh).observe(document.body);
+    refresh();
+    return { enabled, reveal, settleSpeechScroll };
+}());
 
 // Page search owns DOM Ranges, never speech-text offsets. It leaves text nodes and selection intact.
 var NovelSpeakerPageSearch = (function () {
@@ -551,7 +673,8 @@ var NovelSpeakerPageSearch = (function () {
                     var dy = (scrollY || scroller.scrollHeight > view.height + 1) &&
                         (rect.bottom <= view.top || rect.top >= view.top + view.height) ? rect.top - view.top - view.height * .3 : 0;
                     current.mayCorrectScroll = false;
-                    if (dx || dy) { scrollImmediately(dx, dy, true); correcting = true; }
+                    if (NovelSpeakerSectionSnap.enabled) { NovelSpeakerSectionSnap.reveal(rect); correcting = true; }
+                    else if (dx || dy) { scrollImmediately(dx, dy, true); correcting = true; }
                 }
             }
             if (frame > 1 && !correcting) render();
@@ -603,6 +726,7 @@ var NovelSpeakerPageSearch = (function () {
     }
     function begin(session) {
         if (state) end(state.session);
+        NovelSpeakerSectionSnap.settleSpeechScroll?.();
         var selection = window.getSelection(), saved = [];
         if (selection) for (var i = 0; i < selection.rangeCount; i++) saved.push(selection.getRangeAt(i).cloneRange());
         var overlay = document.createElement('div'); overlay.setAttribute('data-novelspeaker-page-search', '');
@@ -657,7 +781,8 @@ var NovelSpeakerPageSearch = (function () {
             var dy = rect.top < view.top || rect.bottom > view.top + view.height ? rect.top - view.top - view.height * .3 : 0;
             if (dx || dy) {
                 state.overlay.replaceChildren();
-                scrollImmediately(dx, dy, true);
+                if (NovelSpeakerSectionSnap.enabled) NovelSpeakerSectionSnap.reveal(rect);
+                else scrollImmediately(dx, dy, true);
                 repaintAfterScroll(state);
                 return result();
             }

@@ -188,10 +188,11 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
-        // 全画面の生成本文だけ可視アンカーを保存する。通常表示の既存挙動は変えない。
+        // 全画面と、回転で段数が変わる縦書き2段は可視文字を保存する。
         let storyID = StorySpeaker.shared.storyID
         var readerAnchor: WebSpeechViewTool.VisibleReaderAnchor?
-        if isReaderInterfaceHidden {
+        let restoresAnchor = isReaderInterfaceHidden || currentViewTypeCache == .webViewVertical2Column
+        if restoresAnchor {
             webSpeechTool.getReaderVisibleAnchor { readerAnchor = $0 }
         }
         super.viewWillTransition(to: size, with: coordinator)
@@ -199,7 +200,7 @@ class WebSpeechViewController: UIViewController, StorySpeakerDeletgate, RealmObs
         self.isUpperRightButtonsChanged = true
         coordinator.animate(alongsideTransition: nil) { _ in
             self.forceUpdateUpperButtons()
-            if self.isReaderInterfaceHidden, StorySpeaker.shared.storyID == storyID, let anchor = readerAnchor {
+            if restoresAnchor, StorySpeaker.shared.storyID == storyID, let anchor = readerAnchor {
                 self.view.layoutIfNeeded()
                 self.webSpeechTool.restoreReaderVisibleAnchor(anchor)
             }
@@ -2030,7 +2031,7 @@ body.NovelSpeakerBody {
         webSpeechTool.highlightSpeechLocation(location: location, length: range.length) { [weak self] in
             guard let self, self.webSpeechTool.pageSearchDocumentGeneration == document,
                   StorySpeaker.shared.storyID == storyID, self.pageSearchSession == nil, !self.isScrollFollowSuspended else { return }
-            self.webSpeechTool.scrollToIndex(location: location, length: 1, scrollRatio: 0.3)
+            self.webSpeechTool.scrollToIndex(location: location, length: 1, scrollRatio: 0.3, followingSpeech: true)
         }
     }
     func storySpeakerStoryChanged(story:Story) {
@@ -2092,7 +2093,7 @@ extension WebSpeechViewController {
         guard let location = self.scrollFollowPendingLocation else { return }
         self.scrollFollowPendingLocation = nil
         self.webSpeechTool.highlightSpeechLocation(location: location, length: 1) {
-            self.webSpeechTool.scrollToIndex(location: location, length: 1, scrollRatio: 0.3)
+            self.webSpeechTool.scrollToIndex(location: location, length: 1, scrollRatio: 0.3, followingSpeech: true)
         }
     }
 

@@ -848,6 +848,169 @@ final class WebReaderFullscreenTest: XCTestCase {
         return (window, web, WebSpeechViewTool())
     }
 
+    func testVerticalTwoColumnSnapsWithoutFollowingCharactersWithinVisibleSections() {
+        let finished = expectation(description: "vertical section snap")
+        Task { @MainActor in
+            defer { finished.fulfill() }
+            do { try await checkVerticalTwoColumnSnap() }
+            catch { XCTFail(String(describing: error)) }
+        }
+        wait(for: [finished], timeout: 20)
+    }
+
+    private func checkVerticalTwoColumnSnap() async throws {
+        let (window, web, tool) = makeReader()
+        defer { window.isHidden = true }
+        web.frame.size = CGSize(width: 390, height: 660)
+        web.scrollView.contentInsetAdjustmentBehavior = .never
+        let text = String(repeating: "雨の夜、誰も知らない町で待ち合わせをした。", count: 130) + "終端目印"
+        await withCheckedContinuation { (loaded: CheckedContinuation<Void, Never>) in
+            tool.applyFromNovelSpeakerString(webView: web, content: text, foregroundColor: .black,
+                                            backgroundColor: .white, font: .systemFont(ofSize: 20),
+                                            viewType: .webViewVertical2Column, lineSpacingDisplayValue: 3, baseURL: nil) { loaded.resume() }
+        }
+
+        func evaluate(_ js: String) async throws -> [String: Double] {
+            let value = try await web.evaluateJavaScript(js)
+            return try XCTUnwrap(value as? [String: Double], "JS: \(js); got \(String(describing: value))")
+        }
+        let snapshot = """
+        (() => {
+          const marks = document.querySelectorAll('.novelSpeakerSnapPoint');
+          const pitch = parseFloat(marks[1]?.style.top);
+          return {y: scrollY, step: pitch, stops: marks.length,
+                  viewport: innerHeight, body: parseFloat(getComputedStyle(document.body).height),
+                  columns: Number(getComputedStyle(document.body).columnCount),
+                  fixed: getComputedStyle(document.documentElement).scrollSnapType.includes('mandatory') ? 1 : 0};
+        })()
+        """
+        func settled(height: Double, columns: Double, step: Double) async throws -> [String: Double] {
+            var state = try await evaluate(snapshot)
+            for _ in 0..<20 {
+                if state["columns"] == columns, abs((state["viewport"] ?? 0) - height) <= 1,
+                   abs((state["step"] ?? 0) - step) <= 1 { break }
+                try await Task.sleep(nanoseconds: 100_000_000)
+                state = try await evaluate(snapshot)
+            }
+            return state
+        }
+        let initial = try await settled(height: 660, columns: 2, step: 355)
+        XCTAssertEqual(initial["columns"], 2)
+        XCTAssertEqual(initial["fixed"], 1)
+        XCTAssertGreaterThan(initial["stops"] ?? 0, 4)
+        let firstStep = try XCTUnwrap(initial["step"])
+        XCTAssertGreaterThan(firstStep, 330)
+
+        // Pick real text from the first four fragments, not synthetic coordinates.
+        let positions = try await evaluate("""
+        (() => {
+          const out = {};
+          for (let i = 0; i < 1900 && Object.keys(out).length < 4; i++) {
+            const r = ReaderCharacterRect(i);
+            if (!r || !r.width || !r.height) continue;
+            const n = Math.floor((scrollY + r.top + r.height / 2) / \(firstStep));
+            if (!(n in out)) out[n] = i;
+          }
+          return out;
+        })()
+        """)
+        for (section, expected) in [(0, 0.0), (1, 0), (2, firstStep), (2, firstStep), (3, firstStep * 2)] {
+            let index = try XCTUnwrap(positions[String(section)])
+            let y = try await evaluate("HighlightFromIndex(\(Int(index)), 1); ScrollToIndex(\(Int(index)), 0.3); ({y: scrollY})")
+            XCTAssertEqual(try XCTUnwrap(y["y"]), expected, accuracy: 1)
+        }
+
+        _ = try await evaluate("""
+        window.scrollTo({top: 0, behavior: 'instant'});
+        window.snapOffsets = [];
+        window.speechScrollCalls = 0;
+        new MutationObserver(records => {
+            speechScrollCalls += records.filter(r => r.oldValue?.includes('NovelSpeakerSectionSnapReady')).length;
+        }).observe(document.documentElement, {attributes: true, attributeFilter: ['class'], attributeOldValue: true});
+        window.addEventListener('scroll', () => snapOffsets.push(scrollY));
+        ({y: scrollY})
+        """)
+        func waitForSpeechScroll(to target: Double) async throws -> Double {
+            var y = 0.0
+            for _ in 0..<70 {
+                y = try await evaluate("({y: scrollY})")["y"] ?? -1
+                let ready = try await evaluate("({ready: document.documentElement.classList.contains('NovelSpeakerSectionSnapReady') ? 1 : 0})")["ready"]
+                if abs(y - target) <= 1, ready == 1 { break }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            return y
+        }
+        let secondSection = Int(try XCTUnwrap(positions["1"]))
+        await withCheckedContinuation { (continued: CheckedContinuation<Void, Never>) in
+            tool.scrollToIndex(location: secondSection, length: 1, scrollRatio: 0.3, followingSpeech: true) { continued.resume() }
+        }
+        // A stream of updates for the same destination must not restart the animation.
+        _ = try await evaluate("""
+        for (let i = 0; i < 8; i++) ScrollToIndex(\(secondSection), 0.3, true);
+        ({y: scrollY})
+        """)
+        let reached = try await waitForSpeechScroll(to: firstStep)
+        XCTAssertEqual(reached, firstStep, accuracy: 1)
+        let animation = try await evaluate("""
+        ({count: speechScrollCalls, between: snapOffsets.some(y => y > 1 && y < \(firstStep) - 1) ? 1 : 0})
+        """)
+        XCTAssertEqual(animation["count"], 1)
+        XCTAssertEqual(animation["between"], 1, "There must be visibly intermediate scroll positions")
+
+        let thirdSection = Int(try XCTUnwrap(positions["2"]))
+        _ = try await evaluate("ScrollToIndex(\(thirdSection), 0.3, true); ({y: scrollY})")
+        let next = try await waitForSpeechScroll(to: 2 * firstStep)
+        XCTAssertEqual(next, 2 * firstStep, accuracy: 1)
+
+        let end = try await evaluate("""
+        (() => {
+            const index = GenerateWholeText(elementArray, 0).lastIndexOf('終端目印');
+            ScrollToIndex(index, 0.3, true);
+            return {lastStop: parseFloat(Array.from(document.querySelectorAll('.novelSpeakerSnapPoint')).pop().style.top)};
+        })()
+        """)
+        let last = try XCTUnwrap(end["lastStop"])
+        let arrived = try await waitForSpeechScroll(to: last)
+        XCTAssertEqual(arrived, last, accuracy: 1)
+        let endVisible = try await evaluate("""
+        (() => {
+            const r = ReaderCharacterRect(GenerateWholeText(elementArray, 0).lastIndexOf('終端目印'));
+            return {visible: r.top >= 0 && r.bottom <= innerHeight ? 1 : 0};
+        })()
+        """)
+        XCTAssertEqual(endVisible["visible"], 1)
+
+        // A non-boundary browser scroll ends at a CSS snap point.
+        let y = try await evaluate("window.scrollTo({top: \(firstStep * 1.2), behavior: 'instant'}); ({y: scrollY})")
+        XCTAssertEqual(try XCTUnwrap(y["y"]), firstStep, accuracy: 1)
+        let search = try await evaluate("""
+        NovelSpeakerPageSearch.begin('test');
+        const found = NovelSpeakerPageSearch.search('test', '終端目印', 1);
+        const end = ReaderCharacterRect(GenerateWholeText(elementArray, 0).lastIndexOf('終端目印'));
+        ({count: found.count, visible: end.top >= 0 && end.bottom <= innerHeight ? 1 : 0})
+        """)
+        XCTAssertEqual(search["count"], 1)
+        XCTAssertEqual(search["visible"], 1)
+        let restored = try await evaluate("NovelSpeakerPageSearch.end('test'); ({y: scrollY})")
+        XCTAssertEqual(try XCTUnwrap(restored["y"]), firstStep, accuracy: 1)
+
+        let anchor: WebSpeechViewTool.VisibleReaderAnchor? = await withCheckedContinuation { loaded in
+            tool.getReaderVisibleAnchor { loaded.resume(returning: $0) }
+        }
+        let saved = try XCTUnwrap(anchor)
+        XCTAssertTrue(saved.snapsBySection)
+        web.frame.size = CGSize(width: 700, height: 350)
+        web.layoutIfNeeded()
+        let rotated = try await settled(height: 350, columns: 1, step: 350)
+        XCTAssertEqual(rotated["columns"], 1)
+        XCTAssertEqual(try XCTUnwrap(rotated["step"]), 350, accuracy: 1, "\(rotated)")
+        await withCheckedContinuation { (restored: CheckedContinuation<Void, Never>) in
+            tool.restoreReaderVisibleAnchor(saved) { restored.resume() }
+        }
+        let visible = try await evaluate("const r = ReaderCharacterRect(\(saved.index)); ({ok: r.top >= 0 && r.bottom <= innerHeight ? 1 : 0})")
+        XCTAssertEqual(visible["ok"], 1)
+    }
+
     func testFullscreenMarginRestoresAndSurvivesChapterReload() {
         let (window, web, tool) = makeReader()
         defer { window.isHidden = true }

@@ -1934,7 +1934,7 @@ extension ManualDialogueTests {
         _ = try await web.evaluateJavaScript("""
             window.speechTrace = [];
             HighlightFromIndex = (start, length) => window.speechTrace.push('highlight:' + start);
-            ScrollToIndex = (start) => window.speechTrace.push('scroll:' + start);
+            ScrollToIndex = (start, _, follow) => window.speechTrace.push('scroll:' + start + ':' + follow);
             'OK';
             """)
         let oldStoryID = StorySpeaker.shared.storyID
@@ -1965,13 +1965,13 @@ extension ManualDialogueTests {
         // Same delegate boundary as SetStoryAsync -> StartSpeech after a cross-chapter skip.
         await emit(from: "1:web-reading-point-fixture", location: 1)
         await emit(from: storyID, location: 2)
-        try await waitForTrace(["highlight:2", "scroll:2"])
+        try await waitForTrace(["highlight:2", "scroll:2:true"])
 
         reader.isScrollFollowSuspended = true
         await emit(from: storyID, location: 4)
-        try await waitForTrace(["highlight:2", "scroll:2", "highlight:4"])
+        try await waitForTrace(["highlight:2", "scroll:2:true", "highlight:4"])
         reader.resumeScrollFollow()
-        try await waitForTrace(["highlight:2", "scroll:2", "highlight:4", "highlight:4", "scroll:4"])
+        try await waitForTrace(["highlight:2", "scroll:2:true", "highlight:4", "highlight:4", "scroll:4:true"])
     }
 
     @MainActor func testWebReaderAudioColorsTrackSourceRangesWithoutMovingSelection() async throws {
