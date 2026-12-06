@@ -2935,7 +2935,7 @@ extension AIConnectionSettingsUITests {
         let app=launch();app.buttons["AICompatibleAdd"].tap()
         let url=app.textFields["AICompatibleURL"];XCTAssertTrue(url.waitForExistence(timeout:3));url.tap();url.typeText("http://192.168.1.22:1234/proxy/")
         app.buttons["AICompatibleSave"].tap()
-        let row=app.staticTexts["LM Studio / OpenAI互換"];XCTAssertTrue(row.waitForExistence(timeout:3));row.tap()
+        let row=app.staticTexts["互換API接続先"];XCTAssertTrue(row.waitForExistence(timeout:3));row.tap()
         XCTAssertEqual(app.textFields["AICompatibleURL"].value as? String,"http://192.168.1.22:1234/proxy/v1")
         XCTAssertFalse(app.buttons["AIConnectionNewRegistration"].exists)
     }
@@ -2997,7 +2997,7 @@ extension AIConnectionSettingsUITests {
         XCTAssertEqual(field.value as? String,"3.0")
     }
     func testTimeoutDraftSurvivesChildEditorCancellation() {
-        let app=launch(["-AIConnectionTestingCompatible","-AIConnectionTestingSlow"]);app.staticTexts["LM Studio / OpenAI互換"].tap()
+        let app=launch(["-AIConnectionTestingCompatible","-AIConnectionTestingSlow"]);app.staticTexts["互換API接続先"].tap()
         let field=app.textFields["AIInferenceTimeoutMinutes"]
         for _ in 0..<8{if field.isHittable{break};app.swipeUp()}
         replaceDraft(app,field,text:"60")
@@ -3007,7 +3007,7 @@ extension AIConnectionSettingsUITests {
         test.tap();app.alerts.buttons["送信して確認"].tap()
         let cancel=app.buttons["AIConnectionTestCancel"];XCTAssertTrue(cancel.waitForExistence(timeout:5));cancel.tap()
         for _ in 0..<8{if field.isHittable{break};app.swipeUp()};XCTAssertEqual(field.value as? String,"60")
-        app.navigationBars.buttons.element(boundBy:0).tap();app.staticTexts["LM Studio / OpenAI互換"].tap()
+        app.navigationBars.buttons.element(boundBy:0).tap();app.staticTexts["互換API接続先"].tap()
         for _ in 0..<8{if field.isHittable{break};app.swipeUp()};XCTAssertEqual(field.value as? String,"60.0")
     }
 }
@@ -3021,7 +3021,7 @@ extension AIConnectionSettingsUITests {
         for _ in 0..<5 {if backend.isHittable{break};app.swipeUp()}
         backend.tap();app.buttons["標準のOpenAI互換"].tap()
         let fallback=app.textFields["AICompatibleContextFallback"];fallback.tap();fallback.typeText("32768")
-        app.buttons["AICompatibleSave"].tap();app.staticTexts["LM Studio / OpenAI互換"].tap()
+        app.buttons["AICompatibleSave"].tap();app.staticTexts["互換API接続先"].tap()
         let capacity=app.staticTexts["AIConnectionEffectiveContext"]
         for _ in 0..<8 {if capacity.exists{break};app.swipeUp()}
         XCTAssertTrue(capacity.label.replacingOccurrences(of:",",with:"").contains("32768"),capacity.label);XCTAssertTrue(capacity.label.contains("使用元: 手動の予備値"))
@@ -3161,17 +3161,43 @@ extension AIConnectionSettingsUITests {
         app.navigationBars.buttons.element(boundBy:0).tap();XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout:3));app.alerts.buttons["OK"].tap();app.staticTexts["人工の接続"].tap()
         XCTAssertEqual(name.value as? String,"人工の接続");XCTAssertFalse(app.buttons["AIConnectionCancel"].exists)
     }
-    func testCanAddClaudeMessagesCompatibleConnection() {
+    func testCanNameAndDeleteClaudeMessagesCompatibleConnection() {
         let app=launch()
         app.buttons["AICompatibleAdd"].tap()
+        let name=app.textFields["AICompatibleNewName"]
+        XCTAssertTrue(name.waitForExistence(timeout:5));XCTAssertEqual(name.value as? String,"互換API接続先")
         let picker=app.buttons["AICompatibleBackend"]
         XCTAssertTrue(picker.waitForExistence(timeout:5));picker.tap()
         let claude=app.buttons["Claude Messages互換"]
         XCTAssertTrue(claude.waitForExistence(timeout:5));claude.tap()
         let url=app.textFields["AICompatibleURL"]
         url.tap();url.typeText("https://fixture.invalid")
+        name.tap();name.typeKey("a",modifierFlags:.command);name.typeText("oMLX Claude")
         app.buttons["AICompatibleSave"].tap()
-        XCTAssertTrue(app.staticTexts["Claude Messages互換"].waitForExistence(timeout:5))
+        let row=app.cells.containing(.staticText,identifier:"oMLX Claude").firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout:5));row.swipeLeft()
+        app.buttons["AICompatibleDelete"].tap()
+        let alert=app.alerts["「oMLX Claude」を削除しますか？"]
+        XCTAssertTrue(alert.waitForExistence(timeout:5));alert.buttons["キャンセル"].tap()
+        XCTAssertTrue(row.exists);row.swipeLeft();app.buttons["AICompatibleDelete"].tap()
+        XCTAssertTrue(alert.waitForExistence(timeout:5));alert.buttons["削除"].tap()
+        XCTAssertTrue(row.waitForNonExistence(timeout:5))
+    }
+
+    func testCanDeleteCompatibleConnectionFromEditModeWithoutSwiping() {
+        let app=launch(["-AIConnectionTestingCompatible"])
+        let edit=app.buttons["AIConnectionEditList"]
+        XCTAssertTrue(edit.waitForExistence(timeout:5));XCTAssertEqual(edit.label,"編集")
+        XCTAssertTrue(app.staticTexts["登録済みの接続先"].exists)
+        XCTAssertTrue(app.staticTexts["接続先を追加"].exists)
+        edit.tap();XCTAssertEqual(edit.label,"完了")
+        let minus=app.buttons["AIConnectionEditDelete"]
+        XCTAssertTrue(minus.waitForExistence(timeout:5));XCTAssertEqual(minus.label,"互換API接続先を削除")
+        minus.tap()
+        let alert=app.alerts["「互換API接続先」を削除しますか？"]
+        XCTAssertTrue(alert.waitForExistence(timeout:5));alert.buttons["削除"].tap()
+        XCTAssertTrue(app.staticTexts["登録済みの接続先はありません"].waitForExistence(timeout:5))
+        XCTAssertFalse(edit.exists)
     }
 
     func testAddingLocalHTTPKeyRequiresAnExplicitOptIn() {
@@ -3204,14 +3230,14 @@ extension AIConnectionSettingsUITests {
         expectation(for:enabled,evaluatedWith:allow);waitForExpectations(timeout:5)
         app.buttons["AICompatibleSave"].tap()
         XCTAssertTrue(url.waitForNonExistence(timeout:5))
-        app.staticTexts["LM Studio / OpenAI互換"].tap()
+        app.staticTexts["互換API接続先"].tap()
         for _ in 0..<4 where !allow.isHittable {app.swipeUp()}
         XCTAssertTrue(allow.label.contains("許可を解除"))
     }
 
     func testCompatibleUnauthorizedRefreshPresentsOKAlertWithoutScrolling() {
         let app=launch(["-AIConnectionTestingCompatible","-AIConnectionTestingUnauthorized"])
-        app.staticTexts["LM Studio / OpenAI互換"].tap()
+        app.staticTexts["互換API接続先"].tap()
         let refresh=app.buttons["AICompatibleModels"]
         XCTAssertTrue(refresh.waitForExistence(timeout: 5))
         for _ in 0..<4 where !refresh.isHittable { app.swipeUp() }
@@ -3226,7 +3252,7 @@ extension AIConnectionSettingsUITests {
         }
     }
     func testValidatedRefreshEnablesShortTestAndEndpointEditInvalidatesIt() {
-        let app=launch(["-AIConnectionTestingCompatible"]);app.staticTexts["LM Studio / OpenAI互換"].tap()
+        let app=launch(["-AIConnectionTestingCompatible"]);app.staticTexts["互換API接続先"].tap()
         let test=app.buttons["AICompatibleTest"];XCTAssertTrue(test.waitForExistence(timeout:3));XCTAssertFalse(test.isEnabled)
         app.buttons["AICompatibleModels"].tap();expectation(for:NSPredicate(format:"enabled == true"),evaluatedWith:test);waitForExpectations(timeout:5)
         test.tap();app.alerts.buttons["送信して確認"].tap()
@@ -3234,7 +3260,7 @@ extension AIConnectionSettingsUITests {
         app.swipeDown();let url=app.textFields["AICompatibleURL"];replaceDraft(app,url,text:"https://other-fixture.invalid")
         XCTAssertFalse(test.isEnabled)
         let shot=XCTAttachment(screenshot:XCUIScreen.main.screenshot());shot.name="connection-detail-flat";shot.lifetime = .keepAlways;add(shot)
-        app.navigationBars.buttons.element(boundBy:0).tap();app.staticTexts["LM Studio / OpenAI互換"].tap();XCTAssertFalse(test.isEnabled)
+        app.navigationBars.buttons.element(boundBy:0).tap();app.staticTexts["互換API接続先"].tap();XCTAssertFalse(test.isEnabled)
     }
 }
 

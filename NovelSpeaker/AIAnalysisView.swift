@@ -24,6 +24,7 @@ import SwiftUI
     @ObservedObject var store:AIConnectionStore
     var editingID:UUID? = nil
     @Environment(\.dismiss) private var dismiss
+    @State private var connectionName=""
     @State private var url=""
     @State private var httpKeyConsentURL:String?
     @State private var key=""
@@ -31,9 +32,19 @@ import SwiftUI
     @State private var backend:AICompatibleBackend = .automatic
     @State private var clearKey=false
     @State private var error:String?
+    init(store:AIConnectionStore,editingID:UUID?=nil) {
+        self.store=store;self.editingID=editingID
+        _connectionName=State(initialValue:store.suggestedCompatibleName)
+    }
     var body:some View {
         NavigationStack {
             Form {
+                if editingID == nil {
+                    Section("IrodoriL10n_Connection_name") {
+                        TextField("IrodoriL10n_Connection_name",text:$connectionName)
+                            .accessibilityIdentifier("AICompatibleNewName")
+                    }
+                }
                 Section("AICompatible_APIConnection") {
                     TextField(NSLocalizedString("IrodoriL10n_Server_URL", value: "Server URL", comment: "Irodori and AI interface"),text:$url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityIdentifier("AICompatibleURL")
                     SecureField(editingID==nil ? NSLocalizedString("IrodoriL10n_API_key_only_if_required_by_the_server", value: "API key (only if required by the server)", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_New_API_key_leave_empty_to_keep_it_only_for_the_same_URL", value: "New API key (leave empty to keep it only for the same URL)", comment: "Irodori and AI interface"),text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
@@ -51,7 +62,7 @@ import SwiftUI
                 .toolbar {
                     ToolbarItem(placement:.cancellationAction){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){dismiss()}}
                     ToolbarItem(placement:.confirmationAction){Button(editingID == nil ? NSLocalizedString("IrodoriL10n_Add", value: "Add", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Save", value: "Save", comment: "Irodori and AI interface")){
-                        do{let raw=context.trimmingCharacters(in:.whitespacesAndNewlines);let size=raw.isEmpty ? nil : Int(raw);guard raw.isEmpty || size != nil else{throw AIAnalysisError.contextLimit};if let editingID{try store.updateCompatible(editingID,baseURL:url,key:clearKey ? "" : (key.isEmpty ? nil : key),context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))}else{_ = try store.addCompatible(baseURL:url,key:key,context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))};key="";dismiss()}
+                        do{let raw=context.trimmingCharacters(in:.whitespacesAndNewlines);let size=raw.isEmpty ? nil : Int(raw);guard raw.isEmpty || size != nil else{throw AIAnalysisError.contextLimit};if let editingID{try store.updateCompatible(editingID,baseURL:url,key:clearKey ? "" : (key.isEmpty ? nil : key),context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))}else{_ = try store.addCompatible(name:connectionName,baseURL:url,key:key,context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))};key="";dismiss()}
                         catch{self.error=AIChatGPTConnection.errorMessage(error)}
                     }.accessibilityIdentifier("AICompatibleSave")}
                 }.onAppear{if let editingID,let row=try? store.record(editingID){url=row.baseURL ?? "";httpKeyConsentURL=row.localHTTPKeyConsentURL;context=row.contextLimit.map(String.init) ?? "";backend=row.compatibleBackend}}

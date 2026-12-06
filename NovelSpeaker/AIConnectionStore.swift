@@ -174,13 +174,17 @@ final class AIMemorySecrets: AIConnectionSecretStorage {
         var row=AIConnectionRecord(name:name);row.clientID=clientID;row.automaticallyNamed=automaticallyNamed
         try persist(records+[row]);return row.id
     }
-    func addCompatible(baseURL:String,key:String,context:Int?=nil,backend:AICompatibleBackend = .automatic,allowLocalHTTPKey:Bool=false)throws->UUID {
-        guard records.count<100 else{throw AIConnectionError.invalid_name}
+    static var compatibleDefaultName:String {
+        NSLocalizedString("AICompatible_DefaultName",value:"Compatible API connection",comment:"")
+    }
+    var suggestedCompatibleName:String {uniqueName(Self.compatibleDefaultName,excluding:nil)}
+    func addCompatible(name:String?=nil,baseURL:String,key:String,context:Int?=nil,backend:AICompatibleBackend = .automatic,allowLocalHTTPKey:Bool=false)throws->UUID {
+        let name=(name ?? Self.compatibleDefaultName).trimmingCharacters(in:.whitespacesAndNewlines)
+        guard !name.isEmpty,name.count<=100,records.count<100 else{throw AIConnectionError.invalid_name}
         let url=try AICompatibleEndpoint.normalized(baseURL)
         let consent=allowLocalHTTPKey ? AICompatibleEndpoint.localHTTPKeyConsentTarget(url) : nil
         guard context==nil || (512...262144).contains(context!),key.utf8.count<=10000 else{throw AIAnalysisError.invalidEndpoint}
         guard key.isEmpty || AICompatibleEndpoint.keyPermitted(url,consentURL:consent) else{throw AIAnalysisError.localHTTPKeyNotAllowed}
-        let name=backend == .claudeMessages ? backend.label : NSLocalizedString("IrodoriL10n_LM_Studio_OpenAI_compatible", value: "LM Studio / OpenAI-compatible", comment: "Irodori and AI interface")
         var row=AIConnectionRecord(name:uniqueName(name,excluding:nil))
         row.provider = .openAICompatible;row.baseURL=url.absoluteString;row.contextLimit=context;row.backend=backend;row.localHTTPKeyConsentURL=consent;row.credentialRevision=UUID()
         try secrets.write(key.isEmpty ? nil : Data(key.utf8),key:"api-key-"+row.id.uuidString)
@@ -231,6 +235,17 @@ final class AIMemorySecrets: AIConnectionSecretStorage {
         guard try record(id).provider == .privateCloudCompute else{throw AIConnectionError.invalid_client}
         // PCC has no saved credentials. Other providers and their secrets are untouched.
         try persist(records.filter{$0.id != id})
+    }
+    func removeCompatible(_ id:UUID)throws {
+        guard try record(id).provider == .openAICompatible else{throw AIConnectionError.invalid_client}
+        let key="api-key-"+id.uuidString
+        let previous=try secrets.read(key)
+        try secrets.write(nil,key:key)
+        do {try persist(records.filter{$0.id != id})}
+        catch {
+            if let previous {try? secrets.write(previous,key:key)}
+            throw error
+        }
     }
     func addChatGPT() throws -> UUID {
         try add(name:uniqueName("ChatGPT",excluding:nil),clientID:nil,automaticallyNamed:true)

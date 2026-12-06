@@ -4676,3 +4676,12 @@ Version 2.6.3
 "AICompatible_ConfirmHTTPKey" = "許可する";
 "AICompatible_ClaudeMessages" = "Claude Messages互換";
 "AICompatible_APIConnection" = "互換APIの接続設定";
+
+"AICompatible_DefaultName" = "互換API接続先";
+"AICompatible_DeleteConnectionTitle" = "「%@」を削除しますか？";
+"AICompatible_DeleteConnectionMessage" = "この端末から接続設定と保存済みのAPIキーを削除します。サーバー側の設定は変わりません。";
+
+"AIConnection_RegisteredSection" = "登録済みの接続先";
+"AIConnection_AddSection" = "接続先を追加";
+"AIConnection_NoRegistered" = "登録済みの接続先はありません";
+"AIConnection_DeleteRow" = "%@を削除";

@@ -78,7 +78,15 @@ struct AICompatibleHTTPKeyOption: View {
     @State private var error:String?
     @State private var didShowLoadFailure=false
     @State private var addCompatible=false
-    @State private var deletingPCC:UUID?
+    @State private var editingConnections=false
+    @State private var deletingConnection:AIConnectionRecord?
+    private var deletionTitle:String {
+        if deletingConnection?.provider == .privateCloudCompute {
+            return NSLocalizedString("IrodoriL10n_Delete_PCC_connection_settings", value: "Delete PCC connection settings?", comment: "Irodori and AI interface")
+        }
+        let format=NSLocalizedString("AICompatible_DeleteConnectionTitle",value:"Delete “%@”?",comment:"")
+        return String(format:format,deletingConnection?.name ?? "")
+    }
     private let pccEligibility:Bool?
     private let compatible:AICompatibleConnection
     init(store:AIConnectionStore? = nil,connection:AIChatGPTConnection? = nil,compatible:AICompatibleConnection? = nil,pccEligibility:Bool?=nil) {
@@ -88,45 +96,93 @@ struct AICompatibleHTTPKeyOption: View {
         _connection=StateObject(wrappedValue:connection ?? AIConnectionEnvironment.shared.connection)
         self.compatible=compatible ?? (connection != nil ? AICompatibleConnection(store:store,http:AIURLSessionHTTP()) : AIConnectionEnvironment.shared.compatible)
     }
+    private var hasDeletableConnections:Bool {store.records.contains(where:canDelete)}
+    private func canDelete(_ row:AIConnectionRecord)->Bool {
+        row.provider == .privateCloudCompute || row.provider == .openAICompatible
+    }
+    private func connectionLabel(_ row:AIConnectionRecord)->some View {
+        VStack(alignment:.leading) {
+            Text(row.name)
+            Text(row.provider == .privateCloudCompute ? NSLocalizedString("IrodoriL10n_Configured_availability_not_checked", value: "Configured (availability not checked)", comment: "Irodori and AI interface") : AIConnectionDetailView.status(row.status)).font(.caption).foregroundStyle(.secondary)
+        }
+    }
     var body:some View {
         List {
-            Section {
-                Text(NSLocalizedString("IrodoriL10n_Connect_using_your_ChatGPT_allowance_This_is_separate_from_pay_as_yo", value: "Connect using your ChatGPT allowance. This is separate from pay-as-you-go API key access. Novel text is not sent from this screen.", comment: "Irodori and AI interface"))
-                    .font(.footnote)
-            }
-            ForEach(store.records) { row in
-                TabSafeNavigationLink {
-                    AIConnectionDetailView(store:store,connection:connection,compatible:compatible,id:row.id)
-                } label: {
-                    VStack(alignment:.leading) {
-                        Text(row.name)
-                        Text(row.provider == .privateCloudCompute ? NSLocalizedString("IrodoriL10n_Configured_availability_not_checked", value: "Configured (availability not checked)", comment: "Irodori and AI interface") : AIConnectionDetailView.status(row.status)).font(.caption).foregroundStyle(.secondary)
+            Section("AIConnection_RegisteredSection") {
+                if store.records.isEmpty {Text("AIConnection_NoRegistered").foregroundStyle(.secondary)}
+                ForEach(store.records) { row in
+                    if editingConnections {
+                        HStack(spacing:12) {
+                            if canDelete(row) {
+                                Button(role:.destructive){deletingConnection=row} label:{
+                                    Image(systemName:"minus.circle.fill").foregroundStyle(.red)
+                                        .frame(minWidth:44,minHeight:44)
+                                }.buttonStyle(.borderless)
+                                    .disabled(compatible.busyID == row.id)
+                                    .accessibilityLabel(Text(String(format:NSLocalizedString("AIConnection_DeleteRow",value:"Delete %@",comment:""),row.name)))
+                                    .accessibilityIdentifier("AIConnectionEditDelete")
+                            }
+                            connectionLabel(row)
+                        }
+                    } else {
+                        TabSafeNavigationLink {
+                            AIConnectionDetailView(store:store,connection:connection,compatible:compatible,id:row.id)
+                        } label: {connectionLabel(row)}
+                        .accessibilityIdentifier("AIConnection-"+row.id.uuidString)
+                        .swipeActions(allowsFullSwipe:false) {
+                            if canDelete(row) {
+                                Button(role:.destructive){deletingConnection=row}label:{Label("IrodoriL10n_Delete",systemImage:"trash")}
+                                    .disabled(compatible.busyID == row.id)
+                                    .accessibilityIdentifier(row.provider == .privateCloudCompute ? "AIPCCDelete" : "AICompatibleDelete")
+                            }
+                        }
                     }
-                }.accessibilityIdentifier("AIConnection-"+row.id.uuidString)
-                .swipeActions {if row.provider == .privateCloudCompute {
-                    Button(role:.destructive){deletingPCC=row.id}label:{Label(NSLocalizedString("IrodoriL10n_Delete", value: "Delete", comment: "Irodori and AI interface"),systemImage:"trash")}.accessibilityIdentifier("AIPCCDelete")
-                }}
+                }
             }
-            Button {
-                do {_ = try store.addChatGPT();error=nil}
-                catch {self.error=AIChatGPTConnection.errorMessage(error)}
-            } label:{Text("AIConnection_AddChatGPTPaid").fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.leading)}.disabled(store.loadFailed).accessibilityIdentifier("AIConnectionAdd")
-            if pccEligibility ?? AIPCCRegistrationEligibility.current {
-                Button(NSLocalizedString("IrodoriL10n_Add_Apple_Private_Cloud_Compute", value: "Add Apple Private Cloud Compute", comment: "Irodori and AI interface")) {
-                    do {_ = try store.addPrivateCloudCompute();error=nil}
+            Section {
+                Button {
+                    do {_ = try store.addChatGPT();error=nil}
                     catch {self.error=AIChatGPTConnection.errorMessage(error)}
-                }.disabled(store.loadFailed || store.hasPrivateCloudCompute).accessibilityIdentifier("AIPCCAdd")
-            }
-            Button {addCompatible=true}label:{Text("AIConnection_AddCompatible").fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.leading)}.disabled(store.loadFailed).accessibilityIdentifier("AICompatibleAdd")
+                } label:{Text("AIConnection_AddChatGPTPaid").fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.leading)}.disabled(store.loadFailed).accessibilityIdentifier("AIConnectionAdd")
+                if pccEligibility ?? AIPCCRegistrationEligibility.current {
+                    Button(NSLocalizedString("IrodoriL10n_Add_Apple_Private_Cloud_Compute", value: "Add Apple Private Cloud Compute", comment: "Irodori and AI interface")) {
+                        do {_ = try store.addPrivateCloudCompute();error=nil}
+                        catch {self.error=AIChatGPTConnection.errorMessage(error)}
+                    }.disabled(store.loadFailed || store.hasPrivateCloudCompute).accessibilityIdentifier("AIPCCAdd")
+                }
+                Button {addCompatible=true}label:{Text("AIConnection_AddCompatible").fixedSize(horizontal:false,vertical:true).multilineTextAlignment(.leading)}.disabled(store.loadFailed).accessibilityIdentifier("AICompatibleAdd")
+            } header:{Text("AIConnection_AddSection")} footer:{
+                Text("IrodoriL10n_Connect_using_your_ChatGPT_allowance_This_is_separate_from_pay_as_yo")
+            }.disabled(editingConnections)
             Section(NSLocalizedString("IrodoriL10n_Diagnostic_logs",value:"Diagnostic logs",comment:"")) {
                 TabSafeNavigationLink(NSLocalizedString("AIResponse_AllLogs",value:"All diagnostic logs on this device",comment:"")) {AIResponseLogView(connectionID:nil)}.accessibilityIdentifier("AIResponseAllLogs")
             }
         }.navigationTitle(NSLocalizedString("IrodoriL10n_AI_connections", value: "AI connections", comment: "Irodori and AI interface"))
+        .toolbar {
+            if hasDeletableConnections || editingConnections {
+                ToolbarItem(placement:.primaryAction) {
+                    Button(editingConnections ? "IrodoriVoice_DoneEditing" : "IrodoriVoice_EditList") {
+                        withAnimation {editingConnections.toggle()}
+                    }.accessibilityIdentifier("AIConnectionEditList")
+                }
+            }
+        }
+        .onChange(of:hasDeletableConnections) { if !$0 {editingConnections=false} }
         .sheet(isPresented:$addCompatible){AICompatibleSetupView(store:store)}
-        .alert(NSLocalizedString("IrodoriL10n_Delete_PCC_connection_settings", value: "Delete PCC connection settings?", comment: "Irodori and AI interface"),isPresented:Binding(get:{deletingPCC != nil},set:{if !$0{deletingPCC=nil}})) {
-            Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),role:.cancel){deletingPCC=nil}
-            Button(NSLocalizedString("IrodoriL10n_Delete", value: "Delete", comment: "Irodori and AI interface"),role:.destructive){if let id=deletingPCC{do{try store.removePrivateCloudCompute(id)}catch{self.error=AIChatGPTConnection.errorMessage(error)}};deletingPCC=nil}
-        }message:{Text(NSLocalizedString("IrodoriL10n_Delete_connection_settings_from_this_device_Apple_Developer_entitlem", value: "Delete connection settings from this device. Apple Developer entitlements will not change. You can add the connection again later.", comment: "Irodori and AI interface"))}
+        .alert(deletionTitle,isPresented:Binding(get:{deletingConnection != nil},set:{if !$0{deletingConnection=nil}}),presenting:deletingConnection) { row in
+            Button("IrodoriL10n_Cancel",role:.cancel){deletingConnection=nil}
+            Button("IrodoriL10n_Delete",role:.destructive){
+                do {
+                    if row.provider == .privateCloudCompute {try store.removePrivateCloudCompute(row.id)}
+                    else {try store.removeCompatible(row.id)}
+                } catch {self.error=AIChatGPTConnection.errorMessage(error)}
+                deletingConnection=nil
+            }
+        }message:{row in
+            if row.provider == .privateCloudCompute {
+                Text("IrodoriL10n_Delete_connection_settings_from_this_device_Apple_Developer_entitlem")
+            } else {Text("AICompatible_DeleteConnectionMessage")}
+        }
         .operationErrorAlert($error, title: "IrodoriL10n_Could_not_change_connection_settings")
         .onAppear { showStoredFailure() }
         .onChange(of: store.saveNotices) { _ in showStoredFailure() }

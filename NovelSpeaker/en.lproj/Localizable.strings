@@ -4620,3 +4620,12 @@ First release.
 "AICompatible_ConfirmHTTPKey" = "Allow";
 "AICompatible_ClaudeMessages" = "Claude Messages compatible";
 "AICompatible_APIConnection" = "Compatible API connection";
+
+"AICompatible_DefaultName" = "Compatible API connection";
+"AICompatible_DeleteConnectionTitle" = "Delete “%@”?";
+"AICompatible_DeleteConnectionMessage" = "Remove this connection and its saved API key from this device. Your server settings will not change.";
+
+"AIConnection_RegisteredSection" = "Registered connections";
+"AIConnection_AddSection" = "Add a connection";
+"AIConnection_NoRegistered" = "No registered connections";
+"AIConnection_DeleteRow" = "Delete %@";

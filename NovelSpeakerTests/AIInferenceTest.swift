@@ -458,6 +458,20 @@ import Eureka
         http.answer={_ in(try JSONSerialization.data(withJSONObject:["model":"different","choices":[]]),200)}
         do{_ = try await client.complete(id,prompt:.init(system:"s",user:"u",outputBudget:64));XCTFail()}catch{XCTAssertEqual(error as? AIAnalysisError,.modelMismatch)}
     }
+    func testCompatibleConnectionNamingAndDeletionRemoveOnlyItsKey() throws {
+        let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets())
+        let url="https://fixture.invalid"
+        XCTAssertThrowsError(try store.addCompatible(name:"  ",baseURL:url,key:"unused"))
+        let first=try store.addCompatible(name:" oMLX Claude ",baseURL:url,key:"first",backend:.claudeMessages)
+        let second=try store.addCompatible(baseURL:url,key:"second")
+        XCTAssertEqual(try store.record(first).name,"oMLX Claude")
+        XCTAssertEqual(try store.record(second).name,AIConnectionStore.compatibleDefaultName)
+        XCTAssertEqual(store.suggestedCompatibleName,AIConnectionStore.compatibleDefaultName+"(2)")
+        try store.removeCompatible(first)
+        XCTAssertThrowsError(try store.record(first))
+        XCTAssertNil(try store.apiKey(first))
+        XCTAssertEqual(try store.apiKey(second),"second")
+    }
     func testOptionalCompatibleKeyIsSecretAndNeverSentToUnencryptedLAN()throws {
         let memory=AIMemorySecrets(),store=AIConnectionStore(file:nil,secrets:memory)
         let id=try store.addCompatible(baseURL:"https://example.invalid/prefix",key:"SYNTHETIC_KEY")
