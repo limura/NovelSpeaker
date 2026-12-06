@@ -40,6 +40,8 @@ struct AIConnectionRecord: Codable, Identifiable, Equatable {
     // A client is bound to its registered workspace. Subject alone (or email) must not merge clients.
     var baseURL: String? = nil
     var contextLimit: Int? = nil
+    // Permission is bound to the exact normalized destination and stays on this device.
+    var localHTTPKeyConsentURL: String? = nil
     var backend:AICompatibleBackend? = nil
     var runtimeCapacity:AIServerCapacity? = nil
     var validatedCompatibleIdentity:String? = nil
@@ -47,7 +49,7 @@ struct AIConnectionRecord: Codable, Identifiable, Equatable {
     var compatibleTestReady:Bool {provider == .openAICompatible && validatedCompatibleIdentity == compatibleSettingsIdentity && !modelID.isEmpty && models.contains{$0.id==modelID}}
     var compatibleBackend:AICompatibleBackend {backend ?? .automatic}
     func hasFreshRuntimeCapacity(now:Date=Date())->Bool {
-        guard provider == .openAICompatible,compatibleBackend != .standard,let value=runtimeCapacity,value.endpoint==baseURL,value.modelID==modelID,value.selection==compatibleBackend else{return false}
+        guard provider == .openAICompatible,compatibleBackend.probesLMStudio,let value=runtimeCapacity,value.endpoint==baseURL,value.modelID==modelID,value.selection==compatibleBackend else{return false}
         return (0...60).contains(now.timeIntervalSince(value.observedAt))
     }
     func effectiveCapacity(now:Date=Date())->AIEffectiveCapacity {
@@ -128,6 +130,13 @@ final class AIMemorySecrets: AIConnectionSecretStorage {
     @Published private(set) var timeoutSaveNotice:String?
     @Published private(set) var capacitySaveNotice:String?
     @Published private(set) var connectionSaveNotice:String?
+    var saveNotices: [String] { [timeoutSaveNotice, capacitySaveNotice, connectionSaveNotice].compactMap { $0 } }
+    func takeSaveNotices() -> [String] {
+        let notices = saveNotices
+        guard !notices.isEmpty else { return [] }
+        timeoutSaveNotice=nil; capacitySaveNotice=nil; connectionSaveNotice=nil
+        return notices
+    }
     private let secrets: AIConnectionSecretStorage
     private let file:URL?
     init(file:URL?,secrets:AIConnectionSecretStorage) {
@@ -165,30 +174,42 @@ final class AIMemorySecrets: AIConnectionSecretStorage {
         var row=AIConnectionRecord(name:name);row.clientID=clientID;row.automaticallyNamed=automaticallyNamed
         try persist(records+[row]);return row.id
     }
-    func addCompatible(baseURL:String,key:String,context:Int?=nil,backend:AICompatibleBackend = .automatic)throws->UUID {
+    func addCompatible(baseURL:String,key:String,context:Int?=nil,backend:AICompatibleBackend = .automatic,allowLocalHTTPKey:Bool=false)throws->UUID {
         guard records.count<100 else{throw AIConnectionError.invalid_name}
         let url=try AICompatibleEndpoint.normalized(baseURL)
-        guard context==nil || (512...262144).contains(context!),key.utf8.count<=10000,key.isEmpty || AICompatibleEndpoint.keyPermitted(url) else{throw AIAnalysisError.invalidEndpoint}
-        var row=AIConnectionRecord(name:uniqueName(NSLocalizedString("IrodoriL10n_LM_Studio_OpenAI_compatible", value: "LM Studio / OpenAI-compatible", comment: "Irodori and AI interface"),excluding:nil))
-        row.provider = .openAICompatible;row.baseURL=url.absoluteString;row.contextLimit=context;row.backend=backend;row.credentialRevision=UUID()
+        let consent=allowLocalHTTPKey ? AICompatibleEndpoint.localHTTPKeyConsentTarget(url) : nil
+        guard context==nil || (512...262144).contains(context!),key.utf8.count<=10000 else{throw AIAnalysisError.invalidEndpoint}
+        guard key.isEmpty || AICompatibleEndpoint.keyPermitted(url,consentURL:consent) else{throw AIAnalysisError.localHTTPKeyNotAllowed}
+        let name=backend == .claudeMessages ? backend.label : NSLocalizedString("IrodoriL10n_LM_Studio_OpenAI_compatible", value: "LM Studio / OpenAI-compatible", comment: "Irodori and AI interface")
+        var row=AIConnectionRecord(name:uniqueName(name,excluding:nil))
+        row.provider = .openAICompatible;row.baseURL=url.absoluteString;row.contextLimit=context;row.backend=backend;row.localHTTPKeyConsentURL=consent;row.credentialRevision=UUID()
         try secrets.write(key.isEmpty ? nil : Data(key.utf8),key:"api-key-"+row.id.uuidString)
         do{try persist(records+[row])}catch{try? secrets.write(nil,key:"api-key-"+row.id.uuidString);throw error}
         return row.id
     }
-    func updateCompatible(_ id:UUID,baseURL:String,key:String?,context:Int?,backend:AICompatibleBackend?=nil)throws {
+    func updateCompatible(_ id:UUID,baseURL:String,key:String?,context:Int?,backend:AICompatibleBackend?=nil,allowLocalHTTPKey:Bool?=nil)throws {
         let url=try AICompatibleEndpoint.normalized(baseURL)
-        guard context==nil || (512...262144).contains(context!),key==nil || (key!.utf8.count<=10000 && (key!.isEmpty || AICompatibleEndpoint.keyPermitted(url))) else{throw AIAnalysisError.invalidEndpoint}
+        guard context==nil || (512...262144).contains(context!),key?.utf8.count ?? 0 <= 10000 else{throw AIAnalysisError.invalidEndpoint}
         var row=try record(id);guard row.provider == .openAICompatible else{throw AIAnalysisError.invalidEndpoint}
         let endpointChanged=row.baseURL != url.absoluteString
-        if endpointChanged {row.models=[];row.modelID="";row.effort=nil;row.status = .disconnected}
+        let target=AICompatibleEndpoint.localHTTPKeyConsentTarget(url)
+        let consent=(allowLocalHTTPKey ?? (!endpointChanged && row.localHTTPKeyConsentURL==target)) ? target : nil
+        guard key?.isEmpty != false || AICompatibleEndpoint.keyPermitted(url,consentURL:consent) else{throw AIAnalysisError.localHTTPKeyNotAllowed}
+        let permissionChanged=row.localHTTPKeyConsentURL != consent
+        row.localHTTPKeyConsentURL=consent
+        let protocolChanged=backend.map { ($0 == .claudeMessages) != (row.compatibleBackend == .claudeMessages) } ?? false
+        if endpointChanged || protocolChanged {row.models=[];row.modelID="";row.effort=nil;row.status = .disconnected}
         row.baseURL=url.absoluteString;row.contextLimit=context;if let backend{row.backend=backend}
         // Never forward a saved secret to a changed endpoint merely because its editor was left blank.
         let replacement=key ?? (endpointChanged ? "" : nil)
-        if replacement != nil {row.credentialRevision=UUID()}
+        if replacement != nil || permissionChanged {row.credentialRevision=UUID()}
+        // Clear the previous endpoint's secret before publishing the new URL, even if
+        // Keychain subsequently rejects the new credential.
+        if endpointChanged {try secrets.write(nil,key:"api-key-"+id.uuidString)}
         // Metadata revision is committed first: even if a subsequent Keychain write fails,
         // previously previewed results cannot silently apply under a changed credential.
         try update(row)
-        if let replacement{try secrets.write(replacement.isEmpty ? nil : Data(replacement.utf8),key:"api-key-"+id.uuidString)}
+        if let replacement, !endpointChanged || !replacement.isEmpty {try secrets.write(replacement.isEmpty ? nil : Data(replacement.utf8),key:"api-key-"+id.uuidString)}
     }
     func apiKey(_ id:UUID)throws->String? {
         guard let data=try secrets.read("api-key-"+id.uuidString) else{return nil}

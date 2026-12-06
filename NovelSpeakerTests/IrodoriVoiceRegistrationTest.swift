@@ -2131,7 +2131,7 @@ extension IrodoriVoiceRegistrationTest {
         let row = try XCTUnwrap(m.rows.first { $0.id == id })
         m.toggleAudition(row); XCTAssertTrue(m.isAuditionActive(row))
         try await wait { !m.busy }
-        XCTAssertFalse(m.playing); XCTAssertFalse(m.isAuditionActive(row)); XCTAssertTrue(m.canAudition(row)); XCTAssertFalse(m.status.isEmpty)
+        XCTAssertFalse(m.playing); XCTAssertFalse(m.isAuditionActive(row)); XCTAssertTrue(m.canAudition(row)); XCTAssertNotNil(m.libraryError)
     }
 }
 #endif

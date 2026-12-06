@@ -465,6 +465,108 @@ import Eureka
         let metadata=String(decoding:try JSONEncoder().encode(store.records),as:UTF8.self);XCTAssertFalse(metadata.contains("SYNTHETIC_KEY"))
         XCTAssertThrowsError(try store.addCompatible(baseURL:"http://192.168.0.2:1234",key:"SYNTHETIC_KEY"))
     }
+    func testLocalHTTPKeyOptInIsBoundToExactDestination() async throws {
+        let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets()),http=AIConnectionTest.HTTP()
+        let old="http://172.21.139.109:8000"
+        let id=try store.addCompatible(baseURL:old,key:"SYNTHETIC",backend:.standard,allowLocalHTTPKey:true)
+        XCTAssertEqual(try store.record(id).localHTTPKeyConsentURL,old+"/v1")
+        http.answer={request in
+            if request.url!.path.hasSuffix("/models"){return(try JSONSerialization.data(withJSONObject:["data":[["id":"fixture"]],"default_model":"fixture"]),200)}
+            return(try JSONSerialization.data(withJSONObject:["model":"fixture","choices":[["finish_reason":"stop","message":["content":"OK"]]]]),200)
+        }
+        let client=AICompatibleConnection(store:store,http:http)
+        try await client.loadModels(id)
+        _ = try await client.complete(id,prompt:.init(system:"s",user:"u",outputBudget:64))
+        XCTAssertEqual(http.requests.map{$0.url!.absoluteString},[old+"/v1/models",old+"/v1/chat/completions"])
+        XCTAssertEqual(http.requests.map{$0.value(forHTTPHeaderField:"Authorization")},["Bearer SYNTHETIC","Bearer SYNTHETIC"])
+        try store.updateCompatible(id,baseURL:old,key:nil,context:nil,allowLocalHTTPKey:false)
+        do{try await client.loadModels(id); XCTFail("Revoked permission must prevent the request")}
+        catch{XCTAssertEqual(error as? AIAnalysisError,.localHTTPKeyNotAllowed)}
+        XCTAssertEqual(http.requests.count,2)
+        try store.updateCompatible(id,baseURL:old,key:nil,context:nil,allowLocalHTTPKey:true)
+        try store.updateCompatible(id,baseURL:"http://172.21.139.109:8001",key:nil,context:nil)
+        XCTAssertNil(try store.record(id).localHTTPKeyConsentURL)
+        XCTAssertNil(try store.apiKey(id))
+        XCTAssertThrowsError(try store.addCompatible(baseURL:"http://example.net",key:"SYNTHETIC",allowLocalHTTPKey:true))
+        XCTAssertThrowsError(try AICompatibleEndpoint.normalized("http://example.172.21.139.109:8000"))
+        XCTAssertThrowsError(try AICompatibleEndpoint.normalized("http://0172.21.139.109:8000"))
+    }
+
+    func testGeminiOpenAICompatibleUsesOfficialPathsWithoutLMStudioProbe() async throws {
+        let base="https://generativelanguage.googleapis.com/v1beta/openai"
+        for value in [base,base+"/",base+"/v1"] {
+            XCTAssertEqual(try AICompatibleEndpoint.normalized(value).absoluteString,base)
+        }
+        XCTAssertEqual(try AICompatibleEndpoint.normalized("https://example.invalid/v1beta/openai/").path,"/v1beta/openai/v1")
+        XCTAssertEqual(try AICompatibleEndpoint.normalized("http://127.0.0.1:11434/").path,"/v1")
+        let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets()), http=AIConnectionTest.HTTP()
+        let id=try store.addCompatible(baseURL:base+"/",key:"SYNTHETIC")
+        http.answer={request in
+            if request.url!.path.hasSuffix("/models") {
+                return(try JSONSerialization.data(withJSONObject:["data":[["id":"gemini-fixture"]]]),200)
+            }
+            return(try JSONSerialization.data(withJSONObject:["model":"gemini-fixture","choices":[["finish_reason":"stop","message":["content":"OK"]]]]),200)
+        }
+        let client=AICompatibleConnection(store:store,http:http)
+        try await client.loadModels(id)
+        var row=try store.record(id);row.selectModel("gemini-fixture");try store.update(row)
+        _ = try await client.prepareCapacity(id)
+        let reply=try await client.complete(id,prompt:.init(system:"s",user:"u",outputBudget:64))
+        XCTAssertEqual(reply,"OK")
+        XCTAssertEqual(http.requests.map{$0.url!.absoluteString},[base+"/models",base+"/chat/completions"])
+        XCTAssertEqual(http.requests.map{$0.value(forHTTPHeaderField:"Authorization")},["Bearer SYNTHETIC","Bearer SYNTHETIC"])
+    }
+
+    func testClaudeCompatibleUsesMessagesAPIAndOnlyReturnsVisibleAnswer() async throws {
+        let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets()),http=AIConnectionTest.HTTP()
+        let id=try store.addCompatible(baseURL:"http://192.168.1.20:8000",key:"SYNTHETIC",backend:.claudeMessages,allowLocalHTTPKey:true)
+        var stop="end_turn",returnedModel="fixture"
+        http.answer={request in
+            let url=request.url!
+            if url.path.hasSuffix("/models") {
+                if url.query==nil {
+                    return(try JSONSerialization.data(withJSONObject:["data":[["id":"older","display_name":"Older"]],"has_more":true,"last_id":"older"]),200)
+                }
+                XCTAssertEqual(url.query,"after_id=older")
+                return(try JSONSerialization.data(withJSONObject:["data":[["id":"fixture","display_name":"Synthetic"]],"has_more":false]),200)
+            }
+            return(try JSONSerialization.data(withJSONObject:["type":"message","role":"assistant","model":returnedModel,"stop_reason":stop,
+                "content":[["type":"thinking","thinking":"hidden"],["type":"text","text":"first"],["type":"text","text":" second"]]]),200)
+        }
+        let client=AICompatibleConnection(store:store,http:http)
+        try await client.loadModels(id)
+        var row=try store.record(id);XCTAssertEqual(row.models.first{$0.id=="fixture"}?.name,"Synthetic")
+        row.selectModel("fixture");try store.update(row)
+        let prompt=AIAnalysisPrompt(system:"SYSTEM",user:"USER",outputBudget:64)
+        let result=try await client.complete(id,prompt:prompt)
+        XCTAssertEqual(result,"first second")
+        XCTAssertEqual(http.requests.map{$0.url!.path},["/v1/models","/v1/models","/v1/messages"])
+        for request in http.requests {
+            XCTAssertNil(request.value(forHTTPHeaderField:"Authorization"))
+            XCTAssertEqual(request.value(forHTTPHeaderField:"x-api-key"),"SYNTHETIC")
+            XCTAssertEqual(request.value(forHTTPHeaderField:"anthropic-version"),"2023-06-01")
+        }
+        let request=try XCTUnwrap(http.requests.last)
+        let body=try JSONSerialization.jsonObject(with:XCTUnwrap(request.httpBody)) as! [String:Any]
+        XCTAssertEqual(body["system"] as? String,"SYSTEM")
+        XCTAssertEqual(body["messages"] as? [[String:String]],[["role":"user","content":"USER"]])
+        XCTAssertEqual(body["max_tokens"] as? Int,64)
+        XCTAssertEqual(AIURLSessionHTTP.timeoutPolicy(for:request.url!,inferenceTimeout:120).resource,120)
+        let diagnostics=AIResponseLogStore(file:FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString),responseRecording:{_ in false})
+        defer {try? diagnostics.clear()}
+        for (reason,expected) in [("max_tokens",AIAnalysisError.outputLimit),("refusal",.refusal),("tool_use",.incomplete)] {
+            stop=reason
+            do{_ = try await client.complete(id,prompt:prompt,diagnostics:diagnostics);XCTFail("Unexpected success: "+reason)}
+            catch{XCTAssertEqual(error as? AIAnalysisError,expected)}
+        }
+        stop="end_turn";returnedModel="different"
+        do{_ = try await client.complete(id,prompt:prompt,diagnostics:diagnostics);XCTFail("Unexpected model accepted")}
+        catch{XCTAssertEqual(error as? AIAnalysisError,.modelMismatch)}
+        try store.updateCompatible(id,baseURL:"http://192.168.1.20:8000",key:nil,context:nil,backend:.standard)
+        XCTAssertFalse(try store.record(id).compatibleTestReady)
+        XCTAssertTrue(try store.record(id).modelID.isEmpty)
+    }
+
     func testChatGPTResponsesUsesSelectedEffortStoreFalseStreamAndStrictCompletionModel()async throws {
         let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets()),http=AIConnectionTest.HTTP(),browser=AIConnectionTest.Browser()
         let id=try store.add(name:"合成ChatGPT",clientID:"oaiapp_fake")
@@ -722,7 +824,7 @@ extension AIInferenceTest {
             http.answer={_ in(Data("not native metadata".utf8),200)}
             let client=AICompatibleConnection(store:store,http:http)
             let fallback=try await client.prepareCapacity(id);XCTAssertEqual(fallback.context,32768)
-            XCTAssertEqual(http.requests.count,backend == .standard ? 0 : 1);XCTAssertEqual(try store.record(id).compatibleBackend,backend)
+            XCTAssertEqual(http.requests.count,backend.probesLMStudio ? 1 : 0);XCTAssertEqual(try store.record(id).compatibleBackend,backend)
         }
         let store=AIConnectionStore(file:nil,secrets:AIMemorySecrets()),http=AIConnectionTest.HTTP(),id=try store.addCompatible(baseURL:"https://example.invalid",key:"")
         var row=try store.record(id);row.models=[.init(id:"one",name:"One",efforts:[])];row.modelID="one";try store.update(row)

@@ -3319,7 +3319,7 @@ Version 2.6.3
 "IrodoriCatalog_ImportProgress" = "取得の進捗";
 
 "AIConnection_AddChatGPTPaid" = "ChatGPTに接続（有料サブスクリプションが必要）";
-"AIConnection_AddCompatible" = "OpenAI互換の接続先を追加";
+"AIConnection_AddCompatible" = "互換APIの接続先を追加";
 
 /* Irodori and AI analysis: prompts, diagnostics, and interface. */
 "IrodoriL10n_LM_Studio_OpenAI_compatible" = "LM Studio / OpenAI互換";
@@ -4665,3 +4665,14 @@ Version 2.6.3
 "Credits_PageTurnCreator" = "作者名：赤バンダナ犬";
 "Credits_OpenJTalkDictionary" = "Open JTalk 辞書";
 "Dialogue_AccessibilityLabelFormat" = "%@。 %@";
+
+"OperationError_Title" = "操作を完了できませんでした";
+"AICompatible_AllowHTTPKey" = "HTTPでAPIキーの送信を許可";
+"AICompatible_HTTPKeyWarning" = "HTTPではAPIキーと送信する小説本文が暗号化されません。自分で管理する信頼できるネットワークで、ローカルサーバー専用のキーを使ってください。接続先URLを変えると許可は解除されます。";
+"AICompatible_HTTPKeyNotAllowed" = "この接続先にAPIキーを送るには、接続設定でHTTPでの送信を許可するか、HTTPSを使ってください。";
+"AICompatible_PreviousKeyNotRetained" = "接続先URLを変更すると、以前のAPIキーは引き継がれません。";
+"AICompatible_EndpointHelp" = "HTTPS、または明示的に指定したローカルHTTPの接続先を利用できます。接続先を追加するだけでは通信しません。";
+"AICompatible_RevokeHTTPKey" = "HTTPでの送信許可を解除";
+"AICompatible_ConfirmHTTPKey" = "許可する";
+"AICompatible_ClaudeMessages" = "Claude Messages互換";
+"AICompatible_APIConnection" = "互換APIの接続設定";

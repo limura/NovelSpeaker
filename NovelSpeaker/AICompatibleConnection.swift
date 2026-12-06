@@ -2,6 +2,13 @@ import Foundation
 import Combine
 
 enum AICompatibleEndpoint {
+    private static let geminiHost="generativelanguage.googleapis.com"
+    private static let geminiOpenAIPath="/v1beta/openai"
+
+    static func isGeminiOpenAI(_ url:URL)->Bool {
+        url.scheme=="https" && url.host?.lowercased()==geminiHost && (url.port==nil || url.port==443) && url.path==geminiOpenAIPath
+    }
+
     static func normalized(_ raw:String)throws->URL {
         guard var c=URLComponents(string:raw.trimmingCharacters(in:.whitespacesAndNewlines)),
               let scheme=c.scheme?.lowercased(),["http","https"].contains(scheme),let host=c.host,!host.isEmpty,
@@ -10,24 +17,48 @@ enum AICompatibleEndpoint {
         if scheme=="http",!isLocal(host){throw AIAnalysisError.invalidEndpoint}
         var path=c.percentEncodedPath
         while path.hasSuffix("/"){path.removeLast()}
-        if !path.hasSuffix("/v1"){path+="/v1"}
+        if scheme=="https",host.lowercased()==geminiHost,c.port==nil || c.port==443,
+           path==geminiOpenAIPath || path==geminiOpenAIPath+"/v1" {
+            // Also recover values saved by the old /v1 normalizer.
+            path=geminiOpenAIPath
+        } else if !path.hasSuffix("/v1"){path+="/v1"}
         c.percentEncodedPath=path
         guard let u=c.url else{throw AIAnalysisError.invalidEndpoint};return u
     }
     static func isLocal(_ host:String)->Bool {
         let h=host.lowercased()
         if h=="localhost" || h=="::1" || h=="[::1]" || h.hasSuffix(".local"){return true}
-        let parts=h.split(separator:".").compactMap{Int($0)}
-        guard parts.count==4,parts.allSatisfy({(0...255).contains($0)}) else{return false}
+        let octets=h.split(separator:".",omittingEmptySubsequences:false)
+        guard octets.count==4 else{return false}
+        let parts=octets.compactMap { octet -> Int? in
+            guard let value=Int(octet),(0...255).contains(value),String(value)==octet else{return nil}
+            return value
+        }
+        guard parts.count==4 else{return false}
         return parts[0]==127 || parts[0]==10 || (parts[0]==172 && (16...31).contains(parts[1])) || (parts[0]==192 && parts[1]==168)
     }
-    static func keyPermitted(_ url:URL)->Bool {
-        url.scheme=="https" || ["localhost","127.0.0.1","::1","[::1]"].contains(url.host?.lowercased() ?? "")
+    private static func isLoopback(_ host:String)->Bool {
+        ["localhost","127.0.0.1","::1","[::1]"].contains(host.lowercased())
+    }
+    static func localHTTPKeyConsentTarget(_ url:URL)->String? {
+        guard url.scheme=="http",let host=url.host,isLocal(host),!isLoopback(host) else{return nil}
+        return url.absoluteString
+    }
+    static func localHTTPKeyConsentTarget(_ raw:String)->String? {
+        guard let url=try? normalized(raw) else{return nil}
+        return localHTTPKeyConsentTarget(url)
+    }
+    static func keyPermitted(_ url:URL,consentURL:String?=nil)->Bool {
+        if url.scheme=="https" {return true}
+        guard url.scheme=="http",let host=url.host else{return false}
+        if isLoopback(host) {return true}
+        return localHTTPKeyConsentTarget(url).map{$0==consentURL} ?? false
     }
 }
 enum AICompatibleBackend:String,Codable,CaseIterable {
-    case automatic,standard,lmStudio
-    var label:String {switch self{case .automatic:return NSLocalizedString("IrodoriL10n_Automatic", value: "Automatic", comment: "Irodori and AI interface");case .standard:return NSLocalizedString("IrodoriL10n_Standard_OpenAI_compatible", value: "Standard OpenAI-compatible", comment: "Irodori and AI interface");case .lmStudio:return "LM Studio"}}
+    case automatic,standard,lmStudio,claudeMessages
+    var probesLMStudio:Bool {self == .automatic || self == .lmStudio}
+    var label:String {switch self{case .automatic:return NSLocalizedString("IrodoriL10n_Automatic", value: "Automatic", comment: "Irodori and AI interface");case .standard:return NSLocalizedString("IrodoriL10n_Standard_OpenAI_compatible", value: "Standard OpenAI-compatible", comment: "Irodori and AI interface");case .lmStudio:return "LM Studio";case .claudeMessages:return NSLocalizedString("AICompatible_ClaudeMessages",value:"Claude Messages compatible",comment:"")}}
 }
 struct AIServerCapacity:Codable,Equatable {
     let endpoint:String,modelID:String
@@ -84,14 +115,20 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
     func cancel(){generation=UUID();busyID=nil}
     private func start(_ id:UUID)throws->UUID{try StorefrontFeaturePolicy.requireOptionalFeatures();guard busyID==nil else{throw AIConnectionError.busy};generation=UUID();busyID=id;return generation}
     private func check(_ ticket:UUID)throws{try Task.checkCancellation();guard ticket==generation else{throw CancellationError()}}
-    private func request(_ id:UUID,path:String,body:[String:Any]?=nil)throws->URLRequest {
+    private func request(_ id:UUID,path:String,query:[URLQueryItem]=[],body:[String:Any]?=nil)throws->URLRequest {
         let row=try store.record(id)
         guard row.provider == .openAICompatible,let raw=row.baseURL else{throw AIAnalysisError.invalidEndpoint}
         let base=try AICompatibleEndpoint.normalized(raw)
-        var r=URLRequest(url:base.appendingPathComponent(path));r.setValue("application/json",forHTTPHeaderField:"Accept")
+        guard var destination=URLComponents(url:base.appendingPathComponent(path),resolvingAgainstBaseURL:false) else{throw AIAnalysisError.invalidEndpoint}
+        if !query.isEmpty{destination.queryItems=query}
+        guard let url=destination.url else{throw AIAnalysisError.invalidEndpoint}
+        var r=URLRequest(url:url);r.setValue("application/json",forHTTPHeaderField:"Accept")
+        let claude=row.compatibleBackend == .claudeMessages
+        if claude {r.setValue("2023-06-01",forHTTPHeaderField:"anthropic-version")}
         if let key=try store.apiKey(id),!key.isEmpty {
-            guard AICompatibleEndpoint.keyPermitted(base) else{throw AIAnalysisError.invalidEndpoint}
-            r.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")
+            guard AICompatibleEndpoint.keyPermitted(base,consentURL:row.localHTTPKeyConsentURL) else{throw AIAnalysisError.localHTTPKeyNotAllowed}
+            if claude {r.setValue(key,forHTTPHeaderField:"x-api-key")}
+            else {r.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")}
         }
         if let body {r.httpMethod="POST";r.setValue("application/json",forHTTPHeaderField:"Content-Type");r.httpBody=try JSONSerialization.data(withJSONObject:body)}
         return r
@@ -112,16 +149,30 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
         let ticket=try start(id);defer{if generation==ticket{busyID=nil}}
         var initial=try store.record(id);initial.validatedCompatibleIdentity=nil;try store.update(initial)
         let identity=initial.compatibleSettingsIdentity
-        let (data,status)=try await http.send(request(id,path:"models"));try check(ticket);try Self.checkHTTP(data,status:status)
-        guard let d=try JSONSerialization.jsonObject(with:data) as? [String:Any],let rows=d["data"] as? [[String:Any]],rows.count<=500 else{throw AIConnectionError.invalid_catalog}
-        var models:[AIConnectionModel]=[]
-        for model in rows {
-            guard let modelID=model["id"] as? String,!modelID.isEmpty,modelID.count<=200 else{throw AIConnectionError.invalid_catalog}
-            if let architecture=model["architecture"] as? [String:Any],let output=architecture["output_modalities"] as? [String],!output.contains("text"){continue}
-            // Only explicit default metadata is used. Array order is never a server default.
-            let explicitDefault=AIConnectionModel.explicitDefault(model["is_default"]) || (d["default_model"] as? String)==modelID
-            models.append(.init(id:modelID,name:modelID,efforts:[],isDefault:explicitDefault ? true : nil))
-        }
+        var models:[AIConnectionModel]=[],cursor:String?
+        var seenCursors=Set<String>()
+        let claude=initial.compatibleBackend == .claudeMessages
+        repeat {
+            let query=cursor.map{[URLQueryItem(name:"after_id",value:$0)]} ?? []
+            let (data,status)=try await http.send(request(id,path:"models",query:query))
+            try check(ticket);try Self.checkHTTP(data,status:status)
+            guard try store.record(id).compatibleSettingsIdentity==identity else{throw AIAnalysisError.stale}
+            guard let d=try JSONSerialization.jsonObject(with:data) as? [String:Any],
+                  let rows=d["data"] as? [[String:Any]],rows.count<=500-models.count else{throw AIConnectionError.invalid_catalog}
+            for model in rows {
+                guard let modelID=model["id"] as? String,!modelID.isEmpty,modelID.count<=200 else{throw AIConnectionError.invalid_catalog}
+                if let architecture=model["architecture"] as? [String:Any],let output=architecture["output_modalities"] as? [String],!output.contains("text"){continue}
+                let defaultModel=AIConnectionModel.explicitDefault(model["is_default"]) || (d["default_model"] as? String)==modelID
+                let displayName=claude ? (model["display_name"] as? String).flatMap{(!$0.isEmpty && $0.count<=200) ? $0 : nil} : nil
+                models.append(.init(id:modelID,name:displayName ?? modelID,efforts:[],isDefault:defaultModel))
+            }
+            cursor=nil
+            if claude,d["has_more"] as? Bool==true {
+                guard let next=d["last_id"] as? String,!next.isEmpty,next.count<=200,
+                      seenCursors.count<20,seenCursors.insert(next).inserted else{throw AIConnectionError.invalid_catalog}
+                cursor=next
+            }
+        } while cursor != nil
         guard Set(models.map(\.id)).count==models.count else{throw AIConnectionError.invalid_catalog}
         var row=try store.record(id);guard row.compatibleSettingsIdentity==identity else{throw AIAnalysisError.stale}
         row.updateModels(models);row.status = .connected;row.validatedCompatibleIdentity=identity;try store.update(row)
@@ -130,15 +181,16 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
         row.runtimeCapacity=capacity;try store.update(row)
     }
     private func optionalCapacity(_ row:AIConnectionRecord)async throws->AIServerCapacity? {
-        guard row.provider == .openAICompatible,row.compatibleBackend != .standard,let raw=row.baseURL else{return nil}
+        guard row.provider == .openAICompatible,row.compatibleBackend.probesLMStudio,let raw=row.baseURL else{return nil}
         do {
             let base=try AICompatibleEndpoint.normalized(raw),adapter=AILMStudioMetadataAdapter()
             let host=base.host?.lowercased() ?? ""
+            guard !AICompatibleEndpoint.isGeminiOpenAI(base) else{return nil}
             // Suppress server-specific probes at OpenAI; this does not identify a backend.
             guard host != "openai.com",!host.hasSuffix(".openai.com"),host != "chatgpt.com",!host.hasSuffix(".chatgpt.com") else{return nil}
             var request=URLRequest(url:try adapter.url(base:base));request.setValue("application/json",forHTTPHeaderField:"Accept")
             if let key=try store.apiKey(row.id),!key.isEmpty {
-                guard AICompatibleEndpoint.keyPermitted(base) else{throw AIAnalysisError.invalidEndpoint}
+                guard AICompatibleEndpoint.keyPermitted(base,consentURL:row.localHTTPKeyConsentURL) else{throw AIAnalysisError.localHTTPKeyNotAllowed}
                 request.setValue("Bearer "+key,forHTTPHeaderField:"Authorization")
             }
             let (data,status)=try await http.sendMetadata(request);try Task.checkCancellation()
@@ -164,8 +216,11 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
         let ticket=try start(id);defer{if generation==ticket{busyID=nil}}
         let row=try store.record(id)
         guard !row.modelID.isEmpty,row.models.contains(where:{$0.id==row.modelID}) else{throw AIAnalysisError.noModel}
-        let body:[String:Any]=["model":row.modelID,"messages":[["role":"system","content":prompt.system],["role":"user","content":prompt.user]],"max_tokens":prompt.outputBudget,"stream":false]
-        var inference=try request(id,path:"chat/completions",body:body)
+        let claude=row.compatibleBackend == .claudeMessages
+        let body:[String:Any]=claude
+            ? ["model":row.modelID,"system":prompt.system,"messages":[["role":"user","content":prompt.user]],"max_tokens":prompt.outputBudget,"stream":false]
+            : ["model":row.modelID,"messages":[["role":"system","content":prompt.system],["role":"user","content":prompt.user]],"max_tokens":prompt.outputBudget,"stream":false]
+        var inference=try request(id,path:claude ? "messages" : "chat/completions",body:body)
         inference.timeoutInterval=timeout ?? row.inferenceTimeoutSeconds
         let logStore=diagnostics ?? AIResponseLogStore.shared
         var attemptedDiagnostic=false
@@ -180,6 +235,23 @@ struct AILMStudioMetadataAdapter:AICompatibleMetadataAdapter {
         do {
         let (data,status)=try await http.send(inference);receivedBytes=data.count;receivedResponse=AIResponseLogStore.visibleReply(data);try check(ticket);try Self.checkHTTP(data,status:status)
         guard let d=try JSONSerialization.jsonObject(with:data) as? [String:Any],d["model"] as? String==row.modelID else{throw AIAnalysisError.modelMismatch}
+        if claude {
+            let stop=d["stop_reason"] as? String
+            if stop=="max_tokens" {throw AIAnalysisError.outputLimit}
+            if stop=="refusal" {throw AIAnalysisError.refusal}
+            guard stop=="end_turn",d["type"] as? String=="message",d["role"] as? String=="assistant",
+                  let content=d["content"] as? [[String:Any]],content.allSatisfy({ block in
+                      switch block["type"] as? String {
+                      case "text": return block["text"] is String
+                      case "thinking","redacted_thinking": return true
+                      default: return false
+                      }
+                  }) else{throw AIAnalysisError.incomplete}
+            let text=content.filter{$0["type"] as? String=="text"}.compactMap{$0["text"] as? String}.joined()
+            guard !text.isEmpty,text.utf8.count<=200_000 else{throw AIAnalysisError.incomplete}
+            guard try store.record(id).analysisIdentity==row.analysisIdentity else{throw AIAnalysisError.stale}
+            return text
+        }
         if let choices=d["choices"] as? [[String:Any]],choices.count==1 {
             let message=choices[0]["message"] as? [String:Any] ?? [:]
             if let refusal=message["refusal"] as? String,!refusal.isEmpty{record("refusal",refusal);throw AIAnalysisError.refusal}

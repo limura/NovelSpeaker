@@ -12,8 +12,11 @@ extension AIConnectionHTTP {
     private let session:URLSession
     private let protocolClasses:[AnyClass]?
     static let metadataTimeoutPolicy:(request:TimeInterval,resource:TimeInterval)=(3,5)
+    private static func isInferenceURL(_ url:URL)->Bool {
+        ["/chat/completions","/responses","/messages"].contains(where:url.path.hasSuffix)
+    }
     static func timeoutPolicy(for url:URL,inferenceTimeout:TimeInterval=180)->(request:TimeInterval,resource:TimeInterval) {
-        if url.path.hasSuffix("/chat/completions") || url.path.hasSuffix("/responses") {return(inferenceTimeout,inferenceTimeout)}
+        if Self.isInferenceURL(url) {return(inferenceTimeout,inferenceTimeout)}
         return(30,90)
     }
     private static func makeSession(request:TimeInterval,resource:TimeInterval,protocolClasses:[AnyClass]?=nil)->URLSession {
@@ -27,7 +30,7 @@ extension AIConnectionHTTP {
     }
     func send(_ request:URLRequest) async throws ->(Data,Int) {
         let policy=Self.timeoutPolicy(for:request.url!,inferenceTimeout:request.timeoutInterval)
-        let inference=request.url!.path.hasSuffix("/chat/completions") || request.url!.path.hasSuffix("/responses")
+        let inference=Self.isInferenceURL(request.url!)
         return try await perform(request,policy:policy,dedicated:inference)
     }
     func sendMetadata(_ request:URLRequest)async throws->(Data,Int){try await perform(request,policy:Self.metadataTimeoutPolicy,dedicated:true)}

@@ -3280,7 +3280,7 @@ First release.
 "IrodoriCatalog_ImportProgress" = "Download progress";
 
 "AIConnection_AddChatGPTPaid" = "Connect to ChatGPT (paid subscription required)";
-"AIConnection_AddCompatible" = "Add an OpenAI-compatible connection";
+"AIConnection_AddCompatible" = "Add a compatible API connection";
 
 /* Irodori and AI analysis: prompts, diagnostics, and interface. */
 "IrodoriL10n_LM_Studio_OpenAI_compatible" = "LM Studio / OpenAI-compatible";
@@ -4609,3 +4609,14 @@ First release.
 "ManualDialogue_ManagedBackupUnsupported" = "This operation cannot preserve the dialogue review state for a managed book. Nothing was copied or restored.";
 "SettingsViewController_RestoreBackupFromFiles" = "Restore from a Backup File…";
 "Dialogue_AccessibilityLabelFormat" = "%@. %@";
+
+"OperationError_Title" = "Could not complete the operation";
+"AICompatible_AllowHTTPKey" = "Allow sending the API key over HTTP";
+"AICompatible_HTTPKeyWarning" = "HTTP does not encrypt the API key or novel text you send. Use a key dedicated to your local server on a trusted network you control. Changing the connection URL resets this permission.";
+"AICompatible_HTTPKeyNotAllowed" = "To use an API key with this local HTTP server, allow sending the key without encryption in the connection settings or use HTTPS.";
+"AICompatible_PreviousKeyNotRetained" = "Changing the connection URL does not carry over the previous API key.";
+"AICompatible_EndpointHelp" = "Use HTTPS or an explicitly specified local HTTP server. Adding a connection does not contact the server.";
+"AICompatible_RevokeHTTPKey" = "Revoke permission to send the key over HTTP";
+"AICompatible_ConfirmHTTPKey" = "Allow";
+"AICompatible_ClaudeMessages" = "Claude Messages compatible";
+"AICompatible_APIConnection" = "Compatible API connection";

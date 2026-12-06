@@ -274,6 +274,7 @@ actor IrodoriModelInstaller {
     @Published var downloadingID: String?
     @Published var canPause=false
     @Published var status=""
+    @Published var failure:String?
     @Published var received:UInt64=0
     @Published var expected:UInt64=0
     private let store: IrodoriModelCatalogStore
@@ -287,7 +288,7 @@ actor IrodoriModelInstaller {
     }
     private var work:Task<Void,Never>?
     private var operationID=UUID()
-    func load() {Task {let value=await store.catalog();do {try value.validate(context:context,approved:approved);entries=value.models;await updateInstalled()} catch {status=error.localizedDescription;entries=[]}}}
+    func load() {Task {let value=await store.catalog();do {try value.validate(context:context,approved:approved);entries=value.models;await updateInstalled()} catch {status="";failure=error.localizedDescription;entries=[]}}}
     private func updateInstalled() async {
         #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
@@ -313,7 +314,7 @@ actor IrodoriModelInstaller {
             guard !Task.isCancelled else {return}
             let accepted=await store.accept(config.irodoriModelCatalogData)
             let value=await store.catalog()
-            do {try value.validate(context:context,approved:approved);entries=value.models;await updateInstalled()} catch {entries=[];status=error.localizedDescription;return}
+            do {try value.validate(context:context,approved:approved);entries=value.models;await updateInstalled()} catch {entries=[];status="";failure=error.localizedDescription;return}
             status=accepted ? NSLocalizedString("IrodoriUI_CatalogUpdated", comment: "") : NSLocalizedString("IrodoriUI_UsingKnownCatalog", comment: "")
         }
     }
@@ -326,7 +327,7 @@ actor IrodoriModelInstaller {
                 if agree {try await installer.agree(entry,key:entry.consentKey)}
                 _ = try await installer.download(entry, selectIfUnconfigured: true) { [weak self] bytes in Task { @MainActor in if let self,self.busy,self.canPause,self.operationID == operation {self.received=bytes} } }
                 await updateInstalled();status=NSLocalizedString(selectedID == entry.id ? "IrodoriUI_DownloadInUse" : "IrodoriUI_DownloadSaved", comment: "")
-            } catch {status=Task.isCancelled ? NSLocalizedString("IrodoriUI_DownloadPaused", comment: "") : error.localizedDescription}
+            } catch {if Task.isCancelled || error is CancellationError {status=NSLocalizedString("IrodoriUI_DownloadPaused", comment: "")} else {status="";failure=error.localizedDescription}}
         }
     }
     func use(_ entry:IrodoriModelCatalog.Entry) {
@@ -334,7 +335,7 @@ actor IrodoriModelInstaller {
         work=Task {
             defer {busy=false;work=nil}
             do {try await installer.adopt(entry);await updateInstalled();status=NSLocalizedString("IrodoriUI_Selected", comment: "")}
-            catch {status=error.localizedDescription}
+            catch {status="";failure=error.localizedDescription}
         }
     }
     func remove(_ entry: IrodoriModelCatalog.Entry) {
@@ -342,7 +343,7 @@ actor IrodoriModelInstaller {
         work = Task {
             defer { busy = false; work = nil }
             do { try await installer.removeDownloaded(entry); await updateInstalled(); status = NSLocalizedString("IrodoriUI_Deleted", comment: "") }
-            catch { await updateInstalled(); status = NSLocalizedString("IrodoriUI_DeleteFailed", comment: "") + error.localizedDescription }
+            catch { await updateInstalled(); status = ""; failure = NSLocalizedString("IrodoriUI_DeleteFailed", comment: "") + error.localizedDescription }
         }
     }
     func pause() {work?.cancel()}
@@ -413,6 +414,7 @@ struct IrodoriModelCatalogView: View {
             }
             Section { IrodoriManualModelImportButton(onImported: { model.load() }).disabled(model.busy) }
         }.navigationTitle("IrodoriUI_GetModels").onAppear { model.load() }
+        .operationErrorAlert($model.failure)
         .onDisappear { if details == nil && terms == nil { model.pause() } }
         .onReceive(NotificationCenter.default.publisher(for: StorefrontFeaturePolicy.changed)) { _ in
             if StorefrontFeaturePolicy.isRestricted { model.pause() }

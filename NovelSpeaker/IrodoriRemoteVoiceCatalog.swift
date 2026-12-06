@@ -186,6 +186,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
 @MainActor final class IrodoriRemoteCatalogModel: NSObject, ObservableObject, AVAudioPlayerDelegate {
     @Published var entries: [IrodoriRemoteCatalogEntry] = []
     @Published var status = ""
+    @Published var operationFailure: String?
     @Published private(set) var listRevision = 0
     @Published var busyID: String?
     @Published var auditionID: String?
@@ -223,7 +224,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     }
     func load() {
         guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
-        active=true;cancel();guard let client else {status=IrodoriCatalogError.unconfigured.localizedDescription;return}
+        active=true;cancel();guard let client else {operationFailure=IrodoriCatalogError.unconfigured.localizedDescription;return}
         busyID="list";let token=generation
         job=Task { [weak self] in
             guard let self else{return}
@@ -236,7 +237,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
                 batchResults=batchResults.filter{available[$0.key] != nil}
                 batchLabel=lastBatch.isEmpty ? "" : String(format: NSLocalizedString("IrodoriL10n_Downloaded_Incomplete_items_can_be_retried", value: "Downloaded: %@ / %@. Incomplete items can be retried.", comment: "Irodori and AI interface"), String(describing: lastBatch.filter{completedImports.contains($0.id)}.count), String(describing: lastBatch.count))
                 listRevision += 1;reloadAdded();status=""
-            } catch {if active,generation==token {status=message(error)}}
+            } catch {if active,generation==token,!Task.isCancelled,!(error is CancellationError),(error as? URLError)?.code != .cancelled {operationFailure=message(error)}}
         }
     }
     private func message(_ error: Error) -> String {
@@ -265,7 +266,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
                 try AVAudioSession.sharedInstance().setActive(true);ownsAudioSession=true
                 let player=try AVAudioPlayer(data:data);guard player.duration>0,player.duration<=120 else{throw IrodoriCatalogError.invalid}
                 self.player=player;player.delegate=self;guard player.play() else{throw IrodoriCatalogError.invalid};status=""
-            }catch {if active,generation==token {cancel();status=message(error)}}
+            }catch {if active,generation==token,!Task.isCancelled,!(error is CancellationError),(error as? URLError)?.code != .cancelled {cancel();operationFailure=message(error)}}
         }
     }
     func canImport(_ entry:IrodoriRemoteCatalogEntry) -> Bool {(configuration?.development == true && entry.termsStatus == "pending") || (entry.termsStatus == "approved" && entry.hasLicense)}
@@ -277,7 +278,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !committingImport else{return}
         dismissBatchCompletion();cancel()
-        guard let client,!targets.isEmpty,Set(targets.map(\.id)).count==targets.count,targets.allSatisfy(canImport) else{status=IrodoriCatalogError.terms.localizedDescription;return}
+        guard let client,!targets.isEmpty,Set(targets.map(\.id)).count==targets.count,targets.allSatisfy(canImport) else{operationFailure=IrodoriCatalogError.terms.localizedDescription;return}
         lastBatch=targets;for entry in targets{completedImports.remove(entry.id);batchResults.removeValue(forKey:entry.id)}
         let token=generation;busyID=targets[0].id;batchLabel="0 / \(targets.count)"
         job=Task { [weak self] in
@@ -294,6 +295,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
                 let acquired = targets.filter{completedImports.contains($0.id)}.count
                 batchLabel=String(format: NSLocalizedString("IrodoriL10n_Downloaded_Incomplete_items_can_be_retried_0f1a66", value: "Downloaded: %@ / %@. Incomplete items can be retried.", comment: "Irodori and AI interface"), String(describing: acquired), String(describing: targets.count))
                 if reportCompletion && !interrupted {batchCompletion = .init(acquired: acquired, failed: targets.count - acquired)}
+                else if !interrupted, acquired == 0 { operationFailure = targets.first.flatMap { batchResults[$0.id] } }
             }
         }
     }
@@ -320,7 +322,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         try Task.checkCancellation();guard active,generation==token else{throw CancellationError()}
     }
     nonisolated func audioPlayerDidFinishPlaying(_ player:AVAudioPlayer,successfully flag:Bool) {Task{@MainActor [weak self] in guard let self,self.player===player else{return};self.cancel()}}
-    nonisolated func audioPlayerDecodeErrorDidOccur(_ player:AVAudioPlayer,error:Error?) {Task{@MainActor [weak self] in guard let self,self.player===player else{return};self.cancel();self.status=error?.localizedDescription ?? IrodoriCatalogError.invalid.localizedDescription}}
+    nonisolated func audioPlayerDecodeErrorDidOccur(_ player:AVAudioPlayer,error:Error?) {Task{@MainActor [weak self] in guard let self,self.player===player else{return};self.cancel();self.operationFailure=error?.localizedDescription ?? IrodoriCatalogError.invalid.localizedDescription}}
 }
 
 @available(iOS 16,*) struct IrodoriRemoteVoiceCatalogView: View {
@@ -341,7 +343,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     var body:some View {
         List {
             if model.configuration?.development == true {Section {HStack(alignment:.top){Image(systemName:"exclamationmark.triangle");Text("IrodoriCatalog_Development").fixedSize(horizontal:false,vertical:true)}.font(.footnote)}}
-            if model.entries.isEmpty && !model.status.isEmpty {Section {Text(model.status).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("IrodoriCatalogStatus");Button("IrodoriCatalog_Retry"){model.load()}.disabled(model.busyID != nil).accessibilityIdentifier("IrodoriCatalogReload")}}
+            if model.entries.isEmpty && model.busyID == nil {Section {Button("IrodoriCatalog_Retry"){model.load()}.disabled(model.busyID != nil).accessibilityIdentifier("IrodoriCatalogReload")}}
             if !model.entries.isEmpty {Section {Text(String(format:NSLocalizedString("IrodoriCatalog_Count",comment:""),model.entries.count)).accessibilityIdentifier("IrodoriCatalogCount")}}
             ForEach(model.entries) {entry in
                 HStack(alignment:.center,spacing:8) {
@@ -417,9 +419,11 @@ final class IrodoriCatalogClient: @unchecked Sendable {
             _ in Button("OK", role: .cancel) {}
         } message: { result in
             if result.failed > 0 {
-                Text(String(format: NSLocalizedString("IrodoriCatalog_BatchFailedCount", comment: ""), String(result.failed)))
+                let count = String(format: NSLocalizedString("IrodoriCatalog_BatchFailedCount", comment: ""), String(result.failed))
+                Text(model.status.isEmpty ? count : count + "\n" + model.status)
             }
         }
+        .operationErrorAlert($model.operationFailure)
         .onChange(of: model.batchCompletion) { result in
             batchCompletion = result
             showBatchCompletion = result != nil
@@ -429,7 +433,6 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         .overlay(alignment:.top) {
             if !model.entries.isEmpty && !model.status.isEmpty {
                 VStack(alignment:.leading,spacing:8) {
-                    Text(model.status).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("IrodoriCatalogStatus")
                     HStack {
                         Button("IrodoriCatalog_Retry"){model.load()}.disabled(model.busyID != nil).accessibilityIdentifier("IrodoriCatalogReload")
                         Spacer()

@@ -79,14 +79,16 @@ struct IrodoriManualModelImportButton: View {
     @State private var importing = false
     @State private var importerVisible = false
     @State private var status = ""
+    @State private var failure: String?
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             Button("IrodoriUI_ImportOtherModel") { importerVisible = true }.accessibilityIdentifier("IrodoriManualModelImport")
             if !status.isEmpty { Text(status) }
         }.disabled(importing)
+        .operationErrorAlert($failure)
         .fileImporter(isPresented: $importerVisible, allowedContentTypes: [.data]) { result in
             switch result {
-            case .failure(let error): status = error.localizedDescription
+            case .failure(let error): if !(error is CancellationError), (error as? CocoaError)?.code != .userCancelled { status = ""; failure = error.localizedDescription }
             case .success(let source):
                 importing = true; status = NSLocalizedString("IrodoriL10n_Importing", value: "Importing…", comment: "Irodori and AI interface")
                 let isModel = true
@@ -121,7 +123,7 @@ struct IrodoriManualModelImportButton: View {
                             var latest = IrodoriConfiguration.current
                             latest.model = url.lastPathComponent
                             latest.save(); config = latest; onImported(); status = NSLocalizedString("IrodoriSettings_Imported", comment: "主モデルを取り込みました")
-                        case .failure(let error): status = error.localizedDescription
+                        case .failure(let error): if !(error is CancellationError), (error as? CocoaError)?.code != .userCancelled { status = ""; failure = error.localizedDescription }
                         }
                     }
                 }

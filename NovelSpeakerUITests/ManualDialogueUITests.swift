@@ -1131,8 +1131,10 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         app.navigationBars.buttons["閉じる"].tap()
         openModelInfo(currentID, app)
         let current = app.buttons["IrodoriModelDelete-" + currentID]; reveal(current, in: app); current.tap(); app.alerts.buttons["削除"].tap()
-        let rejected = app.staticTexts["IrodoriModelStatus"]
-        reveal(rejected, in: app); XCTAssertTrue(rejected.label.hasPrefix("削除できませんでした"))
+        let rejected = app.alerts["操作を完了できませんでした"]
+        XCTAssertTrue(rejected.waitForExistence(timeout: 5))
+        XCTAssertTrue(rejected.staticTexts.allElementsBoundByIndex.contains { $0.label.hasPrefix("削除できませんでした") })
+        rejected.buttons["OK"].tap()
         openModelInfo(unusedID, app)
         reveal(unused, in: app); unused.tap(); app.alerts.buttons["削除"].tap()
         let deleted = app.staticTexts["IrodoriModelStatus"]; reveal(deleted, in: app)
@@ -2290,11 +2292,23 @@ extension IrodoriVoiceRegistrationUITests {
         let details = registeredVoiceRow("登録済みの声B", in: app).buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriDetails-")).firstMatch
         reveal(details, in: app); details.tap()
         let name = app.textFields["IrodoriDetailName"]; XCTAssertTrue(name.waitForExistence(timeout: 5)); screenshot("details-top-save-and-editable-name")
-        replace(name, text: ""); app.buttons["IrodoriDetailSave"].tap()
-        XCTAssertTrue(app.descendants(matching: .any).matching(identifier: "IrodoriDetailError").firstMatch.waitForExistence(timeout: 5)); XCTAssertTrue(name.exists)
+        func replaceDetailName(_ text: String) {
+            let count = (name.value as? String)?.count ?? 0
+            // Tap beyond the short fixture name, then delete from the end.
+            name.coordinate(withNormalizedOffset: CGVector(dx: 0.85, dy: 0.5)).tap()
+            if count > 0 { name.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: count)) }
+            if !text.isEmpty { name.typeText(text); XCTAssertEqual(name.value as? String, text) }
+        }
+        replaceDetailName("")
+        XCTAssertNotEqual(name.value as? String, "登録済みの声B")
+        app.buttons["IrodoriDetailSave"].tap()
+        let failure = app.alerts.firstMatch
+        XCTAssertTrue(failure.waitForExistence(timeout: 5), app.debugDescription)
+        XCTAssertTrue(failure.staticTexts.allElementsBoundByIndex.contains { $0.label.contains("声の名前を入力") })
+        failure.buttons["OK"].tap(); XCTAssertTrue(name.exists)
         app.buttons["IrodoriDetailCancel"].tap(); XCTAssertTrue(app.alerts["名前の変更を破棄しますか？"].waitForExistence(timeout: 5)); app.alerts.buttons["編集を続ける"].tap()
-        replace(name, text: "登録済みの声B"); app.buttons["IrodoriDetailSave"].tap(); XCTAssertTrue(details.waitForExistence(timeout: 5))
-        details.tap(); replace(name, text: "破棄する名前"); app.buttons["IrodoriDetailCancel"].tap(); app.alerts.buttons["変更を破棄"].tap()
+        replaceDetailName("登録済みの声B"); app.buttons["IrodoriDetailSave"].tap(); XCTAssertTrue(details.waitForExistence(timeout: 5))
+        details.tap(); replaceDetailName("破棄する名前"); app.buttons["IrodoriDetailCancel"].tap(); app.alerts.buttons["変更を破棄"].tap()
         XCTAssertTrue(registeredVoiceRow("登録済みの声B", in: app).exists); screenshot("detail-save-and-explicit-discard")
     }
     func testClarityPeopleNarrationNameInlinePreviewsAndNoNarrationRename() { checkClarityPeople(english: false) }
@@ -2456,9 +2470,9 @@ extension IrodoriVoiceRegistrationUITests {
             screenshot("creator-file-picker-ZIP-count-"+String(expected));app.buttons["閉じる"].tap()
         }
         selectZIP(prefix:"IrodoriVoice-invalid")
-        let status=app.staticTexts["IrodoriVoiceStatus"];XCTAssertTrue(status.waitForExistence(timeout:8))
-        expectation(for:NSPredicate(format:"NOT (label CONTAINS %@)","完成した声を一覧に登録しました"),evaluatedWith:status);waitForExpectations(timeout:8)
-        XCTAssertFalse(status.label.isEmpty); screenshot("creator-file-picker-invalid-ZIP-error")
+        let failure=app.alerts["声の操作を完了できませんでした"]
+        XCTAssertTrue(failure.waitForExistence(timeout:8)); XCTAssertEqual(failure.buttons.count,1)
+        screenshot("creator-file-picker-invalid-ZIP-error"); failure.buttons["OK"].tap()
     }
 }
 
@@ -2524,7 +2538,7 @@ extension IrodoriVoiceRegistrationUITests {
         screenshot(english ? "speaker-management-English-large":"speaker-management-created")
         linked.tap();let close=app.buttons["IrodoriSpeakerSettingsClose"];XCTAssertTrue(close.waitForExistence(timeout:5));XCTAssertTrue(app.staticTexts["声Bから作成した話者"].exists);close.tap()
         reveal(create,in:app);create.tap();reveal(name,in:app);replace(name,text:"声Bから作成した話者");app.buttons["IrodoriSpeakerConfirm"].tap()
-        let error=app.descendants(matching:.any)["IrodoriSpeakerError"];XCTAssertTrue(error.waitForExistence(timeout:5))
+        let error=app.alerts["操作を完了できませんでした"];XCTAssertTrue(error.waitForExistence(timeout:5));error.buttons["OK"].tap()
         replace(name,text:"同じ声の別話者");app.buttons["IrodoriSpeakerConfirm"].tap()
         reveal(app.staticTexts["IrodoriSpeakerCreated"],in:app);XCTAssertTrue(app.staticTexts["IrodoriSpeakerCreated"].waitForExistence(timeout:5));XCTAssertEqual(app.buttons.matching(NSPredicate(format:"identifier BEGINSWITH %@","IrodoriOpenSpeaker-")).count,2)
         app.buttons["IrodoriDetailCancel"].tap();XCTAssertTrue(manage.waitForExistence(timeout:5))
@@ -2815,8 +2829,9 @@ final class IrodoriRemoteCatalogUITests: XCTestCase {
         shot("catalog-removed-selected-before-fetch")
         let selectedImport=app.buttons["IrodoriCatalogBatchImport"];XCTAssertTrue(selectedImport.isEnabled);XCTAssertTrue(selectedImport.label.contains("1件"));selectedImport.tap()
         let alert=app.alerts["選択した声を取得しますか？"];XCTAssertTrue(alert.waitForExistence(timeout:3));alert.buttons["取得する"].tap()
-        let status=app.staticTexts["IrodoriCatalogStatus"];XCTAssertTrue(status.waitForExistence(timeout:8));XCTAssertTrue(status.label.contains("削除または更新"))
-        shot("catalog-404-reload-guidance")
+        let failure=app.alerts.firstMatch;XCTAssertTrue(failure.waitForExistence(timeout:8))
+        XCTAssertTrue(failure.staticTexts.allElementsBoundByIndex.contains { $0.label.contains("削除または更新") })
+        shot("catalog-404-reload-guidance");failure.buttons["OK"].tap()
         let reload=app.buttons["IrodoriCatalogReload"];XCTAssertTrue(reload.waitForExistence(timeout:3));reload.tap()
         let get=app.buttons["IrodoriCatalogBatchImport"]
         let zero=NSPredicate(format:"label CONTAINS %@", "0件");expectation(for:zero,evaluatedWith:get);waitForExpectations(timeout:10)
@@ -2973,9 +2988,10 @@ extension AIConnectionSettingsUITests {
         let app=launch();app.buttons["AIConnectionAdd"].tap();app.staticTexts["ChatGPT"].tap()
         let field=app.textFields["AIInferenceTimeoutMinutes"]
         for _ in 0..<6 {if field.isHittable{break};app.swipeUp()}
-        field.tap();field.typeText(String(repeating:XCUIKeyboardKey.delete.rawValue,count:3))
+        field.tap();field.typeKey("a",modifierFlags:.command);field.typeText("0")
+        XCTAssertEqual(field.value as? String,"0")
         app.navigationBars.buttons.element(boundBy:0).tap()
-        XCTAssertTrue(app.staticTexts["AIInferenceTimeoutNotSaved"].waitForExistence(timeout:3))
+        XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout:5));app.alerts.buttons["OK"].tap()
         app.staticTexts["ChatGPT"].tap()
         for _ in 0..<6 {if field.isHittable{break};app.swipeUp()}
         XCTAssertEqual(field.value as? String,"3.0")
@@ -3142,8 +3158,72 @@ extension AIConnectionSettingsUITests {
         XCTAssertFalse(app.buttons["名前を保存"].exists);app.navigationBars.buttons.element(boundBy:0).tap()
         app.staticTexts["人工の接続"].tap();XCTAssertTrue(app.navigationBars.staticTexts["AIの接続設定（人工の接続）"].exists)
         name.tap();name.typeKey("a",modifierFlags:.command);name.typeText(XCUIKeyboardKey.delete.rawValue)
-        app.navigationBars.buttons.element(boundBy:0).tap();XCTAssertTrue(app.staticTexts["AIConnectionDraftNotSaved"].waitForExistence(timeout:3));app.staticTexts["人工の接続"].tap()
+        app.navigationBars.buttons.element(boundBy:0).tap();XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout:3));app.alerts.buttons["OK"].tap();app.staticTexts["人工の接続"].tap()
         XCTAssertEqual(name.value as? String,"人工の接続");XCTAssertFalse(app.buttons["AIConnectionCancel"].exists)
+    }
+    func testCanAddClaudeMessagesCompatibleConnection() {
+        let app=launch()
+        app.buttons["AICompatibleAdd"].tap()
+        let picker=app.buttons["AICompatibleBackend"]
+        XCTAssertTrue(picker.waitForExistence(timeout:5));picker.tap()
+        let claude=app.buttons["Claude Messages互換"]
+        XCTAssertTrue(claude.waitForExistence(timeout:5));claude.tap()
+        let url=app.textFields["AICompatibleURL"]
+        url.tap();url.typeText("https://fixture.invalid")
+        app.buttons["AICompatibleSave"].tap()
+        XCTAssertTrue(app.staticTexts["Claude Messages互換"].waitForExistence(timeout:5))
+    }
+
+    func testAddingLocalHTTPKeyRequiresAnExplicitOptIn() {
+        let app=launch()
+        app.buttons["AICompatibleAdd"].tap()
+        let url=app.textFields["AICompatibleURL"]
+        XCTAssertTrue(url.waitForExistence(timeout:5))
+        url.tap();url.typeText("http://172.21.139.109:8000")
+        let allow=app.buttons["AICompatibleAllowHTTPKey"]
+        for _ in 0..<4 where !allow.isHittable { app.swipeUp() }
+        XCTAssertTrue(allow.exists); XCTAssertTrue(allow.label.contains("送信を許可"))
+        let key=app.secureTextFields.firstMatch
+        for _ in 0..<4 where !key.isHittable {app.swipeDown()}
+        key.tap();key.typeText("UI_TEST_ONLY")
+        app.buttons["AICompatibleSave"].tap()
+        let error=app.alerts.firstMatch
+        XCTAssertTrue(error.waitForExistence(timeout:5))
+        XCTAssertTrue(error.staticTexts.allElementsBoundByIndex.contains{$0.label.contains("HTTPでの送信を許可")})
+        error.buttons["OK"].tap()
+        for _ in 0..<4 where !allow.isHittable {app.swipeUp()}
+        if app.keyboards.firstMatch.exists { app.swipeUp() }
+        for _ in 0..<4 where !allow.isHittable {app.swipeDown()}
+        XCTAssertTrue(allow.isHittable,app.debugDescription)
+        allow.tap()
+        let confirmation=app.alerts.firstMatch
+        XCTAssertTrue(confirmation.waitForExistence(timeout:5),app.debugDescription)
+        XCTAssertTrue(confirmation.staticTexts.allElementsBoundByIndex.contains{$0.label.contains("暗号化されません")})
+        confirmation.buttons["許可する"].tap()
+        let enabled=NSPredicate(format:"label CONTAINS %@", "許可を解除")
+        expectation(for:enabled,evaluatedWith:allow);waitForExpectations(timeout:5)
+        app.buttons["AICompatibleSave"].tap()
+        XCTAssertTrue(url.waitForNonExistence(timeout:5))
+        app.staticTexts["LM Studio / OpenAI互換"].tap()
+        for _ in 0..<4 where !allow.isHittable {app.swipeUp()}
+        XCTAssertTrue(allow.label.contains("許可を解除"))
+    }
+
+    func testCompatibleUnauthorizedRefreshPresentsOKAlertWithoutScrolling() {
+        let app=launch(["-AIConnectionTestingCompatible","-AIConnectionTestingUnauthorized"])
+        app.staticTexts["LM Studio / OpenAI互換"].tap()
+        let refresh=app.buttons["AICompatibleModels"]
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+        for _ in 0..<4 where !refresh.isHittable { app.swipeUp() }
+        for _ in 0..<2 {
+            refresh.tap()
+            let alert=app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            XCTAssertEqual(alert.buttons.count, 1)
+            XCTAssertTrue(alert.staticTexts.allElementsBoundByIndex.contains { $0.label.contains("HTTP 401/403") })
+            alert.buttons["OK"].tap()
+            XCTAssertFalse(alert.exists)
+        }
     }
     func testValidatedRefreshEnablesShortTestAndEndpointEditInvalidatesIt() {
         let app=launch(["-AIConnectionTestingCompatible"]);app.staticTexts["LM Studio / OpenAI互換"].tap()
@@ -3231,7 +3311,10 @@ extension AIInferenceUITests {
         XCTAssertTrue(app.buttons["AIReviewResume"].waitForExistence(timeout:8));app.buttons["AIReviewResume"].tap()
         XCTAssertTrue(app.textViews["AIQuoteReviewText"].waitForExistence(timeout:8))
         XCTAssertFalse(app.buttons["AIAnalysisApply"].isEnabled)
-        XCTAssertTrue(app.staticTexts["AIAnalysisMessage"].label.contains("適用を保留"))
+        let failure = app.alerts["操作を完了できませんでした"]
+        XCTAssertTrue(failure.waitForExistence(timeout: 5))
+        XCTAssertTrue(failure.staticTexts.allElementsBoundByIndex.contains { $0.label.contains("適用を保留") })
+        failure.buttons["OK"].tap()
         app.buttons["接続・送信設定"].tap();app.buttons["以前の推測結果を破棄"].tap()
         XCTAssertTrue(app.alerts["以前の推測結果を破棄しますか？"].waitForExistence(timeout:3));app.alerts.buttons["破棄"].tap()
         XCTAssertFalse(app.buttons["AIReviewResume"].exists)
@@ -3676,7 +3759,7 @@ extension AIConnectionSettingsUITests {
         let app=launch(["-AIConnectionTestingPCCIneligible"])
         XCTAssertFalse(app.buttons["AIPCCAdd"].exists)
         XCTAssertTrue(app.buttons["AIConnectionAdd"].label.contains("有料サブスクリプションが必要"))
-        XCTAssertEqual(app.buttons["AICompatibleAdd"].label,"OpenAI互換の接続先を追加")
+        XCTAssertEqual(app.buttons["AICompatibleAdd"].label,"互換APIの接続先を追加")
     }
     func testPCCRegistrationDisablesAddAndDeleteReenablesIt() {
         let app=launch(["-AIConnectionTestingPCCEligible"])
@@ -3696,7 +3779,7 @@ extension AIConnectionSettingsUITests {
         XCTAssertTrue(paid.label.contains("有料サブスクリプションが必要"));XCTAssertTrue(paid.isHittable)
         let compatible=app.buttons["AICompatibleAdd"]
         if !compatible.isHittable{app.swipeUp()}
-        XCTAssertEqual(compatible.label,"OpenAI互換の接続先を追加");XCTAssertTrue(compatible.isHittable)
+        XCTAssertEqual(compatible.label,"互換APIの接続先を追加");XCTAssertTrue(compatible.isHittable)
         let attachment=XCTAttachment(screenshot:app.screenshot());attachment.name="AI-connection-labels-AX-XXXL";attachment.lifetime = .keepAlways;add(attachment)
     }
 }
@@ -3717,7 +3800,7 @@ extension AIConnectionSettingsUITests {
         app.launch()
         XCTAssertTrue(app.buttons["AIConnectionAdd"].waitForExistence(timeout:20))
         XCTAssertEqual(app.buttons["AIConnectionAdd"].label,"Connect to ChatGPT (paid subscription required)")
-        XCTAssertEqual(app.buttons["AICompatibleAdd"].label,"Add an OpenAI-compatible connection")
+        XCTAssertEqual(app.buttons["AICompatibleAdd"].label,"Add a compatible API connection")
     }
 }
 
@@ -5474,6 +5557,8 @@ extension IntegratedDialogueUITests {
             XCTAssertTrue(send.waitForExistence(timeout:10));send.tap()
         }
         submit()
+        XCTAssertTrue(app.alerts.buttons["OK"].waitForExistence(timeout: 15))
+        app.alerts.buttons["OK"].tap()
         let diagnostic=app.buttons["AIBatchFailureDiagnostics"]
         for _ in 0..<7 where !diagnostic.isHittable {app.swipeUp()}
         XCTAssertTrue(diagnostic.waitForExistence(timeout:12),app.debugDescription)

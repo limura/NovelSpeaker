@@ -25,6 +25,7 @@ import SwiftUI
     var editingID:UUID? = nil
     @Environment(\.dismiss) private var dismiss
     @State private var url=""
+    @State private var httpKeyConsentURL:String?
     @State private var key=""
     @State private var context=""
     @State private var backend:AICompatibleBackend = .automatic
@@ -33,7 +34,7 @@ import SwiftUI
     var body:some View {
         NavigationStack {
             Form {
-                Section(NSLocalizedString("IrodoriL10n_LM_Studio_OpenAI_compatible", value: "LM Studio / OpenAI-compatible", comment: "Irodori and AI interface")) {
+                Section("AICompatible_APIConnection") {
                     TextField(NSLocalizedString("IrodoriL10n_Server_URL", value: "Server URL", comment: "Irodori and AI interface"),text:$url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityIdentifier("AICompatibleURL")
                     SecureField(editingID==nil ? NSLocalizedString("IrodoriL10n_API_key_only_if_required_by_the_server", value: "API key (only if required by the server)", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_New_API_key_leave_empty_to_keep_it_only_for_the_same_URL", value: "New API key (leave empty to keep it only for the same URL)", comment: "Irodori and AI interface"),text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
                     if editingID != nil {Toggle(NSLocalizedString("IrodoriL10n_Delete_saved_API_key", value: "Delete saved API key", comment: "Irodori and AI interface"),isOn:$clearKey)}
@@ -43,17 +44,21 @@ import SwiftUI
                         Text(NSLocalizedString("IrodoriL10n_The_loaded_capacity_reported_by_the_server_takes_priority_Otherwise", value: "The loaded capacity reported by the server takes priority. Otherwise this fallback is used, or 8,192 if empty. This does not change the server's load settings.", comment: "Irodori and AI interface")).font(.footnote)
                     }
                     
-                    Text(NSLocalizedString("IrodoriL10n_Only_HTTPS_or_an_explicitly_specified_local_connection_is_allowed_HT", value: "Only HTTPS or an explicitly specified local connection is allowed. HTTP is not encrypted. API keys may be sent over HTTP only to loopback on this device. Adding a connection does not contact the server.", comment: "Irodori and AI interface")).font(.footnote)
+                    AICompatibleHTTPKeyOption(urlText:url,consentURL:$httpKeyConsentURL)
+                    Text("AICompatible_EndpointHelp").font(.footnote)
                 }
-                if let error{Text(error).foregroundStyle(.red)}
-            }.navigationTitle(editingID == nil ? NSLocalizedString("IrodoriL10n_Add_connection", value: "Add connection", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Edit_connection", value: "Edit connection", comment: "Irodori and AI interface"))
+            }.scrollDismissesKeyboard(.interactively).navigationTitle(editingID == nil ? NSLocalizedString("IrodoriL10n_Add_connection", value: "Add connection", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Edit_connection", value: "Edit connection", comment: "Irodori and AI interface"))
                 .toolbar {
                     ToolbarItem(placement:.cancellationAction){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){dismiss()}}
                     ToolbarItem(placement:.confirmationAction){Button(editingID == nil ? NSLocalizedString("IrodoriL10n_Add", value: "Add", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Save", value: "Save", comment: "Irodori and AI interface")){
-                        do{let raw=context.trimmingCharacters(in:.whitespacesAndNewlines);let size=raw.isEmpty ? nil : Int(raw);guard raw.isEmpty || size != nil else{throw AIAnalysisError.contextLimit};if let editingID{try store.updateCompatible(editingID,baseURL:url,key:clearKey ? "" : (key.isEmpty ? nil : key),context:size,backend:backend)}else{_ = try store.addCompatible(baseURL:url,key:key,context:size,backend:backend)};key="";dismiss()}
+                        do{let raw=context.trimmingCharacters(in:.whitespacesAndNewlines);let size=raw.isEmpty ? nil : Int(raw);guard raw.isEmpty || size != nil else{throw AIAnalysisError.contextLimit};if let editingID{try store.updateCompatible(editingID,baseURL:url,key:clearKey ? "" : (key.isEmpty ? nil : key),context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))}else{_ = try store.addCompatible(baseURL:url,key:key,context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))};key="";dismiss()}
                         catch{self.error=AIChatGPTConnection.errorMessage(error)}
                     }.accessibilityIdentifier("AICompatibleSave")}
-                }.onAppear{if let editingID,let row=try? store.record(editingID){url=row.baseURL ?? "";context=row.contextLimit.map(String.init) ?? "";backend=row.compatibleBackend}}
+                }.onAppear{if let editingID,let row=try? store.record(editingID){url=row.baseURL ?? "";httpKeyConsentURL=row.localHTTPKeyConsentURL;context=row.contextLimit.map(String.init) ?? "";backend=row.compatibleBackend}}
+                .onChange(of:AICompatibleEndpoint.localHTTPKeyConsentTarget(url)){target in
+                    if httpKeyConsentURL != target {httpKeyConsentURL=nil}
+                }
+                .operationErrorAlert($error)
                 .onDisappear{key=""}
         }
     }
@@ -193,6 +198,8 @@ struct AIBatchProgressHistory {
     @State private var reviewDraft=AIDialogueReviewDraft()
     @State private var correctingQuote:AIQuoteProposal?
     @State private var merge:[String:String]=[:]
+    @State private var operationFailure:String?
+    @State private var pickerFailure:String?
     @State private var message:String?
     @State private var confirmSend=false
     @State private var successNotice:String?
@@ -231,7 +238,7 @@ struct AIBatchProgressHistory {
                         .padding(.horizontal)
                     Text(NSLocalizedString("IrodoriL10n_Unresolved_neither_saved_nor_accepted_including_unknown_suggestions", value: "Unresolved: neither saved nor accepted (including unknown suggestions)", comment: "Irodori and AI interface")).font(.caption).foregroundStyle(.secondary)
                     if let review=try? AIQuoteReviewDocument(snapshot:snapshot,proposals:reviewDraft.effective(result.quotes),selected:reviewDraft.selected,correctedIDs:Set(reviewDraft.corrections.keys)) {
-                        AIQuoteReviewText(document:review,novelID:snapshot.novelID,personKeys:Set(snapshot.people.map{"person:"+$0.id}),disabled:applied,toggle:{id in updateDraft { $0.toggle(id,document:review) }},edit:{id in do{try refreshReviewPeople();correctingQuote=result.quotes.first{$0.id==id}}catch{message=NSLocalizedString("IrodoriL10n_The_characters_or_text_changed_Speaker_changes_are_on_hold", value: "The characters or text changed. Speaker changes are on hold.", comment: "Irodori and AI interface")}})
+                        AIQuoteReviewText(document:review,novelID:snapshot.novelID,personKeys:Set(snapshot.people.map{"person:"+$0.id}),disabled:applied,toggle:{id in updateDraft { $0.toggle(id,document:review) }},edit:{id in do{try refreshReviewPeople();correctingQuote=result.quotes.first{$0.id==id}}catch{operationFailure=NSLocalizedString("IrodoriL10n_The_characters_or_text_changed_Speaker_changes_are_on_hold", value: "The characters or text changed. Speaker changes are on hold.", comment: "Irodori and AI interface")}})
                     } else {Text(NSLocalizedString("IrodoriL10n_The_suggestion_s_text_range_does_not_match_Run_the_analysis_again_wi", value: "The suggestion's text range does not match. Run the analysis again without applying it.", comment: "Irodori and AI interface"))}
                     if let message,!applied{Text(message).font(.footnote).foregroundStyle(.secondary).padding(.horizontal).accessibilityIdentifier("AIAnalysisMessage")}
                     applyButton.padding().frame(maxWidth:.infinity).background(Color(uiColor:.secondarySystemBackground))
@@ -286,7 +293,7 @@ struct AIBatchProgressHistory {
             }
             .sheet(item:$choosingVoice) {candidate in
                 AIPersonVoicePicker(name:candidate.name,selectedID:candidate.selectedVoice?.speakerID,onChoose:{id in
-                    do{try setPersonVoice(candidate.id,speakerID:id);choosingVoice=nil}catch{choosingVoice=nil;message=error.localizedDescription}
+                    do{try setPersonVoice(candidate.id,speakerID:id);choosingVoice=nil}catch{choosingVoice=nil;operationFailure=error.localizedDescription}
                 },onCancel:{choosingVoice=nil})
             }
             .sheet(item:$correctingQuote) {quote in
@@ -303,7 +310,7 @@ struct AIBatchProgressHistory {
                                         let current=try load(snapshot.chapter)
                                         _ = try snapshot.includingAddedPeople(from:current)
                                         try updateDraftThrowing {try $0.correct(quoteID:quote.id,personID:person.id,snapshot:current)};correctingQuote=nil
-                                    } catch {message=AIChatGPTConnection.errorMessage(error);correctingQuote=nil}
+                                    } catch {operationFailure=AIChatGPTConnection.errorMessage(error);correctingQuote=nil}
                                 } label:{VStack(alignment:.leading){Text(personLabel(person,snapshot:snapshot));if !person.aliases.isEmpty{Text(person.aliases.joined(separator:NSLocalizedString("IrodoriL10n_Text", value: " · ", comment: "Irodori and AI interface"))).font(.caption).foregroundStyle(.secondary)}}}
                                 .accessibilityIdentifier("AIReviewPerson-"+person.id)
                             }
@@ -316,9 +323,10 @@ struct AIBatchProgressHistory {
                                 guard let addPerson else{throw AIAnalysisError.stale}
                                 _ = try addPerson(newPersonName);try refreshReviewPeople()
                                 pickerMessage=NSLocalizedString("IrodoriL10n_Added_to_the_character_dictionary_Select_the_character_to_propose_a", value: "Added to the character dictionary. Select the character to propose a correction for this dialogue. Assignments are applied at the end.", comment: "Irodori and AI interface")
-                            } catch {pickerMessage=NSLocalizedString("IrodoriL10n_Could_not_add_the_character_or_save_the_draft", value: "Could not add the character or save the draft.", comment: "Irodori and AI interface")}
+                            } catch {pickerFailure=NSLocalizedString("IrodoriL10n_Could_not_add_the_character_or_save_the_draft", value: "Could not add the character or save the draft.", comment: "Irodori and AI interface")}
                         }
                     } message:{Text(NSLocalizedString("IrodoriL10n_Characters_are_saved_to_the_dictionary_immediately_Dialogue_assignme", value: "Characters are saved to the dictionary immediately. Dialogue assignments do not change until you apply them at the end.", comment: "Irodori and AI interface"))}
+                    .operationErrorAlert($pickerFailure)
                     .navigationTitle(NSLocalizedString("IrodoriL10n_Change_speaker_for_this_dialogue", value: "Change speaker for this dialogue", comment: "Irodori and AI interface")).navigationBarTitleDisplayMode(.inline)
                         .toolbar{ToolbarItem(placement:.cancellationAction){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){correctingQuote=nil}}}
                 }
@@ -336,6 +344,7 @@ struct AIBatchProgressHistory {
                         .toolbar{ToolbarItem(placement:.cancellationAction){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){aliasCandidate=nil}}}
                 }
             }
+            .operationErrorAlert($operationFailure)
             .alert(NSLocalizedString("IrodoriL10n_Discard_previous_analysis_results", value: "Discard previous analysis results?", comment: "Irodori and AI interface"),isPresented:$confirmDiscard){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),role:.cancel){};Button(NSLocalizedString("IrodoriL10n_Discard", value: "Discard", comment: "Irodori and AI interface"),role:.destructive){discardReview()}} message:{Text(NSLocalizedString("IrodoriL10n_Saved_AI_results_selections_and_corrections_will_be_deleted_Existing", value: "Saved AI results, selections, and corrections will be deleted. Existing assignments will not change.", comment: "Irodori and AI interface"))}
             .alert(NSLocalizedString("IrodoriL10n_Saved", value: "Saved", comment: "Irodori and AI interface"),isPresented:Binding(get:{successNotice != nil},set:{if !$0{successNotice=nil}})){Button("OK",role:.cancel){successNotice=nil;if exitOnOK{finishReview()}}} message:{Text(successNotice ?? "")}
             .alert(NSLocalizedString("IrodoriL10n_Send_this_information_to_AI", value: "Send this information to AI?", comment: "Irodori and AI interface"),isPresented:$confirmSend) {
@@ -428,9 +437,9 @@ struct AIBatchProgressHistory {
                     try reviews.save(saved);savedReview=saved;effective.peoplePlan=saved.result.peoplePlan
                 }
                 let count=try apply(snapshot,effective,chosen,merge.mapValues{$0 == "new" ? "" : $0});applied=true
-                do{try reviews.discard(snapshot.novelID,snapshot.chapter,mode:mode);savedReview=nil;resumeAvailable=false}catch{message=NSLocalizedString("IrodoriL10n_Assignments_were_saved_but_draft_cleanup_failed_Resuming_will_not_ad", value: "Assignments were saved, but draft cleanup failed. Resuming will not add duplicate assignments.", comment: "Irodori and AI interface");successNotice=message;return}
+                do{try reviews.discard(snapshot.novelID,snapshot.chapter,mode:mode);savedReview=nil;resumeAvailable=false}catch{operationFailure=NSLocalizedString("IrodoriL10n_Assignments_were_saved_but_draft_cleanup_failed_Resuming_will_not_ad", value: "Assignments were saved, but draft cleanup failed. Resuming will not add duplicate assignments.", comment: "Irodori and AI interface");return}
                 let notice=AIAnalysisApplyNotice.text(mode:mode,summary:count);message=notice;exitOnOK=true;successNotice=notice
-            } catch {message=AIChatGPTConnection.errorMessage(error)}
+            } catch {operationFailure=AIChatGPTConnection.errorMessage(error)}
         }.disabled(chosen.isEmpty || applied || applyBlocked).accessibilityIdentifier("AIAnalysisApply")
         if mode == .people,chosen.isEmpty,!applied,session.result != nil {
             Button(NSLocalizedString("IrodoriL10n_Discard_results_and_exit", value: "Discard results and exit", comment: "Irodori and AI interface"),role:.destructive){discardAndExit=true;confirmDiscard=true}.accessibilityIdentifier("AIDiscardAndFinish")
@@ -455,7 +464,7 @@ struct AIBatchProgressHistory {
                             }}.get()
                             audition.changed={auditioningID=audition.activeID}
                             audition.toggle(id:candidate.id,voice:setting,text:NSLocalizedString("IrodoriL10n_Hello_The_weather_is_lovely_today_Let_s_have_a_relaxing_conversation", value: "Hello. The weather is lovely today. Let's have a relaxing conversation.", comment: "Irodori and AI interface"))
-                        }catch{message=error.localizedDescription}
+                        }catch{operationFailure=error.localizedDescription}
                     }.disabled(candidate.selectedVoice==nil || (auditioningID != nil && auditioningID != candidate.id)).accessibilityIdentifier("AIPersonAudition-"+candidate.id)
                     Button(NSLocalizedString("IrodoriL10n_Choose_another_speech_setting", value: "Choose another speech setting…", comment: "Irodori and AI interface")){audition.stop();choosingVoice=candidate}.accessibilityIdentifier("AIPersonChooseVoice-"+candidate.id)
                 }.buttonStyle(.bordered).disabled(applied)
@@ -530,7 +539,7 @@ struct AIBatchProgressHistory {
             var next=merge;next[id]=target;saved.mergeTargets=next
             try reviews.save(saved);savedReview=saved;merge=next
         } catch {
-            message=NSLocalizedString("IrodoriL10n_Could_not_save_the_draft_The_latest_change_was_not_applied", value: "Could not save the draft. The latest change was not applied.", comment: "Irodori and AI interface")
+            operationFailure=NSLocalizedString("IrodoriL10n_Could_not_save_the_draft_The_latest_change_was_not_applied", value: "Could not save the draft. The latest change was not applied.", comment: "Irodori and AI interface")
             AppInformationLogger.AddLog(message:NSLocalizedString("IrodoriL10n_Could_not_save_AI_character_selections", value: "Could not save AI character selections", comment: "Irodori and AI interface"),appendix:["error":AISafeError.code(error),"hasSavedReview":String(savedReview != nil),"pendingApply":String(savedReview?.result.peoplePlan != nil)],isForDebug:true)
         }
     }
@@ -547,7 +556,7 @@ struct AIBatchProgressHistory {
         do {savedReview=try reviews.load(novelID,initialChapter,mode:mode);resumeAvailable=savedReview != nil
             AppInformationLogger.AddLog(message:NSLocalizedString("IrodoriL10n_Confirm_resuming_AI_review", value: "Confirm resuming AI review", comment: "Irodori and AI interface"),appendix:["mode":mode.rawValue,"novelKey":String(AIAnalysisSnapshot.digest(novelID).prefix(12)),"entryPage":String(initialChapter),"savedPage":savedReview.map{String($0.snapshot.chapter)} ?? "none"],isForDebug:true)
         }
-        catch {resumeAvailable=true;message=NSLocalizedString("IrodoriL10n_Could_not_load_the_saved_review_The_file_was_kept_Discard_it_or_chec", value: "Could not load the saved review. The file was kept. Discard it or check device storage.", comment: "Irodori and AI interface")}
+        catch {resumeAvailable=true;operationFailure=NSLocalizedString("IrodoriL10n_Could_not_load_the_saved_review_The_file_was_kept_Discard_it_or_chec", value: "Could not load the saved review. The file was kept. Discard it or check device storage.", comment: "Irodori and AI interface")}
     }
     private func resumeReview() {
         guard let saved=savedReview else{return}
@@ -556,7 +565,7 @@ struct AIBatchProgressHistory {
                 let fresh=try load(saved.snapshot.chapter)
                 guard fresh.novelID==saved.snapshot.novelID,fresh.hash==saved.snapshot.hash,fresh.quotes==saved.snapshot.quotes else{throw AIAnalysisError.stale}
                 onFinished?()
-            }catch{message=NSLocalizedString("AIAnalysis_SavedInputsChanged",value:"The saved draft is still on this device but its inputs changed. Discard it explicitly if you want to request a new analysis.",comment:"")}
+            }catch{operationFailure=NSLocalizedString("AIAnalysis_SavedInputsChanged",value:"The saved draft is still on this device but its inputs changed. Discard it explicitly if you want to request a new analysis.",comment:"")}
             return
         }
         applyBlocked=false;snapshot=saved.snapshot;reviewDraft=saved.draft;merge=saved.mergeTargets ?? [:];selectedConnection=saved.connectionID
@@ -568,14 +577,14 @@ struct AIBatchProgressHistory {
             if mode == .dialogue {try refreshReviewPeople()}
             else {guard current.hash==saved.snapshot.hash,current.quotes==saved.snapshot.quotes,(current.people==saved.snapshot.people || current.people==saved.result.peoplePlan?.expectedPeople) else{throw AIAnalysisError.stale}}
             message=NSLocalizedString("IrodoriL10n_Resumed_the_review_saved_on_this_device", value: "Resumed the review saved on this device.", comment: "Irodori and AI interface")
-        } catch {applyBlocked=true;message=NSLocalizedString("IrodoriL10n_The_text_or_character_information_changed_so_applying_results_is_on", value: "The text or character information changed, so applying results is on hold. Results were not deleted.", comment: "Irodori and AI interface")}
+        } catch {applyBlocked=true;operationFailure=NSLocalizedString("IrodoriL10n_The_text_or_character_information_changed_so_applying_results_is_on", value: "The text or character information changed, so applying results is on hold. Results were not deleted.", comment: "Irodori and AI interface")}
     }
     private func discardReview() {
         do {try reviews.discard(novelID,savedReview?.snapshot.chapter ?? snapshot?.chapter ?? initialChapter,mode:mode);savedReview=nil;resumeAvailable=false;prepare(initialChapter);if discardAndExit || legacyReviewOnly{finishReview()}}
-        catch {message=NSLocalizedString("IrodoriL10n_Could_not_discard_the_draft_Results_were_kept", value: "Could not discard the draft. Results were kept.", comment: "Irodori and AI interface")}
+        catch {operationFailure=NSLocalizedString("IrodoriL10n_Could_not_discard_the_draft_Results_were_kept", value: "Could not discard the draft. Results were kept.", comment: "Irodori and AI interface")}
     }
     private func updateDraft(_ change:(inout AIDialogueReviewDraft)->Void) {
-        do {try updateDraftThrowing(change)} catch {message=NSLocalizedString("IrodoriL10n_Could_not_save_the_draft_The_latest_change_was_not_applied", value: "Could not save the draft. The latest change was not applied.", comment: "Irodori and AI interface")}
+        do {try updateDraftThrowing(change)} catch {operationFailure=NSLocalizedString("IrodoriL10n_Could_not_save_the_draft_The_latest_change_was_not_applied", value: "Could not save the draft. The latest change was not applied.", comment: "Irodori and AI interface")}
     }
     private func updateDraftThrowing(_ change:(inout AIDialogueReviewDraft)throws->Void)throws {
         guard var saved=savedReview,saved.result.assignmentIDs.isEmpty else{throw AIAnalysisError.stale}
@@ -584,7 +593,7 @@ struct AIBatchProgressHistory {
     }
     private func prepare(_ chapter:Int) {
         applyBlocked=false;session.reset();reviewDraft = .init();correctingQuote=nil;merge=[:];applied=false;exitOnOK=false;message=nil;successNotice=nil
-        do{snapshot=try load(chapter)}catch{snapshot=nil;message=AIChatGPTConnection.errorMessage(error)}
+        do{snapshot=try load(chapter)}catch{snapshot=nil;operationFailure=AIChatGPTConnection.errorMessage(error)}
     }
     private func start() {
         guard let snapshot,let row,!resumeAvailable,!legacyReviewOnly else{return}
@@ -803,6 +812,7 @@ struct AIBatchRunSummary: Equatable {
     @State private var previewPlan:AIBatchDraft.PhasePlan?=nil
     @State private var consentPreparation:Task<Void,Never>?
     @State private var actionNotice:ActionNotice?
+    @State private var pendingRunFailure:ActionNotice?
     @State private var reviewedBatch:AIBatchDraft?=nil
     @State private var confirmDiscard=false
     @State private var phases:AIBatchPhases = .both
@@ -1025,7 +1035,7 @@ struct AIBatchRunSummary: Equatable {
             .onReceive(NotificationCenter.default.publisher(for:UIApplication.didBecomeActiveNotification)){_ in foreground=actuallyForeground}
             .onReceive(NotificationCenter.default.publisher(for:UIScene.willDeactivateNotification)){note in if let windowScene,(note.object as? UIScene) === windowScene{foreground=false;cancelConsentPreparation();stop()}}
             .onReceive(NotificationCenter.default.publisher(for:UIScene.didActivateNotification)){note in if let windowScene,(note.object as? UIScene) === windowScene{foreground=actuallyForeground}}
-            .sheet(isPresented:Binding(get:{running},set:{if !$0,let shown=presentedRun,shown==session.runID{stop()}}),onDismiss:{let shown=presentedRun;presentedRun=nil;if let shown,shown==session.runID,running{stop()};finishSuccessfulReturnIfReady()}){
+            .sheet(isPresented:Binding(get:{running},set:{if !$0,let shown=presentedRun,shown==session.runID{stop()}}),onDismiss:{let shown=presentedRun;presentedRun=nil;if let shown,shown==session.runID,running{stop()};finishSuccessfulReturnIfReady();if let pendingRunFailure { actionNotice=pendingRunFailure;self.pendingRunFailure=nil }}){
                 AIAnalysisProgressModal(progress:session.progress,notice:l("KeepOpen","Keep this screen open. Going to the background interrupts analysis. Completed results are saved and you can resume from where you stopped."),cancelLabel:l("Stop","Stop"),startedAtUptime:session.startedAtUptime,recent:session.recent,cancel:{stop()})
                     .onAppear{presentedRun=session.runID}
             }
@@ -1055,7 +1065,7 @@ struct AIBatchRunSummary: Equatable {
                     Button(l("SendAction","Send and analyze")){start()}
                 }
             } message:{Text(actionNotice?.detail ?? consentMessage)}
-            .alert(discardTitle,isPresented:$confirmDiscard){Button(l("Cancel","Cancel"),role:.cancel){};Button(l("Confirm","Confirm"),role:.destructive){do{try reviews.discard(novelID);draft=nil;useSessionOptions();loadFailed=false;message="";failure=nil}catch{message=error.localizedDescription}}}
+            .alert(discardTitle,isPresented:$confirmDiscard){Button(l("Cancel","Cancel"),role:.cancel){};Button(l("Confirm","Confirm"),role:.destructive){do{try reviews.discard(novelID);draft=nil;useSessionOptions();loadFailed=false;message="";failure=nil}catch{actionNotice=ActionNotice(title:l("CannotStart","Could not start AI analysis"),detail:error.localizedDescription)}}}
     }
     private func useSessionOptions() {
         skipEarlierPeopleExtraction=Self.sessionSkipEarlierPeople
@@ -1085,7 +1095,7 @@ struct AIBatchRunSummary: Equatable {
                     connection=store.records.contains{$0.id.uuidString==previous} ? previous : store.records.first?.id.uuidString ?? ""
                 }
             }
-        } catch {loadFailed=true;message=error.localizedDescription}
+        } catch {loadFailed=true;actionNotice=ActionNotice(title:l("CannotStart","Could not start AI analysis"),detail:error.localizedDescription)}
     }
     @State private var finishedSummary:AIBatchRunSummary?
     private func completeSavedWork(summary:AIBatchRunSummary?=nil)throws {
@@ -1250,13 +1260,14 @@ struct AIBatchRunSummary: Equatable {
                 summary?.recordNoticeIfLong(failed:false)
             } catch {
                 session.resultSummary?.recordNoticeIfLong(failed:true)
-                message=error.localizedDescription
+                pendingRunFailure=ActionNotice(title:NSLocalizedString("OperationError_Title",comment:""),detail:error.localizedDescription)
             }
         },failed:{error in
             session.resultSummary?.recordNoticeIfLong(failed:true)
             failure=AIAnalysisFailure.make(error,mode:draft?.nextStage ?? initial.nextStage,connectionID:row.id.uuidString)
             message=session.progress+"\n"+AIChatGPTConnection.errorMessage(error)
             if let reset=(error as? AIAnalysisFailureContext)?.resetDate{message += "\n"+NSLocalizedString("IrodoriL10n_Estimated_availability",value:"Estimated availability: ",comment:"")+reset.formatted(date:.abbreviated,time:.shortened)}
+            if let failure { pendingRunFailure=ActionNotice(title:failure.title,detail:message) }
             if let saved=try? reviews.loadActive(novelID){draft=saved}
         })
     }
@@ -1564,6 +1575,7 @@ private final class AIQuoteReviewElement:UIAccessibilityElement {
     let connectionID:String?
     @State private var records:[AIResponseLog]=[]
     @State private var message:String?
+    @State private var operationFailure:String?
     @State private var confirmClear=false
     @State private var copiedLogID:String?
     @State private var copyRevision=0
@@ -1578,9 +1590,10 @@ private final class AIQuoteReviewElement:UIAccessibilityElement {
             }
             Button(NSLocalizedString("IrodoriL10n_Delete_displayed_logs", value: "Delete displayed logs…", comment: "Irodori and AI interface"),role:.destructive){confirmClear=true}
         }.navigationTitle(NSLocalizedString("IrodoriL10n_AI_validation_failure_logs", value: "AI request diagnostic logs", comment: "Irodori and AI interface")).onAppear{reload()}
-        .alert(NSLocalizedString("IrodoriL10n_Delete_logs", value: "Delete logs?", comment: "Irodori and AI interface"),isPresented:$confirmClear){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),role:.cancel){};Button(NSLocalizedString("IrodoriL10n_Delete", value: "Delete", comment: "Irodori and AI interface"),role:.destructive){do{if let connectionID {try AIResponseLogStore.shared.clear(connectionID:connectionID)} else {try AIResponseLogStore.shared.clear()};reload()}catch{message=NSLocalizedString("IrodoriL10n_Could_not_delete_logs", value: "Could not delete logs.", comment: "Irodori and AI interface")}}}
+        .operationErrorAlert($operationFailure)
+        .alert(NSLocalizedString("IrodoriL10n_Delete_logs", value: "Delete logs?", comment: "Irodori and AI interface"),isPresented:$confirmClear){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),role:.cancel){};Button(NSLocalizedString("IrodoriL10n_Delete", value: "Delete", comment: "Irodori and AI interface"),role:.destructive){do{if let connectionID {try AIResponseLogStore.shared.clear(connectionID:connectionID)} else {try AIResponseLogStore.shared.clear()};reload()}catch{operationFailure=NSLocalizedString("IrodoriL10n_Could_not_delete_logs", value: "Could not delete logs.", comment: "Irodori and AI interface")}}}
     }
-    private func reload(){do{records=try AIResponseLogStore.shared.load().filter{connectionID == nil || $0.connectionID==connectionID};message=records.isEmpty ? NSLocalizedString("IrodoriL10n_No_saved_failure_logs", value: "No saved diagnostic logs.", comment: "Irodori and AI interface") : nil}catch{message=NSLocalizedString("IrodoriL10n_Could_not_load_logs_The_original_file_has_not_been_changed", value: "Could not load logs. The original file has not been changed.", comment: "Irodori and AI interface")}}
+    private func reload(){do{records=try AIResponseLogStore.shared.load().filter{connectionID == nil || $0.connectionID==connectionID};message=records.isEmpty ? NSLocalizedString("IrodoriL10n_No_saved_failure_logs", value: "No saved diagnostic logs.", comment: "Irodori and AI interface") : nil}catch{operationFailure=NSLocalizedString("IrodoriL10n_Could_not_load_logs_The_original_file_has_not_been_changed", value: "Could not load logs. The original file has not been changed.", comment: "Irodori and AI interface")}}
 }
 
 @available(iOS 16, *)
