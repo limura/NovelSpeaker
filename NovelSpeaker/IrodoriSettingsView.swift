@@ -8,6 +8,7 @@ import RealmSwift
 struct IrodoriSettingsView: View {
     @State private var config = IrodoriConfiguration.current
     @State private var modelName = ""
+    @State private var activeV5Model = false
     @State private var policyVisible = false
     @State private var avoidSleep = false
     @State private var sleepObserver: NotificationToken?
@@ -22,6 +23,22 @@ struct IrodoriSettingsView: View {
                 TabSafeNavigationLink { IrodoriModelCatalogView() } label: {
                     Label("IrodoriUI_GetModels", systemImage: "arrow.down.circle").foregroundColor(.accentColor)
                 }.accessibilityIdentifier("IrodoriModelsEntry")
+                if activeV5Model {
+                    Stepper(value: Binding(get: {
+                        Int(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: config.v5Steps))
+                    }, set: { steps in
+                        var updated = IrodoriConfiguration.current
+                        updated.v5Steps = steps
+                        updated.save()
+                        config = .current
+                    }), in: IrodoriConfiguration.v5StepRange) {
+                        HStack {
+                            Text("IrodoriV5_PlaybackSteps")
+                            Spacer()
+                            Text(String(Int(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: config.v5Steps)))).monospacedDigit()
+                        }
+                    }.accessibilityIdentifier("IrodoriV5PlaybackSteps")
+                }
 
             }
             Section {
@@ -53,7 +70,16 @@ struct IrodoriSettingsView: View {
         }
         .navigationTitle("IrodoriSettings_Entry")
         .task(id: config.model) {
-            modelName = await IrodoriModelInstaller.shared.displayName(for: config.model)
+            let selected = config.model
+            activeV5Model = false
+            modelName = await IrodoriModelInstaller.shared.displayName(for: selected)
+            guard !selected.isEmpty, !Task.isCancelled else { return }
+            let url = IrodoriConfiguration.directory.appendingPathComponent(selected)
+            let isV5 = await Task.detached(priority: .utility) {
+                (try? IrodoriGGUF.read(url).integers["speech.layout"]) == 4
+            }.value
+            guard !Task.isCancelled, selected == config.model else { return }
+            activeV5Model = isV5
         }
         .onAppear {
             config = .current

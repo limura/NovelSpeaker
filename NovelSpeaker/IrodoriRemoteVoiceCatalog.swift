@@ -128,6 +128,40 @@ struct IrodoriRemoteCatalogEntry: Identifiable, Sendable {
     }
 }
 
+/// Prepared only from the loaded catalog; no per-voice request is needed for consent.
+struct IrodoriCatalogBatchSummary: Identifiable {
+    struct Condition: Identifiable {
+        let id: Int
+        let description: String
+        var voices: [IrodoriRemoteCatalogEntry]
+    }
+
+    let id = UUID()
+    let entries: [IrodoriRemoteCatalogEntry]
+    let alreadyAddedCount: Int
+    let archiveBytes: Int64
+    let conditions: [Condition]
+
+    init(entries: [IrodoriRemoteCatalogEntry], addedIDs: Set<String>) {
+        self.entries = entries
+        alreadyAddedCount = entries.reduce(into: 0) { if addedIDs.contains($1.id) { $0 += 1 } }
+        archiveBytes = entries.reduce(into: Int64(0)) { $0 += Int64($1.archiveBytes) }
+        var indexByTerms: [String: Int] = [:]
+        var groups: [Condition] = []
+        for entry in entries {
+            // Use the complete terms object for identity, not just its title/license.
+            if let index = indexByTerms[entry.terms] {
+                groups[index].voices.append(entry)
+            } else {
+                let index = groups.count
+                indexByTerms[entry.terms] = index
+                groups.append(.init(id: index, description: entry.termsDescription, voices: [entry]))
+            }
+        }
+        conditions = groups
+    }
+}
+
 struct IrodoriRemoteCatalog: Sendable {
     static let maximumEntries = 1_000
     static let maximumManifestBytes = 4 * 1024 * 1024
@@ -197,6 +231,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         let failed: Int
     }
     @Published private(set) var batchCompletion: BatchCompletion?
+    @Published private(set) var isBatchImporting = false
     @Published var batchLabel=""
     @Published var batchResults:[String:String]=[:]
     @Published var completedImports=Set<String>()
@@ -247,7 +282,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         if error is CancellationError || (error as? URLError)?.code == .cancelled {return NSLocalizedString("IrodoriCatalog_Cancelled",comment:"")}
         return error.localizedDescription + "\n" + NSLocalizedString("IrodoriCatalog_NetworkHelp",comment:"")
     }
-    func cancel() {generation += 1;job?.cancel();job=nil;player?.stop();player=nil;auditionID=nil;if !committingImport{busyID=nil};progress=0;if ownsAudioSession {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation);ownsAudioSession=false}}
+    func cancel() {isBatchImporting=false;generation += 1;job?.cancel();job=nil;player?.stop();player=nil;auditionID=nil;if !committingImport{busyID=nil};progress=0;if ownsAudioSession {try? AVAudioSession.sharedInstance().setActive(false,options:.notifyOthersOnDeactivation);ownsAudioSession=false}}
     func close() {active=false;dismissBatchCompletion();cancel()}
     func audition(_ entry:IrodoriRemoteCatalogEntry) {
         guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
@@ -280,10 +315,10 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         dismissBatchCompletion();cancel()
         guard let client,!targets.isEmpty,Set(targets.map(\.id)).count==targets.count,targets.allSatisfy(canImport) else{operationFailure=IrodoriCatalogError.terms.localizedDescription;return}
         lastBatch=targets;for entry in targets{completedImports.remove(entry.id);batchResults.removeValue(forKey:entry.id)}
-        let token=generation;busyID=targets[0].id;batchLabel="0 / \(targets.count)"
+        let token=generation;busyID=targets[0].id;batchLabel="0 / \(targets.count)";isBatchImporting=reportCompletion
         job=Task { [weak self] in
             guard let self else{return}
-            defer{if generation==token{busyID=nil;job=nil}}
+            defer{if generation==token{isBatchImporting=false;busyID=nil;job=nil}}
             var interrupted = false
             for (index,entry) in targets.enumerated() {
                 guard active,generation==token,!Task.isCancelled else{return}
@@ -330,7 +365,8 @@ final class IrodoriCatalogClient: @unchecked Sendable {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var selecting=false
     @State private var selected=Set<String>()
-    @State private var confirmBatch=false
+    @State private var batchConfirmation: IrodoriCatalogBatchSummary?
+    @State private var confirmedEntries: [IrodoriRemoteCatalogEntry]?
     @State private var showBatchCompletion=false
     @State private var batchCompletion: IrodoriRemoteCatalogModel.BatchCompletion?
     @State private var confirming:IrodoriRemoteCatalogEntry?
@@ -340,6 +376,57 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         traits.userInterfaceStyle == .dark ? UIColor(red:0.45,green:0.72,blue:1,alpha:1):UIColor(red:0,green:0.32,blue:0.68,alpha:1)
     })
     init(model:IrodoriRemoteCatalogModel){_model=StateObject(wrappedValue:model)}
+    private func confirmBatch(_ entries: [IrodoriRemoteCatalogEntry]) {
+        guard !entries.isEmpty, model.busyID == nil else { return }
+        batchConfirmation = .init(entries: entries, addedIDs: model.addedIDs)
+    }
+
+    private func batchConfirmationSheet(_ summary: IrodoriCatalogBatchSummary) -> some View {
+        NavigationStack {
+            List {
+                Section {
+                    Text(String(format: NSLocalizedString("IrodoriCatalog_BatchSelectionCount", comment: ""), summary.entries.count))
+                        .accessibilityIdentifier("IrodoriCatalogBatchSelectionCount")
+                    LabeledContent("IrodoriCatalog_BatchDownloadSize",
+                                   value: ByteCountFormatter.string(fromByteCount: summary.archiveBytes, countStyle: .file))
+                    if summary.alreadyAddedCount > 0 {
+                        Text(String(format: NSLocalizedString("IrodoriCatalog_BatchDuplicateCount", comment: ""), summary.alreadyAddedCount))
+                    }
+                } footer: {
+                    Text("IrodoriL10n_nRegistered_voices_are_not_applied_automatically_Completed_items_are_kept_even_if_interrupted")
+                }
+                Section("IrodoriCatalog_Terms") {
+                    ForEach(summary.conditions) { condition in
+                        Text(condition.description)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("IrodoriCatalogBatchTerms-\(condition.id)")
+                        DisclosureGroup(String(format: NSLocalizedString("IrodoriCatalog_BatchConditionCount", comment: ""), condition.voices.count)) {
+                                ForEach(condition.voices) { voice in
+                                    VStack(alignment: .leading) {
+                                        Text(voice.name)
+                                        if !voice.provenanceDescription.isEmpty { Text(voice.provenanceDescription).font(.caption) }
+                                    }
+                                }
+                            }
+                    }
+                }
+            }
+            .navigationTitle("IrodoriL10n_Download_selected_voices")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("IrodoriL10n_Cancel") { batchConfirmation = nil }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("IrodoriL10n_Download") {
+                        confirmedEntries = summary.entries
+                        batchConfirmation = nil
+                    }.accessibilityIdentifier("IrodoriCatalogBatchConfirm")
+                }
+            }
+        }
+    }
+
     var body:some View {
         List {
             if model.configuration?.development == true {Section {HStack(alignment:.top){Image(systemName:"exclamationmark.triangle");Text("IrodoriCatalog_Development").fixedSize(horizontal:false,vertical:true)}.font(.footnote)}}
@@ -403,12 +490,35 @@ final class IrodoriCatalogClient: @unchecked Sendable {
             HStack {
                 if model.busyID != nil {Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){model.cancelImports()}}
                 else {
-                    if selecting{Button(String(format: NSLocalizedString("IrodoriL10n_Download_selected", value: "Download selected (%@)…", comment: "Irodori and AI interface"), String(describing: selected.count))){confirmBatch=true}.disabled(selected.isEmpty).foregroundStyle(selected.isEmpty ? Color.secondary:actionTint).accessibilityIdentifier("IrodoriCatalogBatchImport")}
-                    if !model.retryEntries.isEmpty{Button(String(format: NSLocalizedString("IrodoriL10n_Retry_incomplete", value: "Retry incomplete (%@)…", comment: "Irodori and AI interface"), String(describing: model.retryEntries.count))){selected=Set(model.retryEntries.map(\.id));selecting=true;confirmBatch=true}.accessibilityIdentifier("IrodoriCatalogBatchRetry")}
+                    if selecting{Button(String(format: NSLocalizedString("IrodoriL10n_Download_selected", value: "Download selected (%@)…", comment: "Irodori and AI interface"), String(describing: selected.count))){confirmBatch(model.entries.filter { selected.contains($0.id) })}.disabled(selected.isEmpty).foregroundStyle(selected.isEmpty ? Color.secondary:actionTint).accessibilityIdentifier("IrodoriCatalogBatchImport")}
+                    if !model.retryEntries.isEmpty{Button(String(format: NSLocalizedString("IrodoriL10n_Retry_incomplete", value: "Retry incomplete (%@)…", comment: "Irodori and AI interface"), String(describing: model.retryEntries.count))){selected=Set(model.retryEntries.map(\.id));selecting=true;confirmBatch(model.retryEntries)}.accessibilityIdentifier("IrodoriCatalogBatchRetry")}
                 }
             }
         }.padding(8).frame(maxWidth:.infinity,alignment:.leading).background(Color(uiColor:.systemBackground)).tint(actionTint)}}
-        .alert(NSLocalizedString("IrodoriL10n_Download_selected_voices", value: "Download selected voices?", comment: "Irodori and AI interface"),isPresented:$confirmBatch){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),role:.cancel){};Button(NSLocalizedString("IrodoriL10n_Download", value: "Download", comment: "Irodori and AI interface")){model.importEntries(model.entries.filter{selected.contains($0.id)})}}message:{Text(String(format: NSLocalizedString("IrodoriL10n_Download_sequentially_Already_downloaded_voices_to_add_again_Review", value: "Download %@ sequentially. Already downloaded voices to add again: %@. Review the source and usage terms for each voice.\n", comment: "Irodori and AI interface"), String(describing: selected.count), String(describing: selected.intersection(model.addedIDs).count))+model.entries.filter{selected.contains($0.id)}.map{$0.name+": "+($0.termsStatus == "pending" ? NSLocalizedString("IrodoriCatalog_PendingNotice",comment:""):$0.termsDescription)}.joined(separator:"\n")+NSLocalizedString("IrodoriL10n_nRegistered_voices_are_not_applied_automatically_Completed_items_are_kept_even_if_interrupted", value: "\nRegistered voices are not applied automatically. Completed items are kept even if interrupted.", comment: "Irodori and AI interface"))}
+        .sheet(item: $batchConfirmation, onDismiss: {
+            guard let entries = confirmedEntries else { return }
+            confirmedEntries = nil
+            model.importEntries(entries)
+        }, content: batchConfirmationSheet)
+        .accessibilityHidden(model.isBatchImporting)
+        .overlay {
+            if model.isBatchImporting {
+                ZStack {
+                    Color.black.opacity(0.18).ignoresSafeArea()
+                    VStack(alignment: .leading, spacing: 14) {
+                        Text("IrodoriCatalog_BatchDownloading").font(.headline)
+                        ProgressView(value: model.progress)
+                        Text(model.batchLabel).fixedSize(horizontal: false, vertical: true)
+                            .accessibilityIdentifier("IrodoriCatalogBatchLiveProgress")
+                        Button("IrodoriCatalog_Cancel") { model.cancelImports() }
+                            .accessibilityIdentifier("IrodoriCatalogBatchCancel")
+                    }
+                    .padding(20).frame(maxWidth: 440, alignment: .leading)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                    .padding()
+                }
+            }
+        }
         .alert(
             batchCompletion.map { result in
                 result.acquired == 0 ? NSLocalizedString("IrodoriCatalog_BatchNoneAcquired", comment: "") :
@@ -448,7 +558,7 @@ final class IrodoriCatalogClient: @unchecked Sendable {
         }
         .onChange(of:model.listRevision){_ in
             selected.formIntersection(Set(model.entries.map(\.id)))
-            confirming=nil;detail=nil;confirmBatch=false
+            confirming=nil;detail=nil;confirmedEntries=nil;batchConfirmation=nil
         }
         .onReceive(NotificationCenter.default.publisher(for:UIApplication.willResignActiveNotification)){_ in model.cancel()}
         .onReceive(NotificationCenter.default.publisher(for:AVAudioSession.interruptionNotification)){_ in model.cancel()}

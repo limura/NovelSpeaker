@@ -72,24 +72,24 @@
       ]
     },
     "speechcpp": {
-      "commit": "8d18924cd238b87c0297df112f7ff40783a6414f",
+      "commit": "13bb86b506776965308efc64808303d2fdc37cb7",
       "url": "https://github.com/nyosegawa/speech.cpp.git",
       "states": [
         {
           "name": "upstream",
           "files": {
-            "CMakeLists.txt": "cd062c3489c4cc5cc62465a7a9c02a96f829db8181c8684da3834f28387d86aa",
-            "VERSION": "795d6bc79574d2aec03ad9cfec404bb95083c9dd210e6521e0d4199772d28d44",
-            "include/speech.h": "a159f191d03ab717e17130a730c53e47779adeb3c17d94cb17226a871a73428c",
+            "CMakeLists.txt": "ce5e365bb5885d4421415cede35871b74ce36c60b00d85bef683bb32af4b5b20",
+            "VERSION": "f8405a7330c287028d470c3ee3506f878f1ad85ed79c1d1adc19df2ff7398915",
+            "include/speech.h": "9a3ab939c1d87e2db471bcb4e60a05e05331056ed231e655a6bd56059a28ae01",
             "src/common/graph.cpp": "8dd9e231ff9fa4b3b2a990e3623e93e3be8523379ba9348f3516fcea9cd67782",
-            "src/api/speech.cpp": "b0d6eea544f42d70b1d43298d2486b48cedc496830a48f2ddc28a8486b3cfb30"
+            "src/api/speech.cpp": "c856b72792456d1a85683d7e37f4f7f45e970c4350eea5eef804467386223bc0"
           }
         }
       ],
       "patches": []
     },
     "ggml": {
-      "commit": "79b50d239d0b88852814c873db0d85d43ed66d9b",
+      "commit": "2e0321200c448d94b3528ff69e432125967a8430",
       "url": "https://github.com/nyosegawa/ggml.git",
       "states": [
         {
@@ -130,5 +130,5 @@
     "archive_sha256": "010bdb42fefb4ca73429c0d8d3df2cb20a3b6ca0affebac3c05dc450b9fe338d",
     "library_sha256": "fa8ce86262bd54aa3f72f48c6090263dfc68fec002289fae999540b4be833a1a"
   },
-  "speechcpp_version": "0.11.0"
+  "speechcpp_version": "0.15.0"
 }

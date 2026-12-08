@@ -383,6 +383,54 @@ final class BufferedModelNativeIntegrationTest: XCTestCase {
         throw XCTSkip("Dedicated DEBUG simulator test only")
         #endif
     }
+    func testSmallMFAndV5UseSameBundledVoiceThroughApp() async throws {
+        #if targetEnvironment(simulator)
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        let files = ["KotoIrodoriTestV4.gguf", "KotoIrodoriTestV5.gguf"].map { documents.appendingPathComponent($0) }
+        guard files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) else {
+            throw XCTSkip("Stage the two local model files in the dedicated simulator")
+        }
+        let defaults = UserDefaults.standard
+        let previous = defaults.object(forKey: "IrodoriConfiguration")
+        defer { if let previous { defaults.set(previous, forKey: "IrodoriConfiguration") } else { defaults.removeObject(forKey: "IrodoriConfiguration") } }
+        let folder = IrodoriConfiguration.directory
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let links = files.map { folder.appendingPathComponent($0.lastPathComponent) }
+        defer { links.forEach { try? FileManager.default.removeItem(at: $0) } }
+        for (file, link) in zip(files, links) { try FileManager.default.createSymbolicLink(at: link, withDestinationURL: file) }
+        try await IrodoriRuntime.shared.withCPUForTesting {
+            let text = "庭には鳥が来ました。「おはよう。」窓を開けると、冷たい風が部屋に入ってきました。"
+            var voiceHash: String?
+            for index in [0, 1, 0] {
+                try IrodoriModelInstaller.validateNativeFile(links[index])
+                let caps = try IrodoriVoiceCapabilities.inspect(model: links[index])
+                XCTAssertEqual(caps.defaultSteps, index == 0 ? 4 : 10)
+                IrodoriConfiguration(model: links[index].lastPathComponent).save()
+                let audio = try await VoicevoxCore.shared.synthesizeBlock(text: text, styleId: IrodoriConfiguration.styleID)
+                XCTAssertGreaterThan(audio.count, 2_000)
+                let trace = await IrodoriRuntime.shared.successfulVoiceForTesting()
+                XCTAssertEqual(trace["steps"], index == 0 ? "4" : "10")
+                let currentVoice = try XCTUnwrap(trace["voiceSHA256"])
+                if let voiceHash { XCTAssertEqual(currentVoice, voiceHash) } else { voiceHash = currentVoice }
+            }
+            var config = IrodoriConfiguration(model: links[1].lastPathComponent)
+            config.save()
+            let first = try IrodoriVoiceAssetStore.shared.resolve(voiceIdentifier: nil, configuration: config)
+            config.v5Steps = 12
+            config.save()
+            let last = try IrodoriVoiceAssetStore.shared.resolve(voiceIdentifier: nil, configuration: config)
+            XCTAssertNotEqual(first.signature, last.signature)
+            XCTAssertEqual(last.playbackSteps, 12)
+            let source = try await IrodoriRuntime.shared.generateVoiceSourceWithOwnedModel(.init(caption: "落ち着いた女性の声", text: "おはようございます。", seed: 42, steps: 8))
+            XCTAssertGreaterThan(source.audio.count, 2_000)
+            XCTAssertEqual(source.recipe?.steps, 8)
+            XCTAssertNotNil(source.recipe?.effectiveFloatOptions["guidanceVoiceCaption"])
+        }
+        #else
+        throw XCTSkip("Dedicated simulator test")
+        #endif
+    }
+
     private func runNativeSwitch() async throws {
         print("BUFFERED_NATIVE backend=CPU simulator-only; not a GPU peak-memory measurement")
         let model = FileManager.default.temporaryDirectory.appendingPathComponent("IrodoriNativeTestModel.gguf")
@@ -841,9 +889,9 @@ final class IrodoriAllocationTraceTest: XCTestCase {
 #if !os(watchOS) && !targetEnvironment(macCatalyst)
 extension IrodoriAllocationTraceTest {
     func testUpgradedLibraryMatchesHeaderAndReturnsInvalidLoad() {
-        XCTAssertEqual(String(cString: speech_version()), "0.11.0")
+        XCTAssertEqual(String(cString: speech_version()), "0.15.0")
         XCTAssertEqual(speech_api_version_major(), 4)
-        XCTAssertEqual(speech_api_version_minor(), 2)
+        XCTAssertEqual(speech_api_version_minor(), 6)
         var model: OpaquePointer? = OpaquePointer(bitPattern: 1)
         let status = speech_model_load(nil, nil, &model)
         XCTAssertNotEqual(status, SPEECH_OK)

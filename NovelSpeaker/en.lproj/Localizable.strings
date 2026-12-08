@@ -4632,3 +4632,17 @@ First release.
 "AIConnection_AddSection" = "Add a connection";
 "AIConnection_NoRegistered" = "No registered connections";
 "AIConnection_DeleteRow" = "Delete %@";
+
+"IrodoriV5_LicenseTitle" = "v5 Small: MIT / codec foundation: Apache-2.0";
+"IrodoriV5_PlaybackSteps" = "Synthesis steps for reading";
+
+"IrodoriCatalog_BatchSelectionCount" = "Voices to download: %d";
+"IrodoriCatalog_BatchDownloadSize" = "Total voice archive size";
+"IrodoriCatalog_BatchDuplicateCount" = "Already added: %d";
+"IrodoriCatalog_BatchConditionCount" = "Voices covered by these terms: %d";
+"IrodoriCatalog_BatchDownloading" = "Downloading voices…";
+
+"SpeakerSettings_SelectVisible" = "Select all visible speech settings";
+"SpeakerSettings_BulkDelete" = "Delete selected speech settings";
+"SpeakerSettings_BulkDeleteConfirm" = "Delete %d speech settings?";
+"SpeakerSettings_BulkDeleteHelp" = "The default speech setting and registered voices are kept. You may need to choose another speech setting wherever a deleted one was used.";

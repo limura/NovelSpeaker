@@ -62,7 +62,7 @@ extern "C" {
  * version and a minor version of m or more. Version 4.0 is first released with speech.cpp 0.10.0, and a declaration
  * added since says the version that added it.
  */
-#define SPEECH_API_VERSION_MINOR 2
+#define SPEECH_API_VERSION_MINOR 6
 
 /** The SPEECH_API_VERSION_MAJOR the library was built with, for a caller that loads it at run time. */
 SPEECH_API int speech_api_version_major(void);
@@ -278,7 +278,7 @@ typedef enum speech_option {
     /**
      * "instructions", a string: how to speak the text, described in words ("怒った口調で", "Speak slowly and softly."), as
      * OpenAI's speech API names it, for a model trained to follow such a description, which may describe the voice too
-     * (Irodori-TTS's caption); "" (the neutral value) gives none. One too long for the model is refused when the request
+     * (Irodori-TTS v4's caption, where v5 takes voice_caption for the voice); "" (the neutral value) gives none. One too long for the model is refused when the request
      * runs, naming the option.
      */
     SPEECH_OPT_INSTRUCTIONS = 20,
@@ -406,14 +406,15 @@ typedef enum speech_option {
      */
     SPEECH_OPT_DRAFT = 45,
     /**
-     * "experts_on_cpu", a boolean: whether a synthesis or a recognition may compute on the CPU the experts of the
-     * layers that the GPU of a mixture-of-experts model does not hold (Drama 3, Nemotron 3.5 Transcribe). Such a model
-     * loaded on a GPU keeps there the experts of as many layers as its free memory holds beside the rest of the model
-     * and every request's caches, and the CPU's memory holds the others, which the CPU computes with the load's
-     * threads; the model's information then reports those threads (speech_model_info_threads()). True by default; false
-     * refuses a request to a model that holds some of its experts on the CPU with SPEECH_ERROR_OUT_OF_RANGE, a value
-     * such a model does not take, for a caller that wants the GPU's speed or nothing; the request then runs with true.
-     * A model on the CPU, or one whose GPU holds every expert, takes either.
+     * "experts_on_cpu", a boolean: whether a synthesis, a recognition or a conversation may compute on the CPU the
+     * experts of the layers that the GPU of a mixture-of-experts model does not hold (Drama 3, Nemotron 3.5 Transcribe,
+     * Haru-122B-A10B-Preview). Such a model loaded on a GPU keeps there the experts of as many layers as its free
+     * memory holds beside the rest of the model and every request's caches, and the CPU's memory holds the others,
+     * which the CPU computes with the load's threads; the model's information then reports those threads
+     * (speech_model_info_threads()). True by default; false refuses a request to a model that holds some of its experts
+     * on the CPU with SPEECH_ERROR_OUT_OF_RANGE, a value such a model does not take, for a caller that wants the GPU's
+     * speed or nothing; the request then runs with true. A model on the CPU, or one whose GPU holds every expert, takes
+     * either.
      */
     SPEECH_OPT_EXPERTS_ON_CPU = 46,
     /**
@@ -555,7 +556,58 @@ typedef enum speech_option {
      */
     SPEECH_OPT_EOP_BIAS = 74,
     /** "speak_first", a boolean: whether the model opens the conversation rather than waiting to be spoken to. Added in 4.2. */
-    SPEECH_OPT_SPEAK_FIRST = 75
+    SPEECH_OPT_SPEAK_FIRST = 75,
+    /**
+     * "chunk_size_ms", an integer: the milliseconds of audio a streaming recognition model computes at a time, each of its
+     * frames seeing those after it within the chunk, one of the chunks its model card lists; a larger chunk is more
+     * accurate and waits longer for its words. Added in 4.4.
+     */
+    SPEECH_OPT_CHUNK_SIZE_MS = 76,
+    /**
+     * "transcript_mode", a string: the style of a recognition's text, one of the modes its model declares: "verbatim"
+     * keeps fillers and repetitions, "clean" leaves them out. Added in 4.5.
+     */
+    SPEECH_OPT_TRANSCRIPT_MODE = 77,
+    /**
+     * "voice_caption", a string: the voice to speak in, described in words ("落ち着いた低い声の男性"), for a model trained
+     * to make a voice of such a description, in a request without a reference recording (the voice "none"); "" (the
+     * neutral value) gives none. One too long for the model is refused when the request runs, naming the option. Added
+     * in 4.6.
+     */
+    SPEECH_OPT_VOICE_CAPTION = 78,
+    /**
+     * "cfg_scale_voice_caption", a number of 0 or more: how strongly a guided sampler follows the voice caption, as
+     * cfg_scale_text. Added in 4.6.
+     */
+    SPEECH_OPT_CFG_SCALE_VOICE_CAPTION = 79,
+    /**
+     * "cfg_min_t_voice_caption", a number from 0 to 1: the earliest time of the guidance by the voice caption, which
+     * runs to cfg_max_t, as cfg_min_t says. Added in 4.6.
+     */
+    SPEECH_OPT_CFG_MIN_T_VOICE_CAPTION = 80,
+    /**
+     * "cfg_min_t_instructions", a number from 0 to 1: the earliest time of the guidance by the instructions, as
+     * cfg_min_t_voice_caption. Added in 4.6.
+     */
+    SPEECH_OPT_CFG_MIN_T_INSTRUCTIONS = 81,
+    /**
+     * "cfg_scale_tag", a number of 0 or more: how strongly a guided sampler follows the tags written in the text, such as
+     * "[laughs]" or "<whisper>...</whisper>", against a branch of the batch that reads the text without them; it takes
+     * the place of cfg_scale_text while its guidance runs. It applies to a text with tags, and a text without them
+     * leaves it unused. Added in 4.6.
+     */
+    SPEECH_OPT_CFG_SCALE_TAG = 82,
+    /**
+     * "cfg_min_t_tag", a number from 0 to 1: the earliest time of the guidance by the tags, as cfg_min_t_voice_caption.
+     * Added in 4.6.
+     */
+    SPEECH_OPT_CFG_MIN_T_TAG = 83,
+    /**
+     * "original_text", a string: the text of the audio a synthesis continues, which speech_request_set_audio() gives;
+     * the speech goes on from that audio in its voice and way of speaking, as one with it. A model that takes it takes
+     * both or neither. Added in 4.6.
+     */
+    SPEECH_OPT_ORIGINAL_TEXT = 84
 } speech_option;
 
 /** The type of an option's values, which names the setter that takes them. */
@@ -609,8 +661,11 @@ SPEECH_API speech_status speech_load_params_set_device(speech_load_params * para
  * The number of threads the CPU computes with, 1 or more: a preference about how the work runs, which applies to
  * whatever the model computes on the CPU: all of its graphs for a model on the CPU, and for a model on a GPU those it
  * computes on the CPU, such as a decoding with decode_on_cpu, or none. Without it the library takes the machine's
- * performance cores, or its physical cores where the system does not tell them apart. The model's information reports
- * the number in effect (speech_model_info_threads()).
+ * performance cores, or its physical cores where the system does not tell them apart; on Linux, only those the process
+ * may run on, and no more than the whole CPUs its control groups' quota allows, as in a container with a CPU limit. The
+ * model's information reports the number in effect (speech_model_info_threads()). A WebAssembly build without threads
+ * computes with 1 alone, and one with threads with at most the browser's logical processors, 4 by default; each refuses
+ * more as SPEECH_ERROR_INVALID_ARGUMENT.
  */
 SPEECH_API speech_status speech_load_params_set_threads(speech_load_params * params, int threads);
 
@@ -1093,10 +1148,11 @@ SPEECH_API speech_status speech_request_set_text(speech_request * request, const
 
 /**
  * The audio a recognition request recognizes, a detection request finds speech in, a diarization request diarizes or an
- * enhancement request enhances: `n_samples` mono samples, nominally within [-1, 1], at `sample_rate` Hz, copied. Audio
- * at a rate other than the model's is resampled to it when the request runs; an enhancement model, whose sample rate is
- * 0, enhances it at its own rate or the request's bwe. At least one sample is needed. A synthesis model is
- * SPEECH_ERROR_UNSUPPORTED.
+ * enhancement request enhances, or that a synthesis request continues: `n_samples` mono samples, nominally within
+ * [-1, 1], at `sample_rate` Hz, copied. Audio at a rate other than the model's is resampled to it when the request
+ * runs; an enhancement model, whose sample rate is 0, enhances it at its own rate or the request's bwe. At least one
+ * sample is needed. A synthesis request continues it with the option original_text, its text, and a synthesis model
+ * that does not take original_text is SPEECH_ERROR_UNSUPPORTED. Changed in 4.6 for synthesis.
  */
 SPEECH_API speech_status speech_request_set_audio(speech_request * request, const float * samples, size_t n_samples,
                                                   int sample_rate);
@@ -1264,6 +1320,17 @@ SPEECH_API speech_status speech_detection_region(const speech_detection * detect
  * soon. 0 when neither, and after speech_detection_end().
  */
 SPEECH_API int speech_detection_speaking(const speech_detection * detection, double * start, int * kept);
+
+/**
+ * Whether the speech of the region speech_detection_speaking() reports has stopped (1), with in `*end`, unless NULL, the
+ * end in seconds it is given with if no speech starts again: for the region under way, once its probability has fallen
+ * below the threshold less 0.15 (0.01 at least) and not risen above the threshold since, where it is longer than
+ * min_speech_duration_ms; for a region whose end waits on what follows, while no region has begun after it. The region
+ * takes another end where a region starts within twice speech_pad_ms of it, max_speech_duration_s cuts it elsewhere or
+ * the audio ends first. A caller can start on the region's audio while the silence that ends it goes on. 0 while someone
+ * speaks or no region has begun, and after speech_detection_end(). Added in 4.3.
+ */
+SPEECH_API int speech_detection_ending(const speech_detection * detection, double * end);
 
 /*
  * Diarizations of audio that arrives a piece at a time, as from a microphone or a meeting's call, for a diarization model:
@@ -1523,7 +1590,8 @@ SPEECH_API const char * speech_result_untimed(const speech_result * result);
  * The number of languages a recognition heard: those the model wrote before its text, or the language a request forced
  * on a model that the language steers, which the model's prompt writes for it. 0 for a model of another task, a
  * cancelled request, a model that writes no language (FastConformer, whose parakeet model of many languages tells them
- * apart without writing any), audio in which the model heard no speech (Qwen3-ASR's language None, or nothing written
+ * apart without writing any, but for Nemotron 3.5 ASR Streaming, which writes language tags among its text and gives
+ * the language of its last one), audio in which the model heard no speech (Qwen3-ASR's language None, or nothing written
  * after a forced language), and a name the model wrote that is none of its languages, which a warning in the log
  * reports. A recognition of audio that the model takes in parts (Qwen3-ASR past 1200 s) has the languages of its parts
  * in the order of the audio, one for each run of parts of the same language, as qwen-asr's merge_languages() merges

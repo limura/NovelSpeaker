@@ -4688,3 +4688,17 @@ Version 2.6.3
 "AIConnection_AddSection" = "接続先を追加";
 "AIConnection_NoRegistered" = "登録済みの接続先はありません";
 "AIConnection_DeleteRow" = "%@を削除";
+
+"IrodoriV5_LicenseTitle" = "v5 Small: MIT / コーデックの基盤: Apache-2.0";
+"IrodoriV5_PlaybackSteps" = "読み上げのステップ数";
+
+"IrodoriCatalog_BatchSelectionCount" = "取得する声: %d件";
+"IrodoriCatalog_BatchDownloadSize" = "音声ファイルの合計サイズ";
+"IrodoriCatalog_BatchDuplicateCount" = "取得済みの再追加: %d件";
+"IrodoriCatalog_BatchConditionCount" = "この条件が適用される声: %d件";
+"IrodoriCatalog_BatchDownloading" = "声を取得中…";
+
+"SpeakerSettings_SelectVisible" = "表示中の発話設定をすべて選択";
+"SpeakerSettings_BulkDelete" = "選択した発話設定を削除";
+"SpeakerSettings_BulkDeleteConfirm" = "発話設定を%d件削除しますか？";
+"SpeakerSettings_BulkDeleteHelp" = "標準の発話設定と登録済みの声は削除されません。削除した発話設定を使っていた箇所では、設定の選び直しが必要になる場合があります。";

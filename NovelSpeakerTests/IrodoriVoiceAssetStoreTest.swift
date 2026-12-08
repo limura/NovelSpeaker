@@ -88,7 +88,7 @@ final class IrodoriVoiceAssetStoreTest: XCTestCase {
         XCTAssertEqual(try store.resolve(voiceIdentifier: speaker.voiceIdentifier, configuration: configuration).signature, key)
         try store.rename(realm: db, id: id, displayName: "Renamed")
         XCTAssertEqual(try store.resolve(voiceIdentifier: id, configuration: configuration).signature, key)
-        XCTAssertEqual(RealmUtil.currentSchemaVersion, 28)
+        XCTAssertEqual(RealmUtil.currentSchemaVersion, 43)
     }
     func testSentencePolicyInvalidatesOldAudioIdentity() throws {
         let id = try add()

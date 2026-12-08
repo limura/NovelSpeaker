@@ -914,6 +914,39 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         added.tap();XCTAssertFalse(app.cells["SpeechEngine-"+addedID].exists)
     }
 
+    func testSpeakerSettingsEditCanDeleteMultipleAndKeepsDefault() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-SpeakerSettingsBulkEditTesting", "-AppleLanguages", "(ja)", "-AppleLocale", "ja_JP"]
+        app.launch()
+        let edit = app.buttons["SpeakerSettingsEdit"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 10)); edit.tap()
+        let all = app.buttons["SpeakerSettingsSelectVisible"]
+        let remove = app.buttons["SpeakerSettingsDeleteSelected"]
+        XCTAssertTrue(all.waitForExistence(timeout: 5))
+        XCTAssertFalse(remove.isEnabled)
+        let one = app.cells["SpeakerSummary-話者2"]
+        reveal(one, in: app); one.tap()
+        XCTAssertTrue(remove.isEnabled)
+        XCTAssertEqual(remove.value as? String, "1")
+        one.tap(); XCTAssertFalse(remove.isEnabled)
+        all.tap(); XCTAssertTrue(remove.isEnabled); remove.tap()
+        let confirm = app.alerts.firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.buttons["キャンセル"].tap()
+        XCTAssertTrue(remove.isEnabled); remove.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        confirm.buttons["選択した発話設定を削除"].tap()
+        XCTAssertTrue(app.cells["SpeakerSummary-話者2"].waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.cells["SpeakerSummary-話者10"].waitForNonExistence(timeout: 5))
+        let standard = app.cells["SpeakerSummary-UI検証話者"]
+        XCTAssertTrue(standard.waitForExistence(timeout: 5))
+        XCTAssertFalse(remove.isEnabled)
+        app.buttons["SpeakerSettingsDone"].tap()
+        XCTAssertTrue(remove.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(edit.exists)
+    }
+
     func testSpeakerSummaryExternalRenameVoiceChangeAndStandardProtection() {
         continueAfterFailure=false
         let app=XCUIApplication();app.launchArguments=["-IrodoriVoiceRegistrationUITesting","-SpeakerSettingsSummaryTesting","-AppleLanguages","(ja)","-AppleLocale","ja_JP"];app.launch()
@@ -933,7 +966,8 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         update.tap();expectation(for:NSPredicate(format:"value CONTAINS %@","登録済みの声B"),evaluatedWith:target);waitForExpectations(timeout:5)
         reveal(target,in:app,upward:false);target.tap()
         search.tap();search.typeText(String(repeating:XCUIKeyboardKey.delete.rawValue,count:7))
-        app.buttons["キャンセル"].tap()
+        let cancelSearch = app.buttons.matching(NSPredicate(format: "label IN %@", ["キャンセル", "閉じる"])).firstMatch
+        XCTAssertTrue(cancelSearch.waitForExistence(timeout: 5)); cancelSearch.tap()
         update.tap()
         let standard=app.cells["SpeakerSummary-話者10"]
         XCTAssertTrue(standard.waitForExistence(timeout:5));reveal(standard,in:app,upward:false)
@@ -2726,12 +2760,13 @@ extension IrodoriVoiceRegistrationUITests {
 final class IrodoriRemoteCatalogUITests: XCTestCase {
     private let firstID="45b1f747-84b5-4f11-b315-7f62bfeb5610"
     private func shot(_ name:String) {let a=XCTAttachment(screenshot:XCUIScreen.main.screenshot());a.name=name;a.lifetime = .keepAlways;add(a)}
-    private func open(settings:Bool,missing:Bool=false,largeText:Bool=false,accessibilityFixture:Bool=false)->XCUIApplication {
+    private func open(settings:Bool,missing:Bool=false,largeText:Bool=false,accessibilityFixture:Bool=false,batch59:Bool=false)->XCUIApplication {
         continueAfterFailure=false
         let app=XCUIApplication()
         app.launchArguments=["-IrodoriVoiceRegistrationUITesting","-AppleLanguages","(ja)","-AppleLocale","ja_JP","-IrodoriDevelopmentCatalogURL","http://172.21.139.109:8877/catalog.json"]
         if missing {app.launchArguments.append("-IrodoriCatalogMissingUITesting")}
-        if accessibilityFixture {app.launchArguments.append("-IrodoriCatalogAccessibilityTesting")}
+        if accessibilityFixture || batch59 {app.launchArguments.append("-IrodoriCatalogAccessibilityTesting")}
+        if batch59 {app.launchArguments.append("-IrodoriCatalogBatch59Testing")}
         if largeText {app.launchArguments += ["-UIPreferredContentSizeCategoryName","UICTContentSizeCategoryAccessibilityXXXL"]}
         if settings {app.launchArguments.append("-IrodoriDirectSettingsTesting")}
         app.launch()
@@ -2758,7 +2793,7 @@ final class IrodoriRemoteCatalogUITests: XCTestCase {
         shot(settings ? "catalog-entry-management-blue-first":"catalog-entry-selection-blue-first")
         entry.tap()
         XCTAssertTrue(app.staticTexts["IrodoriCatalogCount"].waitForExistence(timeout:20),app.debugDescription)
-        XCTAssertTrue(app.staticTexts["IrodoriCatalogCount"].label.contains(accessibilityFixture ? "3":(missing ? "1":"56")));return app
+        XCTAssertTrue(app.staticTexts["IrodoriCatalogCount"].label.contains(batch59 ? "59" : accessibilityFixture ? "3" : (missing ? "1":"56")));return app
     }
     func testLAN56FromManagementPreviewImportDuplicateCancelAndDetails() {
         let app=open(settings:true)
@@ -2828,7 +2863,8 @@ final class IrodoriRemoteCatalogUITests: XCTestCase {
         print("REMOVED SELECTION HIERARCHY "+app.debugDescription)
         shot("catalog-removed-selected-before-fetch")
         let selectedImport=app.buttons["IrodoriCatalogBatchImport"];XCTAssertTrue(selectedImport.isEnabled);XCTAssertTrue(selectedImport.label.contains("1件"));selectedImport.tap()
-        let alert=app.alerts["選択した声を取得しますか？"];XCTAssertTrue(alert.waitForExistence(timeout:3));alert.buttons["取得する"].tap()
+        let confirm = app.buttons["IrodoriCatalogBatchConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout:5));confirm.tap()
         let failure=app.alerts.firstMatch;XCTAssertTrue(failure.waitForExistence(timeout:8))
         XCTAssertTrue(failure.staticTexts.allElementsBoundByIndex.contains { $0.label.contains("削除または更新") })
         shot("catalog-404-reload-guidance");failure.buttons["OK"].tap()
@@ -3611,10 +3647,26 @@ extension IrodoriVoiceRegistrationUITests {
 
 extension IrodoriRemoteCatalogUITests {
     func testCatalogBatchSelectAllShowsTermsAndCancelDoesNotImport() {
-        let app=open(settings:true);app.buttons["IrodoriCatalogBatchSelect"].tap();app.buttons["未追加を全選択"].tap()
-        let get=app.buttons["IrodoriCatalogBatchImport"];XCTAssertTrue(get.waitForExistence(timeout:5));XCTAssertTrue(get.isEnabled);get.tap()
-        let confirm=app.alerts["選択した声を取得しますか？"];XCTAssertTrue(confirm.waitForExistence(timeout:3));XCTAssertTrue(confirm.staticTexts.allElementsBoundByIndex.contains{$0.label.contains("順番に取得")});shot("catalog-batch-terms-confirmation")
-        confirm.buttons["キャンセル"].tap();XCTAssertTrue(get.waitForExistence(timeout:3));XCTAssertFalse(app.staticTexts["IrodoriCatalogBatchProgress"].exists)
+        let app=open(settings:true,batch59:true)
+        app.buttons["IrodoriCatalogBatchSelect"].tap()
+        app.buttons["未追加を全選択"].tap()
+        let get=app.buttons["IrodoriCatalogBatchImport"]
+        XCTAssertTrue(get.waitForExistence(timeout:5));XCTAssertTrue(get.isEnabled);get.tap()
+        let confirm = app.buttons["IrodoriCatalogBatchConfirm"]
+        XCTAssertTrue(confirm.waitForExistence(timeout:5))
+        XCTAssertTrue(app.staticTexts["IrodoriCatalogBatchSelectionCount"].label.contains("59"))
+        XCTAssertTrue(app.staticTexts["IrodoriCatalogBatchTerms-0"].isHittable)
+        XCTAssertFalse(app.staticTexts["IrodoriCatalogBatchTerms-1"].exists)
+        let header = app.navigationBars["選択した声を取得しますか？"]
+        header.buttons["キャンセル"].tap()
+        XCTAssertTrue(get.waitForExistence(timeout:5))
+        XCTAssertFalse(app.buttons["IrodoriCatalogBatchCancel"].exists)
+        get.tap()
+        XCTAssertTrue(confirm.waitForExistence(timeout:5));confirm.tap()
+        let progress = app.staticTexts["IrodoriCatalogBatchLiveProgress"]
+        XCTAssertTrue(progress.waitForExistence(timeout:5));XCTAssertTrue(progress.label.contains("1 / 59"))
+        app.buttons["IrodoriCatalogBatchCancel"].tap()
+        XCTAssertTrue(app.buttons["IrodoriCatalogBatchRetry"].waitForExistence(timeout:5))
         app.terminate()
     }
 }
@@ -3625,9 +3677,9 @@ extension IrodoriRemoteCatalogUITests {
         app.buttons["IrodoriCatalogBatchSelect"].tap()
         app.buttons["未追加を全選択"].tap()
         app.buttons["IrodoriCatalogBatchImport"].tap()
-        let confirm = app.alerts["選択した声を取得しますか？"]
+        let confirm = app.buttons["IrodoriCatalogBatchConfirm"]
         XCTAssertTrue(confirm.waitForExistence(timeout: 5))
-        confirm.buttons["取得する"].tap()
+        confirm.tap()
         let result = app.alerts["取得できた声はありません"]
         XCTAssertTrue(result.waitForExistence(timeout: 10))
         XCTAssertEqual(result.buttons.count, 1)
@@ -3645,7 +3697,7 @@ extension IrodoriRemoteCatalogUITests {
         details.tap();XCTAssertTrue(app.navigationBars.buttons["閉じる"].waitForExistence(timeout:3));app.navigationBars.buttons["閉じる"].tap()
         app.buttons["IrodoriCatalogBatchSelect"].tap();app.buttons["未追加を全選択"].tap()
         let batch=app.buttons["IrodoriCatalogBatchImport"];XCTAssertTrue(batch.isEnabled);XCTAssertTrue(batch.label.contains("1件"));batch.tap()
-        let confirm=app.alerts["選択した声を取得しますか？"];XCTAssertTrue(confirm.waitForExistence(timeout:3));confirm.buttons["キャンセル"].tap()
+        let confirm=app.navigationBars["選択した声を取得しますか？"];XCTAssertTrue(confirm.waitForExistence(timeout:5));confirm.buttons["キャンセル"].tap()
         XCTAssertTrue(batch.isEnabled);shot("compact-catalog-selected-cancelled");app.terminate()
     }
     func testCompactCatalogAccessibilityKeepsNamedActionsReachable() {

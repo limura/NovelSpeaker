@@ -106,7 +106,7 @@ actor IrodoriModelInstaller {
     }
     static func validateNativeFile(_ url: URL) throws {
         let info=try IrodoriGGUF.read(url)
-        guard info.strings["general.architecture"] == "irodori-tts",info.integers["speech.layout"] == 2 else {throw ModelFailure.format}
+        guard info.strings["general.architecture"] == "irodori-tts",[2, 4].contains(info.integers["speech.layout"] ?? 0) else {throw ModelFailure.format}
         try IrodoriVoiceCapabilities.validateMainModel(url)
     }
     private func validate(_ entry: IrodoriModelCatalog.Entry) throws {
@@ -244,6 +244,8 @@ actor IrodoriModelInstaller {
                     else {try? fm.removeItem(at:checked)}
                 }
             }
+            guard let expectedLayout = entry.expectedLayout,
+                  try IrodoriGGUF.read(checked).integers["speech.layout"] == expectedLayout else { throw ModelFailure.format }
             try fileValidator(checked);try Task.checkCancellation();try StorefrontFeaturePolicy.requireOptionalFeatures()
             let folder=root.appendingPathComponent("DownloadedModels",isDirectory:true);try fm.createDirectory(at:folder,withIntermediateDirectories:true)
             let target=folder.appendingPathComponent(entry.sha256+"-"+UUID().uuidString+".gguf")

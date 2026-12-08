@@ -130,30 +130,38 @@ struct IrodoriConfiguration {
     }()
     #endif
     private static let configurationLock = NSRecursiveLock()
+    static let v5StepRange = 8...40
+    static let defaultV5Steps = 10
+    static func playbackSteps(modelLayout: UInt64?, v5Steps: Int) -> Int64 {
+        guard modelLayout == 4 else { return 4 }
+        return Int64(min(v5StepRange.upperBound, max(v5StepRange.lowerBound, v5Steps)))
+    }
     var model = ""
     var reference = ""
     var instructions = ""
     var fallback = false
     var revision = UUID().uuidString
+    var v5Steps = IrodoriConfiguration.defaultV5Steps
     static var current: Self {
         configurationLock.lock(); defer { configurationLock.unlock() }
         #if DEBUG && targetEnvironment(simulator)
         if isRegistrationUITesting, let configuration = registrationUITestConfiguration { return configuration }
         #endif
         let d = UserDefaults.standard.dictionary(forKey: "IrodoriConfiguration") ?? [:]
-        return Self(model: d["model"] as? String ?? "", reference: d["reference"] as? String ?? "", instructions: d["instructions"] as? String ?? "", fallback: d["fallback"] as? Bool ?? false, revision: d["revision"] as? String ?? "unconfigured")
+        return Self(model: d["model"] as? String ?? "", reference: d["reference"] as? String ?? "", instructions: d["instructions"] as? String ?? "", fallback: d["fallback"] as? Bool ?? false, revision: d["revision"] as? String ?? "unconfigured",
+                    v5Steps: d["v5Steps"] as? Int ?? Self.defaultV5Steps)
     }
     func save() {
         Self.configurationLock.lock(); defer { Self.configurationLock.unlock() }
         let old = Self.current
-        let revision = old.model == model && old.reference == reference && old.instructions == instructions ? old.revision : UUID().uuidString
+        let revision = old.model == model && old.reference == reference && old.instructions == instructions && old.v5Steps == v5Steps ? old.revision : UUID().uuidString
         #if DEBUG && targetEnvironment(simulator)
         if Self.isRegistrationUITesting, Self.registrationUITestConfiguration != nil {
-            Self.registrationUITestConfiguration = Self(model: model, reference: reference, instructions: instructions, fallback: fallback, revision: revision)
+            Self.registrationUITestConfiguration = Self(model: model, reference: reference, instructions: instructions, fallback: fallback, revision: revision, v5Steps: v5Steps)
             return
         }
         #endif
-        UserDefaults.standard.set(["model": model, "reference": reference, "instructions": instructions, "fallback": fallback, "revision": revision], forKey: "IrodoriConfiguration")
+        UserDefaults.standard.set(["model": model, "reference": reference, "instructions": instructions, "fallback": fallback, "revision": revision, "v5Steps": v5Steps], forKey: "IrodoriConfiguration")
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
         if old.model != model { Task.detached(priority: .utility) { try? IrodoriVoiceAssetStore.shared.prepareModel(configuration: self) } }
         #endif
@@ -405,12 +413,12 @@ final class IrodoriRuntime: @unchecked Sendable {
         guard let modelBytes, speech_model_get_info(model, &info) == SPEECH_OK, let info else { return nil }
         defer { speech_model_info_free(info) }
         var floats: [String: Double] = [:]
-        for (name, key) in [("speed", SPEECH_OPT_SPEED), ("guidanceText", SPEECH_OPT_CFG_SCALE_TEXT), ("guidanceSpeaker", SPEECH_OPT_CFG_SCALE_SPEAKER), ("guidanceInstructions", SPEECH_OPT_CFG_SCALE_INSTRUCTIONS)] {
+        for (name, key) in [("speed", SPEECH_OPT_SPEED), ("guidanceText", SPEECH_OPT_CFG_SCALE_TEXT), ("guidanceSpeaker", SPEECH_OPT_CFG_SCALE_SPEAKER), ("guidanceInstructions", SPEECH_OPT_CFG_SCALE_INSTRUCTIONS), ("guidanceVoiceCaption", SPEECH_OPT_CFG_SCALE_VOICE_CAPTION)] {
             var value = 0.0
             if speech_model_info_takes(info, key) != 0, speech_model_info_option_default_float(info, key, &value) == SPEECH_OK, value.isFinite { floats[name] = value }
         }
         if let speed = parameters.speed { floats["speed"] = speed }
-        if let weight = parameters.captionWeight { floats["guidanceInstructions"] = weight }
+        if let weight = parameters.captionWeight { floats[input.isV5 ? "guidanceVoiceCaption" : "guidanceInstructions"] = weight }
         let recipe = IrodoriVoiceGenerationRecipe(version: 1, caption: parameters.caption, text: parameters.text, nativeTexts: nativeTexts,
             seed: parameters.seed, steps: parameters.steps, effectiveFloatOptions: floats, modelSHA256: input.modelSHA256, modelBytes: modelBytes,
             runtimeVersion: IrodoriVoiceAssetStore.runtimeVersion, speechCommit: IrodoriModelCatalog.bundledCommit, chunkPolicy: IrodoriTextChunker.policyVersion)
@@ -444,7 +452,7 @@ final class IrodoriRuntime: @unchecked Sendable {
         catch { throw IrodoriFailure(message: error.localizedDescription) }
         if let referenceOverride {
             let hash = try IrodoriVoiceAssetStore.streamHash(referenceOverride, maximum: IrodoriVoiceAssetStore.maximumVoiceBytes)
-            input = .init(model: input.model, modelSHA256: input.modelSHA256, voice: referenceOverride, voiceSHA256: hash, instructions: input.instructions, signature: input.signature)
+            input = .init(model: input.model, modelSHA256: input.modelSHA256, voice: referenceOverride, voiceSHA256: hash, instructions: input.instructions, signature: input.signature, isV5: input.isV5, playbackSteps: input.playbackSteps)
         }
         let resolvedInput = input
         let recipeModelBytes = (try? input.model.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { UInt64($0) }
@@ -527,11 +535,12 @@ final class IrodoriRuntime: @unchecked Sendable {
                         defer { speech_request_free(req) }
                         try irodoriChecked(speech_request_set_text(req, chunk))
                         try irodoriChecked(speech_request_set_string(req, SPEECH_OPT_VOICE, voiceName))
-                        try irodoriChecked(speech_request_set_string(req, SPEECH_OPT_INSTRUCTIONS, resolvedInput.instructions))
-                        try irodoriChecked(speech_request_set_int(req, SPEECH_OPT_STEPS, generation?.steps ?? 4))
+                        let captionKey = generation != nil && resolvedInput.isV5 ? SPEECH_OPT_VOICE_CAPTION : SPEECH_OPT_INSTRUCTIONS
+                        try irodoriChecked(speech_request_set_string(req, captionKey, resolvedInput.instructions))
+                        try irodoriChecked(speech_request_set_int(req, SPEECH_OPT_STEPS, generation?.steps ?? resolvedInput.playbackSteps))
                         try irodoriChecked(speech_request_set_int(req, SPEECH_OPT_SEED, generation?.seed ?? 1))
                         if let speed = generation?.speed { try irodoriChecked(speech_request_set_float(req, SPEECH_OPT_SPEED, speed)) }
-                        if let weight = generation?.captionWeight { try irodoriChecked(speech_request_set_float(req, SPEECH_OPT_CFG_SCALE_INSTRUCTIONS, weight)) }
+                        if let weight = generation?.captionWeight { try irodoriChecked(speech_request_set_float(req, resolvedInput.isV5 ? SPEECH_OPT_CFG_SCALE_VOICE_CAPTION : SPEECH_OPT_CFG_SCALE_INSTRUCTIONS, weight)) }
                         self.lock.lock(); self.request = req
                         if !self.foreground || cancellation.isCancelled || !StorefrontFeaturePolicy.allowsOptionalFeatures { speech_request_cancel(req) }
                         self.lock.unlock()
@@ -570,7 +579,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                     #if DEBUG && targetEnvironment(simulator)
                     // All corresponding C setters above returned SPEECH_OK and synthesis succeeded.
                     self.lastSuccessfulVoice = ["engine":"IRODORI", "uuid":voiceIdentifier ?? "irodori", "voiceSHA256":resolvedInput.voiceSHA256, "modelSHA256":resolvedInput.modelSHA256, "nativeVoice":voiceName, "wavSHA256":IrodoriVoiceAssetStore.digest(wav),
-                        "generation":String(generation != nil), "seed":String(generation?.seed ?? 1), "steps":String(generation?.steps ?? 4),
+                        "generation":String(generation != nil), "seed":String(generation?.seed ?? 1), "steps":String(generation?.steps ?? resolvedInput.playbackSteps),
                         "speed":generation?.speed.map(String.init(describing:)) ?? "runtime-default",
                         "captionWeight":generation?.captionWeight.map(String.init(describing:)) ?? "not-set",
                         "captionSHA256":IrodoriVoiceAssetStore.digest(Data(resolvedInput.instructions.utf8))]

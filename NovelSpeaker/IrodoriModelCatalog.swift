@@ -3,8 +3,8 @@ import Foundation
 
 struct IrodoriModelCatalog: Codable, Equatable, Sendable {
     static let catalogVersion = 3
-    static let speechCommit = "8d18924cd238b87c0297df112f7ff40783a6414f"
-    static let supportedRuntime = "0.11.0"
+    static let speechCommit = "13bb86b506776965308efc64808303d2fdc37cb7"
+    static let supportedRuntime = "0.15.0"
     static var bundledCommit:String {
         guard let url=Bundle.main.url(forResource:"IrodoriRuntimeBuild",withExtension:"json"),let data=try? Data(contentsOf:url),data.count <= 16384,
               let value=try? JSONSerialization.jsonObject(with:data) as? [String:Any],value["version"] as? String == IrodoriVoiceAssetStore.runtimeVersion,
@@ -44,6 +44,13 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
         var minimumIOS: Int
         var gpuFamily: Int
         var license: License
+        var expectedLayout: UInt64? {
+            switch (family, format) {
+            case ("irodori-small-mf-v4.1", "gguf3-irodori-layout2"): return 2
+            case ("irodori-small-v5", "gguf3-irodori-layout4"): return 4
+            default: return nil
+            }
+        }
         var consentKey: String { IrodoriVoiceAssetStore.digest(Data((sha256 + "|" + license.digest).utf8)) }
         func sameArtifact(as other: Self) -> Bool {
             id == other.id && name == other.name && family == other.family && format == other.format && repository == other.repository && revision == other.revision && filename == other.filename && sha256 == other.sha256 && bytes == other.bytes && language == other.language && minimumIOS == other.minimumIOS && gpuFamily == other.gpuFamily
@@ -68,7 +75,7 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
         for model in models {
             guard let known=approved.first(where:{$0.id == model.id}),model.sameArtifact(as:known),
                   model.minimumIOS <= context.iosMajor,model.gpuFamily <= context.gpuFamily,
-                  model.family == "irodori-small-mf-v4.1",model.format == "gguf3-irodori-layout2",model.bytes > 0,model.bytes <= 8*1024*1024*1024,
+                  model.expectedLayout != nil,model.bytes > 0,model.bytes <= 8*1024*1024*1024,
                   IrodoriVoiceCompatibility.validHash(model.sha256),model.revision.count == 40,model.revision.utf8.allSatisfy({(48...57).contains($0)||(97...102).contains($0)}),
                   let url=Self.publicHTTPS(model.url),url.pathComponents.contains(model.revision)||url.pathComponents.contains(model.sha256),url.pathExtension.lowercased() == "gguf",
                   model.name.count <= 160,model.license.kind == "MIT+Apache-2.0",model.license.title == known.license.title,model.license.title.count <= 200,!model.license.text.isEmpty,model.license.text.utf8.count <= 32768,let terms=Self.publicHTTPS(model.license.url),terms.pathComponents.contains(model.revision) || terms.pathComponents.contains(model.sha256) else { throw Failure.invalidCatalog }
@@ -101,10 +108,21 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             ("q8_0", "Q8_0", 1207133984, "2d161b0bbcd74f906f6b07e03d031075f8ae916db1b8bd4daf16cb37b451086a"),
             ("f16", "F16", 1920321792, "e237dc3eefe469b8bba87872beacf12fb7fe00dbdf85767edca8ec04ab910d13")
         ]
-        let models = artifacts.map { artifact in
+        var models = artifacts.map { artifact in
             let filename = "Irodori-TTS-866M-MF-v4.1-\(artifact.type).gguf"
-            return Entry(id:"irodori-small-mf-v4.1-\(artifact.id)",name:"Irodori-TTS Small-MF \(artifact.type)",family:"irodori-small-mf-v4.1",format:"gguf3-irodori-layout2",repository:repository,revision:revision,filename:filename,url:"https://huggingface.co/\(repository)/resolve/\(revision)/\(filename)",sha256:artifact.hash,bytes:artifact.bytes,language:"ja",minimumIOS:16,gpuFamily:7,license:license)
+            return Entry(id:"irodori-small-mf-v4.1-\(artifact.id)",name:"Irodori-TTS v4.1 Small-MF \(artifact.type)",family:"irodori-small-mf-v4.1",format:"gguf3-irodori-layout2",repository:repository,revision:revision,filename:filename,url:"https://huggingface.co/\(repository)/resolve/\(revision)/\(filename)",sha256:artifact.hash,bytes:artifact.bytes,language:"ja",minimumIOS:16,gpuFamily:7,license:license)
         }
+        let v5Repository = "sakasegawa/Irodori-TTS-v5-Small-GGUF"
+        let v5Revision = "2ee8d8a2446038ea34ef09d55f5c0ad51251af33"
+        let v5File = "Irodori-TTS-1.3B-v5-Q4_K.gguf"
+        let v5License = License(kind: license.kind,
+            title: NSLocalizedString("IrodoriV5_LicenseTitle", comment: ""),
+            text: license.text, url: "https://huggingface.co/\(v5Repository)/blob/\(v5Revision)/README.md")
+        models.append(.init(id: "irodori-small-v5-q4_k", name: "Irodori-TTS v5 Small Q4_K", family: "irodori-small-v5",
+            format: "gguf3-irodori-layout4", repository: v5Repository, revision: v5Revision, filename: v5File,
+            url: "https://huggingface.co/\(v5Repository)/resolve/\(v5Revision)/\(v5File)",
+            sha256: "aa211fe4f6da4f21fedf19099e4b468c06401aedf633d9c382dc88933c45e0f3", bytes: 1114537056,
+            language: "ja", minimumIOS: 16, gpuFamily: 7, license: v5License))
         return .init(version:catalogVersion,requirements:.init(runtime:supportedRuntime,speechCommit:speechCommit),models:models)
     }
 }

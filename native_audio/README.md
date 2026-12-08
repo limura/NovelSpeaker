@@ -4,7 +4,7 @@
 
 ## 固定範囲
 
-`sources.lock.json` が upstream commit、変更前後の対象ファイル SHA256、patch SHA256、診断 overlay、ORT バイナリとツールチェーンを固定します。VOICEVOX 0.17.0 / ORT 1.23.2、speech.cpp 0.11.0 (`8d18924c`) と対応 ggml (`79b50d23`) を固定します。VOICEVOX / ORT の版・ソース・バイナリは変更しません。Cargo の workspace version のみ公式リリースと同じ 0.17.0 に stamp し、依存版を更新しません。
+`sources.lock.json` が upstream commit、変更前後の対象ファイル SHA256、patch SHA256、診断 overlay、ORT バイナリとツールチェーンを固定します。VOICEVOX 0.17.0 / ORT 1.23.2、speech.cpp 0.15.0 (`13bb86b5`) と対応 ggml (`2e032120`) を固定します。VOICEVOX / ORT の版・ソース・バイナリは変更しません。Cargo の workspace version のみ公式リリースと同じ 0.17.0 に stamp し、依存版を更新しません。
 
 - `voicevox/vvm-fallible-reserve.patch`: VVM entry の `Vec::with_capacity` を `try_reserve_exact` に変更。確保失敗は既存の ReadZipEntry error / C API error 17 へ返します。
 - `voicevox/vvm-fixed-entry-read.patch`: Fixed-length read, one-byte EOF probe, and CRC validation eliminate implicit EOF growth. Size/CRC errors retain C API error17.
@@ -35,7 +35,7 @@ python3 -B scripts/rebuild_audio_libraries.py vendor --work /absolute/isolated/w
 
 vendor は red-green 証拠・source-lock・VOICEVOX artifact SHA・speech公開headerを確認し、旧ライブラリを作業先 original-vendor に保全します。失敗時はライブラリを戻します。元の SpeechCppIOSLab は編集せず、専用 work 内だけをビルドします。ライセンスは既存の取り込み処理で維持します。source-lock と framework は同時に扱ってください。ABI / header / architecture とアプリ回帰、Release を再検証してから配備します。バイト単位の再ビルド一致は保証していません（ビルドパス・署名等が含まれます）。
 
-## speech.cpp 0.11.0 の単独更新
+## speech.cpp の単独更新
 
 `build-speechcpp` は speech.cpp / ggml だけを準備・ビルドし、VOICEVOX や旧作業場を変更しません。
 iOS 向け静的ライブラリのビルド下限はアプリと同じ 15.0 です。Irodori-TTS の利用条件は変わりません。
@@ -53,7 +53,7 @@ python3 -B scripts/rebuild_audio_libraries.py vendor-speechcpp --work /absolute/
 ```
 
 `vendor-speechcpp` は source lock、version、commit、両アーキテクチャの artifact SHA256 と header を検証し、旧成果物を `original-speech-vendor` に保全します。モデル・声ファイル・同意・配信先には変更を加えません。
-カタログの runtime / commit 完全一致は維持します。実ライブラリの version が音声キャッシュ鍵に入るため、0.8.10 の音声は0.11.0で再使用しません（旧ファイルは削除しません）。
+0.15.0 では v4.1 Small-MF と v5 Small Q4_K を併存させます。以前の参照音声はコーデックハッシュで従来どおり判定します。カタログの runtime / commit 完全一致は維持します。実ライブラリの version が音声キャッシュ鍵に入るため、0.8.10 の音声は0.11.0で再使用しません（旧ファイルは削除しません）。
 
 ## 0.8.10 時点の診断と限界（履歴）
 

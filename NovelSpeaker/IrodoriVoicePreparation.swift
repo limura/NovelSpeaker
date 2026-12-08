@@ -61,9 +61,12 @@ struct IrodoriVoiceCapabilities: Equatable, Sendable {
         }
         var steps: Int64 = 4
         _ = speech_model_info_option_default_int(info, SPEECH_OPT_STEPS, &steps)
+        let isV5 = try IrodoriGGUF.read(model).integers["speech.layout"] == 4
+        let captionKey = isV5 ? SPEECH_OPT_VOICE_CAPTION : SPEECH_OPT_INSTRUCTIONS
+        let captionWeightKey = isV5 ? SPEECH_OPT_CFG_SCALE_VOICE_CAPTION : SPEECH_OPT_CFG_SCALE_INSTRUCTIONS
         return Self(speed: option(SPEECH_OPT_SPEED, lower: 0.1, upper: 10),
-                    captionWeight: option(SPEECH_OPT_CFG_SCALE_INSTRUCTIONS, lower: 0, upper: 100),
-                    defaultSteps: Int(min(128, max(1, steps))), caption: speech_model_info_takes(info, SPEECH_OPT_INSTRUCTIONS) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_INSTRUCTIONS) != 0,
+                    captionWeight: option(captionWeightKey, lower: 0, upper: 100),
+                    defaultSteps: isV5 ? IrodoriConfiguration.defaultV5Steps : Int(min(128, max(1, steps))), caption: speech_model_info_takes(info, captionKey) != 0 && speech_model_info_option_steers(info, captionKey) != 0,
                     seed: speech_model_info_takes(info, SPEECH_OPT_SEED) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_SEED) != 0,
                     steps: speech_model_info_takes(info, SPEECH_OPT_STEPS) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_STEPS) != 0,
                     withoutReference: voices.contains("none"))

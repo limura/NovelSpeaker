@@ -93,6 +93,15 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
     private var pendingAddedScroll: String?
     private var peopleNotificationToken: NotificationToken?
     private var globalSpeakerNotificationToken: NotificationToken?
+    private var editingSpeakerIDs = Set<String>()
+    private lazy var speakerEditButton = UIBarButtonItem(barButtonSystemItem: .edit,
+        target: self, action: #selector(beginSpeakerSettingsEditing))
+    private lazy var speakerDoneButton = UIBarButtonItem(barButtonSystemItem: .done,
+        target: self, action: #selector(endSpeakerSettingsEditing))
+    private lazy var selectVisibleSpeakers = UIBarButtonItem(image: UIImage(systemName: "checkmark.circle"),
+        style: .plain, target: self, action: #selector(selectVisibleSpeakerSettings))
+    private lazy var removeSelectedSpeakers = UIBarButtonItem(image: UIImage(systemName: "trash"),
+        style: .plain, target: self, action: #selector(confirmSelectedSpeakerSettingsRemoval))
     private let speakerSearch = UISearchController(searchResultsController:nil)
     private var speakerQuery = ""
     private var searchBeforeChild: String?
@@ -100,7 +109,9 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
     private var refreshingSummary = false
     func updateSearchResults(for searchController: UISearchController) {
         if searchBeforeChild != nil, !searchController.isActive {return}
-        speakerQuery = searchController.searchBar.text ?? ""
+        let query = searchController.searchBar.text ?? ""
+        if isEditing, speakerQuery != query { editingSpeakerIDs.removeAll() }
+        speakerQuery = query
         applySpeakerFilter()
     }
     private func applySpeakerFilter() {
@@ -117,7 +128,118 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
                 if section.isHidden == visible { section.hidden=Condition(booleanLiteral:!visible);section.evaluateHidden() }
             }
         }
+        refreshSpeakerEditingControls()
     }
+    private func editableSpeakerID(at path: IndexPath) -> String? {
+        guard path.row == 0, path.section < form.count, let tag = form[path.section].tag,
+              tag.hasPrefix("SpeakerSection-") else { return nil }
+        let id = String(tag.dropFirst("SpeakerSection-".count))
+        return id != standardSpeakerID && summaries[id] != nil ? id : nil
+    }
+
+    private func visibleEditableSpeakerPaths() -> [(IndexPath, String)] {
+        (0..<form.count).compactMap { index in
+            let path = IndexPath(row: 0, section: index)
+            return editableSpeakerID(at: path).map { (path, $0) }
+        }
+    }
+
+    override func setEditing(_ editing: Bool, animated: Bool) {
+        super.setEditing(editing, animated: animated)
+        guard isViewLoaded else { return }
+        view.endEditing(true)
+        editingSpeakerIDs.removeAll()
+        if editing {
+            // Detail controls should not be actionable while selecting settings for deletion.
+            let expanded = expandedSpeakerIDs
+            expandedSpeakerIDs.removeAll()
+            pendingExpansion = nil
+            UIView.performWithoutAnimation {
+                for id in expanded {
+                    guard let old = summarySections[id], let index = form.firstIndex(of: old) else { continue }
+                    hideCache[id] = true
+                    let section = collapsedSpeakerSection(id)
+                    form[index] = section
+                    summarySections[id] = section
+                }
+            }
+        }
+        tableView.setEditing(editing, animated: animated)
+        navigationItem.rightBarButtonItems = editing ? [speakerDoneButton, removeSelectedSpeakers, selectVisibleSpeakers] : [speakerEditButton]
+        applySpeakerFilter()
+    }
+
+    @objc private func beginSpeakerSettingsEditing() { setEditing(true, animated: true) }
+    @objc private func endSpeakerSettingsEditing() { setEditing(false, animated: true) }
+
+    private func refreshSpeakerEditingControls() {
+        guard isEditing else { return }
+        let editable = visibleEditableSpeakerPaths()
+        editingSpeakerIDs.formIntersection(Set(editable.map { $0.1 }))
+        for path in tableView.indexPathsForSelectedRows ?? [] {
+            if editableSpeakerID(at: path).map({ editingSpeakerIDs.contains($0) }) != true {
+                tableView.deselectRow(at: path, animated: false)
+            }
+        }
+        for (path, id) in editable where editingSpeakerIDs.contains(id) {
+            tableView.selectRow(at: path, animated: false, scrollPosition: .none)
+        }
+        selectVisibleSpeakers.isEnabled = editingSpeakerIDs.count < editable.count
+        removeSelectedSpeakers.isEnabled = !editingSpeakerIDs.isEmpty
+        removeSelectedSpeakers.accessibilityValue = String(editingSpeakerIDs.count)
+    }
+
+    override func tableView(_ tableView: UITableView, canEditRowAt indexPath: IndexPath) -> Bool {
+        isEditing ? editableSpeakerID(at: indexPath) != nil : super.tableView(tableView, canEditRowAt: indexPath)
+    }
+
+    override func tableView(_ tableView: UITableView, willSelectRowAt indexPath: IndexPath) -> IndexPath? {
+        if isEditing { return editableSpeakerID(at: indexPath) == nil ? nil : indexPath }
+        return super.tableView(tableView, willSelectRowAt: indexPath)
+    }
+
+    override func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        guard isEditing else { super.tableView(tableView, didSelectRowAt: indexPath); return }
+        if let id = editableSpeakerID(at: indexPath) { editingSpeakerIDs.insert(id) }
+        refreshSpeakerEditingControls()
+    }
+
+    func tableView(_ tableView: UITableView, didDeselectRowAt indexPath: IndexPath) {
+        guard isEditing else { return }
+        if let id = editableSpeakerID(at: indexPath) { editingSpeakerIDs.remove(id) }
+        refreshSpeakerEditingControls()
+    }
+
+    @objc private func selectVisibleSpeakerSettings() {
+        editingSpeakerIDs = Set(visibleEditableSpeakerPaths().map { $0.1 })
+        refreshSpeakerEditingControls()
+    }
+
+    @objc private func confirmSelectedSpeakerSettingsRemoval() {
+        let selected = editingSpeakerIDs
+        guard !selected.isEmpty else { return }
+        let title = String(format: NSLocalizedString("SpeakerSettings_BulkDeleteConfirm", comment: ""), selected.count)
+        let alert = UIAlertController(title: title, message: NSLocalizedString("SpeakerSettings_BulkDeleteHelp", comment: ""), preferredStyle: .alert)
+        alert.addAction(.init(title: NSLocalizedString("Cancel_button", comment: ""), style: .cancel))
+        alert.addAction(.init(title: NSLocalizedString("SpeakerSettings_BulkDelete", comment: ""), style: .destructive) { [weak self] _ in
+            self?.removeSpeakerSettings(selected)
+        })
+        present(alert, animated: true)
+    }
+
+    private func removeSpeakerSettings(_ ids: Set<String>) {
+        RealmUtil.RealmBlock { realm in
+            RealmUtil.WriteWith(realm: realm, withoutNotifying: [speakerSettingNotificationToken]) { realm in
+                guard let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID else { return }
+                for id in ids where id != standardID {
+                    RealmSpeakerSetting.SearchFromWith(realm: realm, name: id)?.delete(realm: realm)
+                }
+            }
+        }
+        editingSpeakerIDs.subtract(ids)
+        refreshSpeakerSettingRows()
+    }
+
     private func configureSummary(_ row: LabelRow, id: String) {
         guard let info=summaries[id] else { return }
         row.cellStyle = .subtitle
@@ -321,6 +443,16 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         speakerSearch.searchResultsUpdater=self;speakerSearch.searchBar.placeholder=NSLocalizedString("IrodoriL10n_Setting_voice_speaker_or_character_name", value: "Setting, voice, speaker, or character name", comment: "Irodori and AI interface")
         speakerSearch.searchBar.searchTextField.accessibilityIdentifier="SpeakerSettingsSearch"
         navigationItem.searchController=speakerSearch;navigationItem.hidesSearchBarWhenScrolling=false;definesPresentationContext=true
+        tableView.allowsMultipleSelectionDuringEditing = true
+        speakerEditButton.accessibilityIdentifier = "SpeakerSettingsEdit"
+        speakerDoneButton.accessibilityIdentifier = "SpeakerSettingsDone"
+        selectVisibleSpeakers.accessibilityIdentifier = "SpeakerSettingsSelectVisible"
+        selectVisibleSpeakers.accessibilityLabel = NSLocalizedString("SpeakerSettings_SelectVisible", comment: "")
+        removeSelectedSpeakers.accessibilityIdentifier = "SpeakerSettingsDeleteSelected"
+        removeSelectedSpeakers.accessibilityLabel = NSLocalizedString("SpeakerSettings_BulkDelete", comment: "")
+        if navigationItem.rightBarButtonItems?.isEmpty ?? true {
+            navigationItem.rightBarButtonItem = speakerEditButton
+        }
         if let id = initialSpeakerID { pendingExpansion = id; pendingAddedScroll = id }
         loadSpeakerMetadata()
         if StorefrontFeaturePolicy.allowsOptionalFeatures && VoicevoxCore.isAvailableOnThisOS && !IrodoriConfiguration.isRegistrationUITesting {
@@ -1155,18 +1287,8 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
                 button1Title: NSLocalizedString("Cancel_button", comment: "Cancel"),
                 button1Action: nil,
                 button2Title: NSLocalizedString("OK_button", comment: "OK"),
-                button2Action: {
-                    RealmUtil.RealmBlock { (realm) -> Void in
-                        guard let setting = RealmSpeakerSetting.SearchFromWith(realm: realm, name: targetID) else {
-                            return
-                        }
-                        RealmUtil.WriteWith(realm: realm, withoutNotifying: [self.speakerSettingNotificationToken]) { (realm) in
-                            guard RealmGlobalState.GetInstanceWith(realm:realm)?.defaultSpeakerID != targetID else { return }
-                            setting.delete(realm: realm)
-                        }
-                    }
-                    self.refreshSpeakerSettingRows()
-                })
+                button2Action: { self.removeSpeakerSettings([targetID]) }
+                )
             })
         }
 

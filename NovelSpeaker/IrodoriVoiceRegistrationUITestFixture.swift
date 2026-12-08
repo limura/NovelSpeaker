@@ -55,7 +55,9 @@ private final class IrodoriCatalogAccessibilityProtocol: URLProtocol, @unchecked
     override class func canonicalRequest(for request:URLRequest)->URLRequest {request}
     override func startLoading() {
         guard request.url?.lastPathComponent == "catalog.json" else{return} // Hold until explicit cancel.
-        let names=[("ax-new","あ・未追加の声"),("ax-added","い・追加済みの声"),("ax-other","う・別の声")]
+        let names = ProcessInfo.processInfo.arguments.contains("-IrodoriCatalogBatch59Testing")
+            ? (1...59).map { ("bulk-\($0)", "検証用の声 \($0)") }
+            : [("ax-new","あ・未追加の声"),("ax-added","い・追加済みの声"),("ax-other","う・別の声")]
         let entries=names.map{id,name -> [String:Any] in
             ["id":id,"name":name,"description":"落ち着いた声・丁寧な話し方","attributes":[:],"provenance":[:],"terms":["status":"pending","license":NSNull()],"image":NSNull(),"referenceWav":"voices/\(id)/reference.wav","referenceAudio":["bytes":100,"sha256":String(repeating:"a",count:64)],"engines":["irodori-tts":["sha256":String(repeating:"b",count:64),"compatibility":"engines/irodori-tts/\(id).json","archive":["url":"engines/irodori-tts/\(id).novelspeaker-voice+zip","bytes":100,"sha256":String(repeating:"c",count:64),"catalogID":id,"internalVoiceID":"11111111-1111-4111-8111-111111111111","rightsStatus":"pending"]]]]
         }
@@ -70,16 +72,16 @@ enum IrodoriVoiceRegistrationUITestFixture {
     static var enabled: Bool { IrodoriConfiguration.isRegistrationUITesting }
     private static var retainedRealm: Realm?
     static let codec = String(repeating: "a", count: 64)
-    static func gguf(voice: Bool, sample: UInt32 = 0, codec: String = codec) -> Data {
+    static func gguf(voice: Bool, sample: UInt32 = 0, codec: String = codec, layout: UInt32 = 2) -> Data {
         var data = Data()
         func number(_ value: UInt64, _ width: Int) { for i in 0..<width { data.append(UInt8((value >> (i * 8)) & 255)) } }
         func string(_ value: String) { number(UInt64(value.utf8.count), 8); data.append(contentsOf: value.utf8) }
         var fields = [("general.architecture", voice ? "irodori-tts-voice" : "irodori-tts"), (voice ? "irodori-tts-voice.codec_sha256" : "irodori-tts.codec.sha256", codec)]
         if voice { fields += [("irodori-tts-voice.source", "references"), ("speech.requires", "0.0.0")] }
-        data.append(contentsOf: "GGUF".utf8); number(3,4); number(1,8); number(UInt64(fields.count + (voice ? 1 : 0)),8)
+        data.append(contentsOf: "GGUF".utf8); number(3,4); number(1,8); number(UInt64(fields.count + 1),8)
         for (key, value) in fields { string(key); number(8,4); string(value) }
+        string("speech.layout"); number(4,4); number(UInt64(layout),4)
         if voice {
-            string("speech.layout"); number(4,4); number(2,4)
             string("latent"); number(2,4); number(1,8); number(1,8); number(0,4); number(0,8)
             while data.count % 32 != 0 { data.append(0) }; number(UInt64(sample),4)
         }
@@ -296,7 +298,7 @@ enum IrodoriVoiceRegistrationUITestFixture {
                 }
             }
         }
-        if ProcessInfo.processInfo.arguments.contains("-SpeakerSettingsSummaryTesting") {
+        if args.contains("-SpeakerSettingsSummaryTesting") || args.contains("-SpeakerSettingsBulkEditTesting") {
             VoicevoxCore.cachedStyles=[VoicevoxStyle(name:"ノーマル",styleId:1234,speakerName:"検索用話者こはる",speakerUUID:"summary-fixture",vvmPath:"")]
             try! realm.write {
                 for (index,name) in ["話者10","話者2","あおい","システム検索"].enumerated() {

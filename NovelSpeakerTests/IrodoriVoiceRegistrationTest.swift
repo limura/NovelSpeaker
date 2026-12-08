@@ -1162,7 +1162,7 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         model.cancel()
         try IrodoriVoiceRegistrationUITestFixture.gguf(voice: true, codec: String(repeating: "b", count: 64)).write(to: source)
         model.prepare(source: source); try await wait { !model.busy }
-        XCTAssertNil(model.candidate); XCTAssertTrue(model.status.contains("互換"))
+        XCTAssertNil(model.candidate); XCTAssertEqual(model.libraryError, IrodoriAssetFailure(code: "incompatible").localizedDescription)
         XCTAssertEqual(fixture.realm.objects(RealmSpeakerSetting.self).first?.voiceIdentifier, "irodori")
         let after = await IrodoriRuntime.shared.modelSnapshot(); XCTAssertEqual(before.loads, after.loads)
     }
@@ -2210,6 +2210,24 @@ extension IrodoriVoiceRegistrationTest {
         atLimit.append(0x20)
         XCTAssertThrowsError(try IrodoriRemoteCatalog.parse(atLimit, configuration: config))
         XCTAssertThrowsError(try IrodoriRemoteCatalog.parse(manifest(rows), configuration: config))
+    }
+
+    func testCatalogBatchSummaryGroups59VoicesWithoutCombiningDifferentConditions() throws {
+        let config = try IrodoriRemoteCatalogConfiguration(url: URL(string: "http://10.0.0.1/catalog.json")!, development: true)
+        let entries = try (1...59).map {
+            try IrodoriRemoteCatalogEntry.parse(catalogEntryFixture(id: "voice-\($0)"), configuration: config)
+        }
+        let summary = IrodoriCatalogBatchSummary(entries: entries, addedIDs: ["voice-1", "not-selected"])
+        XCTAssertEqual(summary.conditions.count, 1)
+        XCTAssertEqual(summary.conditions.first?.voices.count, 59)
+        XCTAssertEqual(summary.alreadyAddedCount, 1)
+        XCTAssertEqual(summary.archiveBytes, 5900)
+        var different = catalogEntryFixture(id: "different")
+        different["terms"] = ["status": "pending", "license": NSNull(), "text": "Different terms"]
+        let extra = try IrodoriRemoteCatalogEntry.parse(different, configuration: config)
+        let mixed = IrodoriCatalogBatchSummary(entries: entries + [extra], addedIDs: [])
+        XCTAssertEqual(mixed.conditions.map { $0.voices.count }, [59, 1])
+        XCTAssertEqual(mixed.conditions.last?.voices.first?.id, "different")
     }
 
     func testRemoteCatalogPathsAndDevelopmentAreRestricted() throws {

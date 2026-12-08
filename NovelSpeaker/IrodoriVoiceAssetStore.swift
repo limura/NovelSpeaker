@@ -253,6 +253,8 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         let voiceSHA256: String
         let instructions: String
         let signature: String
+        let isV5: Bool
+        let playbackSteps: Int64
     }
     private struct FileRecord { let stamp: String; let hash: String; let metadata: IrodoriGGUF.Metadata; let validatedVoice: Bool }
     private let lock = NSLock()
@@ -444,9 +446,11 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         catch { throw IrodoriAssetFailure(code: "model") }
         guard model.metadata.strings["general.architecture"] == "irodori-tts" else { throw IrodoriAssetFailure(code: "model") }
         if let binding, !binding.accepts(model: model.metadata, runtime: Self.runtimeVersion) { throw IrodoriAssetFailure(code: "incompatible") }
-        let fields = [Self.runtimeVersion, model.hash, voiceHash, configuration.instructions, "steps=4", "seed=1", "wav24k16-v1", IrodoriTextChunker.policyVersion, IrodoriSentencePause.policyVersion]
+        let layout = model.metadata.integers["speech.layout"]
+        let playbackSteps = IrodoriConfiguration.playbackSteps(modelLayout: layout, v5Steps: configuration.v5Steps)
+        let fields = [Self.runtimeVersion, model.hash, voiceHash, configuration.instructions, "steps=\(playbackSteps)", "seed=1", "wav24k16-v1", IrodoriTextChunker.policyVersion, IrodoriSentencePause.policyVersion]
         let signature = Self.digest(try JSONEncoder().encode(fields))
-        return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature)
+        return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature, isV5: layout == 4, playbackSteps: playbackSteps)
     }
     func signatureIfPrepared(voiceIdentifier: String? = nil, configuration: IrodoriConfiguration = .current) -> String? {
         try? resolve(voiceIdentifier: voiceIdentifier, configuration: configuration, cachedOnly: true).signature
