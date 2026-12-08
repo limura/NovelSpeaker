@@ -4859,6 +4859,7 @@ Bug Fixes
 - 「設定タブ」→「発話設定」の「読み上げエンジン」を言語によって絞ります
 - 「設定タブ」→「発話設定」の動作を少し変更
 - バックアップファイルの拡張子を .novelspeaker-backup-zip に変更
+- 「小説の詳細・小説専用設定」で「著者」を選択したときに出るメニューに「本棚で著者名を検索する」ボタンを追加
 
 問題の修正
 
@@ -4890,6 +4891,9 @@ VOICEVOX や Irodori-TTS は日本語しか発話できないので他の言語�
 
 いつの間にか「ファイル」アプリで .novelspeaker-backup+zip (ことせかい のバックアップファイルの拡張子)をタップすると ことせかい にシェアするのではなく zip　ファイルを展開してしまうようになっていたので、ことせかい にシェアしてもらえるように .novelspeaker-backup-zip に変更しました。
 
+- 「小説の詳細・小説専用設定」で「著者」を選択したときに出るメニューに「本棚で著者名を検索する」ボタンを追加
+  本棚画面で著者名での検索までの手順を少しだけ減らします。
+
 - SiteInfoに書かれている scrollTo をサニタイズせずに使っていた問題を修正
 
 SiteInfo(Webサイト毎に「本文がどこか」と言った情報を保存しているデータ)にある情報がそのまま ことせかい 内で動く JavaScript に与えられる場合があった問題を修正しています。
@@ -4917,6 +4921,7 @@ Changes to the interface and behavior
 - In Settings → Speaker settings, the Speech Engine list now shows only engines available for the selected language.
 - In Speaker settings, you can now search your settings and tap an entry to expand it for editing.
 - New backup archives use the .novelspeaker-backup-zip extension. Existing backup files can still be restored.
+- Added a “Search the bookshelf for this author” button to the menu that opens when you tap “Writer” on the “Novel detail” screen.
 
 Bug fixes
 

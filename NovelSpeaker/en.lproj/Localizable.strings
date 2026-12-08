@@ -1439,6 +1439,7 @@
 - In Settings → Speaker settings, the Speech Engine list now shows only engines available for the selected language.
 - In Speaker settings, you can now search your settings and tap an entry to expand it for editing.
 - New backup archives use the .novelspeaker-backup-zip extension. Existing backup files can still be restored.
+- Added a “Search the bookshelf for this author” button to the menu that opens when you tap “Writer” on the “Novel detail” screen.
 - Fixed an issue where SiteInfo’s scrollTo value was used without validation.
 - Fixed an issue where the Settings option “The same as the standard reading correction is deleted from the dictionary replacement registration” sometimes failed to remove entries that matched the default dictionary.
 - Fixed an issue where outdated chapter text could still be used after a chapter was deleted.
@@ -1457,6 +1458,7 @@ Changes to the interface and behavior
 - In Settings → Speaker settings, the Speech Engine list now shows only engines available for the selected language.
 - In Speaker settings, you can now search your settings and tap an entry to expand it for editing.
 - New backup archives use the .novelspeaker-backup-zip extension. Existing backup files can still be restored.
+- Added a “Search the bookshelf for this author” button to the menu that opens when you tap “Writer” on the “Novel detail” screen.
 
 Bug fixes
 
