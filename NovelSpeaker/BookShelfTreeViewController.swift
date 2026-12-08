@@ -2886,32 +2886,25 @@ class BookShelfTreeViewController:UITableViewController, RealmObserverResetDeleg
         }, parentViewController: self, animated: true, completion: nil)
     }
     
+    func applyBookshelfSearch(_ query: String) {
+        guard searchText != query else { return }
+        searchText = query
+        let searchTitle = NSLocalizedString("BookShelfTableViewController_SearchTitle", comment: "検索")
+        searchButton.setTitle(query.isEmpty ? searchTitle : searchTitle + "(" + query + ")", for: .normal)
+        let accessibilityFormat = NSLocalizedString("BookShelfTableViewController_AccessibilitySearchFormat", comment: "%1$@ を検索中")
+        searchButton.accessibilityLabel = query.isEmpty ? nil : String(format: accessibilityFormat, query)
+        DispatchQueue.global(qos: .userInteractive).async {
+            self.reloadAllData(doScroll: true)
+        }
+        // タイトル幅が変わるため、ナビバーのボタンを再配置する。
+        invalidateUpperButtonLayout()
+        assinButtons()
+    }
+
     @objc func searchButtonClicked(sender:Any) {
         let assignNewSearchText = { (dialog:EasyDialog) in
             let filterTextField = dialog.view.viewWithTag(100) as! UITextField
-            let newFilterString = filterTextField.text ?? ""
-            if self.searchText == newFilterString {
-                dialog.dismiss(animated: false, completion: nil)
-                return
-            }
-            self.searchText = newFilterString
-            if newFilterString == "" {
-                self.searchButton.setTitle(NSLocalizedString("BookShelfTableViewController_SearchTitle", comment: "検索"), for: .normal)
-                //self.searchButton.title = NSLocalizedString("BookShelfTableViewController_SearchTitle", comment: "検索")
-                //self.searchButton.accessibilityLabel = NSLocalizedString("BookShelfTableViewController_SearchTitle", comment: "検索")
-            }else{
-                self.searchButton.setTitle(NSLocalizedString("BookShelfTableViewController_SearchTitle", comment: "検索") + "(" + newFilterString + ")", for: .normal)
-                //self.searchButton.title = NSLocalizedString("BookShelfTableViewController_SearchTitle", comment: "検索") + "(" + newFilterString + ")"
-                let format = NSLocalizedString("BookShelfTableViewController_AccessibilitySearchFormat", comment: "%1$@ を検索中")
-                let message = String(format: format, newFilterString)
-                self.searchButton.accessibilityLabel = message
-            }
-            DispatchQueue.global(qos: .userInteractive).async {
-                self.reloadAllData(doScroll: true)
-            }
-            // ボタンタイトル変更で幅が変わるので、ナビバーに再レイアウトさせる(タッチ判定ずれ対策)
-            self.invalidateUpperButtonLayout()
-            self.assinButtons()
+            self.applyBookshelfSearch(filterTextField.text ?? "")
             dialog.dismiss(animated: false, completion: nil)
         }
         if let parent = self.parent {

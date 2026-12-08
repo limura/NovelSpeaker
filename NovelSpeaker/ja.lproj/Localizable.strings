@@ -435,6 +435,7 @@
 "NovelDetailViewController_ActionSection_Title_Copy" = "小説名をコピーする";
 "NovelDetailViewController_ActionSection_Title_Copy_Done" = "小説名をコピーしました";
 "NovelDetailViewController_ActionSection_Writer_Copy" = "著者名をコピーする";
+"NovelDetailViewController_ActionSection_Writer_SearchBookshelf" = "本棚で著者名を検索する";
 "NovelDetailViewController_ActionSection_Writer_Copy_Done" = "著者名をコピーしました";
 
 "NovelKeywordTagSelectorViewController_Title" = "タグを選択";

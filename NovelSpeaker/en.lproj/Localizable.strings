@@ -466,6 +466,7 @@
 "NovelDetailViewController_ActionSection_Title_Copy" = "Copy the novel name";
 "NovelDetailViewController_ActionSection_Title_Copy_Done" = "Copied the novel name";
 "NovelDetailViewController_ActionSection_Writer_Copy" = "Copy the author name";
+"NovelDetailViewController_ActionSection_Writer_SearchBookshelf" = "Search the bookshelf for this author";
 "NovelDetailViewController_ActionSection_Writer_Copy_Done" = "Copied the author name";
 
 "NovelKeywordTagSelectorViewController_Title" = "Select Tag";

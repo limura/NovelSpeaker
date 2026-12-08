@@ -312,6 +312,17 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
                                 dialog.dismiss(animated: false)
                             }
                         })
+                        let authorName = novel.writer.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !authorName.isEmpty, let navigation = self.navigationController,
+                           let bookshelf = navigation.viewControllers.last(where: { $0 is BookShelfTreeViewController }) as? BookShelfTreeViewController {
+                            dialog = dialog.addButton(title: NSLocalizedString("NovelDetailViewController_ActionSection_Writer_SearchBookshelf", comment: "本棚で著者名を検索する")) { [weak navigation, weak bookshelf] dialog in
+                                dialog.dismiss(animated: false) {
+                                    guard let navigation, let bookshelf else { return }
+                                    bookshelf.applyBookshelfSearch(authorName)
+                                    navigation.popToViewController(bookshelf, animated: true)
+                                }
+                            }
+                        }
                         dialog = dialog.textField(tag: 100, placeholder: nil, content: novel.writer, keyboardType: .default, secure: false, focusKeyboard: true, borderStyle: .none, clearButtonMode: .always)
                         dialog = dialog.addButton(title: NSLocalizedString("NovelDetailViewController_ActionSection_Writer_Popup_Cancel", comment: "変更しない")) { (dialog) in
                                 dialog.dismiss(animated: false, completion: nil)

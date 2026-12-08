@@ -4085,6 +4085,40 @@ final class TabSafeProductNavigationUITests:XCTestCase {
         for title in english ? ["Bookshelf","Search","Web import","Settings"]:["本棚","Web検索","Web取込","設定"] {XCTAssertTrue(app.buttons[title].firstMatch.exists,title)}
     }
     private func back(_ app:XCUIApplication) {app.navigationBars.buttons.matching(identifier:"BackButton").firstMatch.tap()}
+    func testNovelDetailAuthorUsesOrdinaryBookshelfSearch() {
+        let app = launch(["-TabNavigationTestingImport", "-TabNavigationTestingAuthorSearch"])
+        func novel(_ title: String) -> XCUIElement {
+            app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+        }
+        let source = novel("Navigation Test Novel")
+        let control = novel("Unrelated Control Novel")
+        XCTAssertTrue(source.waitForExistence(timeout: 30))
+        XCTAssertTrue(control.exists)
+        source.tap()
+        let detail = app.buttons["詳細"].firstMatch
+        if !detail.waitForExistence(timeout: 3) {
+            let more = app.buttons["OverflowBarButtonItem"].firstMatch
+            XCTAssertTrue(more.waitForExistence(timeout: 5))
+            more.tap()
+        }
+        XCTAssertTrue(detail.waitForExistence(timeout: 5))
+        detail.tap()
+        let author = app.staticTexts["AuthorFixture"].firstMatch
+        XCTAssertTrue(author.waitForExistence(timeout: 8))
+        author.tap()
+        let search = app.buttons["本棚で著者名を検索する"]
+        XCTAssertTrue(search.waitForExistence(timeout: 8))
+        search.tap()
+
+        let authorMatch = novel("Author Match Novel")
+        let titleMatch = novel("AuthorFixture Title Match")
+        XCTAssertTrue(control.waitForNonExistence(timeout: 8))
+        XCTAssertTrue(authorMatch.exists)
+        XCTAssertTrue(titleMatch.exists)
+        XCTAssertTrue(source.exists)
+        XCTAssertFalse(app.navigationBars["小説の詳細"].exists)
+        checkTabs(app)
+    }
     func testNovelImportLinkPreservesActualBookTabAcrossChangesAndReentryJapanese() {checkImport(english:false)}
     func testNovelImportLinkPreservesActualBookTabAcrossChangesAndReentryEnglish() {checkImport(english:true)}
     func testNovelImportClosesStaleScreensWhenAnotherTabChangesRealm() {

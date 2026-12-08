@@ -4131,6 +4131,23 @@ enum ManualDialogueUITestFixture {
                     RealmUtil.WriteWith(realm:realm) {realm in
                         let novel=RealmNovel();novel.novelID=url;novel.url=url;novel.title="Navigation Test Novel";novel.type = .URL;novel.isNotNeedUpdateCheck=true
                         novel.m_lastChapterStoryID=RealmStoryBulk.CreateUniqueID(novelID:url,chapterNumber:1);novel.m_readingChapterStoryID=novel.m_lastChapterStoryID
+                        if ProcessInfo.processInfo.arguments.contains("-TabNavigationTestingAuthorSearch") {
+                            novel.writer = "AuthorFixture"
+                            for (index, pair) in [
+                                ("Author Match Novel", "AuthorFixture"),
+                                ("AuthorFixture Title Match", "Another Author"),
+                                ("Unrelated Control Novel", "Another Author")
+                            ].enumerated() {
+                                let entry = RealmNovel()
+                                entry.novelID = "https://example.invalid/author-search/\(index)"
+                                entry.url = entry.novelID
+                                entry.title = pair.0
+                                entry.writer = pair.1
+                                entry.type = .URL
+                                entry.isNotNeedUpdateCheck = true
+                                realm.add(entry, update: .modified)
+                            }
+                        }
                         realm.add(novel,update:.modified)
                         RealmStoryBulk.SetStoryWith(realm:realm,story:Story(url:url,subtitle:"Synthetic",content:"Synthetic navigation test text.",novelID:url,chapterNumber:1,downloadDate:Date()))
                     }
