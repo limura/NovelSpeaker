@@ -24,6 +24,8 @@ import SwiftUI
     @ObservedObject var store:AIConnectionStore
     var editingID:UUID? = nil
     @Environment(\.dismiss) private var dismiss
+    private enum InputField: Hashable { case name, url, key, context }
+    @FocusState private var focusedInput: InputField?
     @State private var connectionName=""
     @State private var url=""
     @State private var httpKeyConsentURL:String?
@@ -41,25 +43,38 @@ import SwiftUI
             Form {
                 if editingID == nil {
                     Section("IrodoriL10n_Connection_name") {
-                        TextField("IrodoriL10n_Connection_name",text:$connectionName)
+                        TextField("IrodoriL10n_Connection_name",text:$connectionName).focused($focusedInput, equals: .name)
                             .accessibilityIdentifier("AICompatibleNewName")
                     }
                 }
                 Section("AICompatible_APIConnection") {
-                    TextField(NSLocalizedString("IrodoriL10n_Server_URL", value: "Server URL", comment: "Irodori and AI interface"),text:$url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityIdentifier("AICompatibleURL")
-                    SecureField(editingID==nil ? NSLocalizedString("IrodoriL10n_API_key_only_if_required_by_the_server", value: "API key (only if required by the server)", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_New_API_key_leave_empty_to_keep_it_only_for_the_same_URL", value: "New API key (leave empty to keep it only for the same URL)", comment: "Irodori and AI interface"),text:$key).textInputAutocapitalization(.never).autocorrectionDisabled()
+                    TextField(NSLocalizedString("IrodoriL10n_Server_URL", value: "Server URL", comment: "Irodori and AI interface"),text:$url).focused($focusedInput, equals: .url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).accessibilityIdentifier("AICompatibleURL")
+                    SecureField(editingID==nil ? NSLocalizedString("IrodoriL10n_API_key_only_if_required_by_the_server", value: "API key (only if required by the server)", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_New_API_key_leave_empty_to_keep_it_only_for_the_same_URL", value: "New API key (leave empty to keep it only for the same URL)", comment: "Irodori and AI interface"),text:$key).focused($focusedInput, equals: .key).textInputAutocapitalization(.never).autocorrectionDisabled()
                     if editingID != nil {Toggle(NSLocalizedString("IrodoriL10n_Delete_saved_API_key", value: "Delete saved API key", comment: "Irodori and AI interface"),isOn:$clearKey)}
-                    Group {
-                        Picker(NSLocalizedString("IrodoriL10n_Server_type", value: "Server type", comment: "Irodori and AI interface"),selection:$backend){ForEach(AICompatibleBackend.allCases,id:\.self){Text($0.label).tag($0)}}.pickerStyle(.menu).accessibilityIdentifier("AICompatibleBackend")
-                        LabeledContent(NSLocalizedString("IrodoriL10n_Fallback_context_limit_optional", value: "Fallback context limit (optional)", comment: "Irodori and AI interface")){TextField(NSLocalizedString("IrodoriL10n_Not_specified", value: "Not specified", comment: "Irodori and AI interface"),text:$context).keyboardType(.numberPad).accessibilityIdentifier("AICompatibleContextFallback")}
-                        Text(NSLocalizedString("IrodoriL10n_The_loaded_capacity_reported_by_the_server_takes_priority_Otherwise", value: "The loaded capacity reported by the server takes priority. Otherwise this fallback is used, or 8,192 if empty. This does not change the server's load settings.", comment: "Irodori and AI interface")).font(.footnote)
-                    }
-                    
+                    Picker(NSLocalizedString("IrodoriL10n_Server_type", value: "Server type", comment: "Irodori and AI interface"),selection:$backend){ForEach(AICompatibleBackend.allCases,id:\.self){Text($0.label).tag($0)}}.pickerStyle(.menu).accessibilityIdentifier("AICompatibleBackend")
                     AICompatibleHTTPKeyOption(urlText:url,consentURL:$httpKeyConsentURL)
-                    Text("AICompatible_EndpointHelp").font(.footnote)
+                    Text("AICompatible_EndpointHelp").font(.footnote).onTapGesture { focusedInput = nil }
+                }
+                Section("IrodoriL10n_Context_b6fbd0") {
+                    TextField(NSLocalizedString("IrodoriL10n_Fallback_context_limit_optional", value: "Fallback context limit (optional)", comment: "Irodori and AI interface"), text: $context)
+                        .textFieldStyle(.roundedBorder)
+                        .focused($focusedInput, equals: .context)
+                        .keyboardType(.numberPad)
+                        .accessibilityIdentifier("AICompatibleContextFallback")
+                    Text(NSLocalizedString("IrodoriL10n_The_loaded_capacity_reported_by_the_server_takes_priority_Otherwise", value: "The loaded capacity reported by the server takes priority. Otherwise this fallback is used, or 8,192 if empty. This does not change the server's load settings.", comment: "Irodori and AI interface")).font(.footnote)
+                        .onTapGesture { focusedInput = nil }
                 }
             }.scrollDismissesKeyboard(.interactively).navigationTitle(editingID == nil ? NSLocalizedString("IrodoriL10n_Add_connection", value: "Add connection", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Edit_connection", value: "Edit connection", comment: "Irodori and AI interface"))
+                .onSubmit { focusedInput = nil }
+                .onChange(of: backend) { _ in focusedInput = nil }
                 .toolbar {
+                    ToolbarItemGroup(placement: .keyboard) {
+                        if focusedInput != nil {
+                            Spacer()
+                            Button("IrodoriVoice_DismissKeyboard") { focusedInput = nil }
+                                .accessibilityIdentifier("AIConnectionKeyboardDone")
+                        }
+                    }
                     ToolbarItem(placement:.cancellationAction){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){dismiss()}}
                     ToolbarItem(placement:.confirmationAction){Button(editingID == nil ? NSLocalizedString("IrodoriL10n_Add", value: "Add", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Save", value: "Save", comment: "Irodori and AI interface")){
                         do{let raw=context.trimmingCharacters(in:.whitespacesAndNewlines);let size=raw.isEmpty ? nil : Int(raw);guard raw.isEmpty || size != nil else{throw AIAnalysisError.contextLimit};if let editingID{try store.updateCompatible(editingID,baseURL:url,key:clearKey ? "" : (key.isEmpty ? nil : key),context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))}else{_ = try store.addCompatible(name:connectionName,baseURL:url,key:key,context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))};key="";dismiss()}
@@ -1031,7 +1046,7 @@ struct AIBatchRunSummary: Equatable {
             if (draft != nil || loadFailed) && !running {
                 Button(discardTitle,role:.destructive){confirmDiscard=true}.disabled(!locked || busy)
             }
-        }.navigationTitle(l("Title","Analyze consecutive pages…"))
+        }.scrollDismissesKeyboard(.interactively).navigationTitle(l("Title","Analyze consecutive pages…"))
             .toolbar {
                 ToolbarItemGroup(placement:.keyboard) {
                     if rangeField != nil {Spacer();Button(l("RangeInputDone","Done")){finishRangeEntry()}}

@@ -4433,8 +4433,8 @@ final class ManualDialogueRuleViewController: UITableViewController {
         let count=range.map{ bounds in pending.filter{ bounds.contains($0) }.count } ?? 0
         Form {
             Section {
-                Text(pendingSummary).accessibilityIdentifier("ManualDialogueAIReviewPendingPages")
-                Text(instruction).font(.footnote)
+                Text(pendingSummary).accessibilityIdentifier("ManualDialogueAIReviewPendingPages").onTapGesture { editing = nil }
+                Text(instruction).font(.footnote).onTapGesture { editing = nil }
             } header: {Text(pendingTitle)}
             Toggle(allTitle,isOn:$all).accessibilityIdentifier("ManualDialogueAIReviewAll")
                 .onChange(of:all){_ in editing=nil}

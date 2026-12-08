@@ -203,6 +203,8 @@ struct AICompatibleHTTPKeyOption: View {
     @ObservedObject var connection:AIChatGPTConnection
     @ObservedObject var compatible:AICompatibleConnection
     let id:UUID
+    private enum InputField: Hashable { case name, url, key, context, timeout }
+    @FocusState private var focusedInput: InputField?
     @State private var editedName=""
 @State private var lastObservedName=""
 @State private var editedTimeout=""
@@ -298,7 +300,7 @@ struct AICompatibleHTTPKeyOption: View {
     var body:some View {
         Form {
             if let row {
-                Section(NSLocalizedString("IrodoriL10n_Connection_name", value: "Connection name", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Connection_name", value: "Connection name", comment: "Irodori and AI interface"),text:$editedName).textFieldStyle(.roundedBorder).disabled(busy).accessibilityIdentifier("AIConnectionEditName")}
+                Section(NSLocalizedString("IrodoriL10n_Connection_name", value: "Connection name", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Connection_name", value: "Connection name", comment: "Irodori and AI interface"),text:$editedName).focused($focusedInput, equals: .name).textFieldStyle(.roundedBorder).disabled(busy).accessibilityIdentifier("AIConnectionEditName")}
                 if row.provider == .chatGPT {
                     Section("ChatGPT") {
                         Text(Self.status(row.status)).accessibilityIdentifier("AIConnectionStatus")
@@ -320,8 +322,8 @@ struct AICompatibleHTTPKeyOption: View {
                     }
                 } else {
                     Section("AICompatible_APIConnection") {
-                        LabeledContent("URL"){TextField(NSLocalizedString("IrodoriL10n_HTTPS_or_local_URL", value: "HTTPS or local URL", comment: "Irodori and AI interface"),text:$urlDraft).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).multilineTextAlignment(.trailing).accessibilityIdentifier("AICompatibleURL")}
-                        SecureField(NSLocalizedString("IrodoriL10n_API_key_optional_only_to_change_it", value: "API key (optional, only to change it)", comment: "Irodori and AI interface"),text:$keyDraft).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("AICompatibleKey")
+                        LabeledContent("URL"){TextField(NSLocalizedString("IrodoriL10n_HTTPS_or_local_URL", value: "HTTPS or local URL", comment: "Irodori and AI interface"),text:$urlDraft).focused($focusedInput, equals: .url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).multilineTextAlignment(.trailing).accessibilityIdentifier("AICompatibleURL")}
+                        SecureField(NSLocalizedString("IrodoriL10n_API_key_optional_only_to_change_it", value: "API key (optional, only to change it)", comment: "Irodori and AI interface"),text:$keyDraft).focused($focusedInput, equals: .key).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("AICompatibleKey")
                         Toggle(NSLocalizedString("IrodoriL10n_Delete_saved_API_key", value: "Delete saved API key", comment: "Irodori and AI interface"),isOn:$clearKey)
                         Picker(NSLocalizedString("IrodoriL10n_Server_type", value: "Server type", comment: "Irodori and AI interface"),selection:$backend){ForEach(AICompatibleBackend.allCases,id:\.self){Text($0.label).tag($0)}}.pickerStyle(.menu).accessibilityIdentifier("AICompatibleBackend")
                         AICompatibleHTTPKeyOption(urlText:urlDraft,consentURL:$httpKeyConsentURL)
@@ -346,17 +348,33 @@ struct AICompatibleHTTPKeyOption: View {
                     }
                 }
                 Section(NSLocalizedString("IrodoriL10n_Context_b6fbd0", value: "Context", comment: "Irodori and AI interface")) {
-                    LabeledContent(NSLocalizedString("IrodoriL10n_Fallback_context_limit_optional", value: "Fallback context limit (optional)", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Not_specified", value: "Not specified", comment: "Irodori and AI interface"),text:$contextDraft).textFieldStyle(.roundedBorder).keyboardType(.numberPad).multilineTextAlignment(.trailing).accessibilityIdentifier(row.provider == .chatGPT ? "AIChatGPTContextFallback" : "AICompatibleContextFallback")}.disabled(busy)
+                    LabeledContent(NSLocalizedString("IrodoriL10n_Fallback_context_limit_optional", value: "Fallback context limit (optional)", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Not_specified", value: "Not specified", comment: "Irodori and AI interface"),text:$contextDraft).focused($focusedInput, equals: .context).textFieldStyle(.roundedBorder).keyboardType(.numberPad).multilineTextAlignment(.trailing).accessibilityIdentifier(row.provider == .chatGPT ? "AIChatGPTContextFallback" : "AICompatibleContextFallback")}.disabled(busy)
                     Text(String(format: NSLocalizedString("IrodoriL10n_Effective_context_tokens_nSource_nServer_type", value: "Effective context: %@ tokens\nSource: %@\nServer type: %@", comment: "Irodori and AI interface"), String(describing: row.effectiveCapacity().context), String(describing: row.effectiveCapacity().source), String(describing: row.provider == .privateCloudCompute ? "Apple PCC" : (row.provider == .chatGPT ? "ChatGPT" : row.compatibleBackend.label))))
                         .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("AIConnectionEffectiveContext")
+                        .onTapGesture { focusedInput = nil }
                 }
-                Section(NSLocalizedString("IrodoriL10n_Inference_timeout", value: "Inference timeout", comment: "Irodori and AI interface")) {
-                    LabeledContent(NSLocalizedString("IrodoriL10n_Wait_time_minutes", value: "Wait time (minutes)", comment: "Irodori and AI interface")){TextField(NSLocalizedString("IrodoriL10n_min", value: "min", comment: "Irodori and AI interface"),text:$editedTimeout).textFieldStyle(.roundedBorder).keyboardType(.decimalPad).multilineTextAlignment(.trailing).accessibilityIdentifier("AIInferenceTimeoutMinutes")}.disabled(busy)
+                Section {
+                    LabeledContent(NSLocalizedString("IrodoriL10n_Wait_time_minutes", value: "Wait time (minutes)", comment: "Irodori and AI interface")){TextField(NSLocalizedString("IrodoriL10n_min", value: "min", comment: "Irodori and AI interface"),text:$editedTimeout).focused($focusedInput, equals: .timeout).textFieldStyle(.roundedBorder).keyboardType(.decimalPad).multilineTextAlignment(.trailing).accessibilityIdentifier("AIInferenceTimeoutMinutes")}.disabled(busy)
+                } header: {
+                    Text("IrodoriL10n_Inference_timeout")
+                        .accessibilityIdentifier("AIInferenceTimeoutHeader")
+                        .onTapGesture { focusedInput = nil }
                 }
                 diagnosticLogs
 
             }
         }.scrollDismissesKeyboard(.interactively).navigationTitle(String(format: NSLocalizedString("AIConnection_DetailTitle", value: "AI connections (%@)", comment: "Irodori and AI interface"), row?.name ?? "")).navigationBarTitleDisplayMode(.inline)
+            .onSubmit { focusedInput = nil }
+            .onChange(of: backend) { _ in focusedInput = nil }
+            .toolbar {
+                ToolbarItemGroup(placement: .keyboard) {
+                    if focusedInput != nil {
+                        Spacer()
+                        Button("IrodoriVoice_DismissKeyboard") { focusedInput = nil }
+                            .accessibilityIdentifier("AIConnectionKeyboardDone")
+                    }
+                }
+            }
             .operationErrorAlert($error, title: "IrodoriL10n_Could_not_change_connection_settings")
             .operationErrorAlert($signOutNotice, title: "IrodoriL10n_Sign_out")
             .onAppear{recordResponses=AIResponseRecordingPreferences.shared.isEnabled(connectionID:id.uuidString);recordSuccesses=AIResponseRecordingPreferences.shared.includesSuccess(connectionID:id.uuidString);recordSuccessfulRequests=AIResponseRecordingPreferences.shared.includesSuccessfulRequest(connectionID:id.uuidString);if !loaded{editedName=row?.name ?? "";lastObservedName=editedName;editedTimeout=String(row?.inferenceTimeoutMinutes ?? 3);contextDraft=row?.contextLimit.map(String.init) ?? "";urlDraft=row?.baseURL ?? "";httpKeyConsentURL=row?.localHTTPKeyConsentURL;backend=row?.compatibleBackend ?? .automatic;loaded=true}}

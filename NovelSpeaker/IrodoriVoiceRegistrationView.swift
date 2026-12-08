@@ -1003,7 +1003,7 @@ private struct IrodoriVoiceCreationScreen: View {
                 Button("IrodoriRange_All") { dismissKeyboard(); model.resetMediaRange() }.accessibilityIdentifier("IrodoriRangeAll")
             }.buttonStyle(.bordered)
             Text(NSLocalizedString("IrodoriL10n_Up_to_120_seconds_can_be_used_at_a_time_Only_the_selected_range_is_s", value: "Up to 120 seconds can be used at a time. Only the selected range is saved; the source file is not changed.", comment: "Irodori and AI interface")).font(.caption)
-            Button(NSLocalizedString("IrodoriL10n_Preview_this_range", value: "Preview this range", comment: "Irodori and AI interface")) { model.previewMedia() }.disabled(model.busy).accessibilityIdentifier("IrodoriAuditionRange")
+            Button(NSLocalizedString("IrodoriL10n_Preview_this_range", value: "Preview this range", comment: "Irodori and AI interface")) { dismissKeyboard(); model.previewMedia() }.disabled(model.busy).accessibilityIdentifier("IrodoriAuditionRange")
             if let position = model.mediaPosition {
                 Text(String(format: NSLocalizedString("IrodoriL10n_Playback_position_from_start_of_source_audio_2f_s", value: "Playback position (from start of source audio): %.2f s", comment: "Irodori and AI interface"), position)).accessibilityIdentifier("IrodoriMediaPosition")
                 if model.playing || model.mediaPaused {
@@ -1013,7 +1013,7 @@ private struct IrodoriVoiceCreationScreen: View {
                 Button(NSLocalizedString("IrodoriL10n_Use_current_position_as_end", value: "Use current position as end", comment: "Irodori and AI interface")) { model.setMediaBoundary(start: false) }.accessibilityIdentifier("IrodoriMarkEnd")
             }
             Text(NSLocalizedString("IrodoriL10n_Start_end_and_playback_position_are_measured_from_0_seconds_at_the_b", value: "Start, end, and playback position are measured from 0 seconds at the beginning of the source audio. Preview again after changing the range.", comment: "Irodori and AI interface")).font(.caption)
-            Button(NSLocalizedString("IrodoriL10n_Create_voice_from_this_range", value: "Create voice from this range", comment: "Irodori and AI interface")) { model.prepareMedia() }.disabled(model.busy).accessibilityIdentifier("IrodoriPrepareRange")
+            Button(NSLocalizedString("IrodoriL10n_Create_voice_from_this_range", value: "Create voice from this range", comment: "Irodori and AI interface")) { dismissKeyboard(); model.prepareMedia() }.disabled(model.busy).accessibilityIdentifier("IrodoriPrepareRange")
             Button(NSLocalizedString("IrodoriL10n_Cancel_import", value: "Cancel import", comment: "Irodori and AI interface"), role: .destructive) { model.cancel() }.disabled(model.busy)
         }.disabled(model.busy)
     }
@@ -1067,7 +1067,7 @@ private struct IrodoriVoiceCreationScreen: View {
                 }
             }
             Button(NSLocalizedString("IrodoriL10n_Reset_generation_settings_to_defaults", value: "Reset generation settings to defaults", comment: "Irodori and AI interface")) { model.resetGenerationDefaults() }
-            Button("IrodoriVoice_GenerateAndPreview") { model.prepare() }
+            Button("IrodoriVoice_GenerateAndPreview") { dismissKeyboard(); model.prepare() }
                 .buttonStyle(.borderedProminent)
                 .disabled(!model.canGenerate)
                 .accessibilityIdentifier("IrodoriGenerateVoice")

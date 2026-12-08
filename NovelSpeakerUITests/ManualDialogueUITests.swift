@@ -2973,7 +2973,21 @@ extension AIConnectionSettingsUITests {
         let field=app.textFields["AIInferenceTimeoutMinutes"]
         for _ in 0..<5 {if field.isHittable{break};app.swipeUp()}
         XCTAssertTrue(field.isHittable);XCTAssertEqual(field.value as? String,"3.0")
-        field.tap();field.typeText(XCUIKeyboardKey.delete.rawValue+XCUIKeyboardKey.delete.rawValue+XCUIKeyboardKey.delete.rawValue+"30")
+        field.tap()
+        field.typeKey("a",modifierFlags:.command)
+        field.typeText("30")
+        XCTAssertEqual(field.value as? String,"30")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        let done = app.buttons["AIConnectionKeyboardDone"]
+        XCTAssertTrue(done.waitForExistence(timeout: 3))
+        done.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        let header = app.staticTexts["AIInferenceTimeoutHeader"]
+        XCTAssertTrue(header.isHittable)
+        header.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         XCTAssertFalse(app.buttons["AIInferenceTimeoutSave"].exists)
         app.navigationBars.buttons.element(boundBy:0).tap();app.staticTexts["ChatGPT"].tap()
         for _ in 0..<5 {if field.isHittable{break};app.swipeUp()}
@@ -2988,7 +3002,10 @@ extension AIConnectionSettingsUITests {
         let app=launch();app.buttons["AIConnectionAdd"].tap();app.staticTexts["ChatGPT"].tap()
         let field=app.textFields["AIInferenceTimeoutMinutes"]
         for _ in 0..<6 {if field.isHittable{break};app.swipeUp()}
-        field.tap();field.typeKey("a",modifierFlags:.command);field.typeText("0")
+        field.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 3))
+        field.typeKey("a",modifierFlags:.command)
+        field.typeText("0")
         XCTAssertEqual(field.value as? String,"0")
         app.navigationBars.buttons.element(boundBy:0).tap()
         XCTAssertTrue(app.alerts.firstMatch.waitForExistence(timeout:5));app.alerts.buttons["OK"].tap()
@@ -3017,10 +3034,29 @@ extension AIConnectionSettingsUITests {
     func testExplicitCompatibleBackendAndFallbackRemainVisibleWithoutNetwork() {
         let app=launch();app.buttons["AICompatibleAdd"].tap()
         let url=app.textFields["AICompatibleURL"];XCTAssertTrue(url.waitForExistence(timeout:3));url.tap();url.typeText("https://example.invalid/prefix")
+        let done = app.buttons["AIConnectionKeyboardDone"]
+        XCTAssertTrue(done.waitForExistence(timeout: 3))
+        done.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         let backend=app.buttons["AICompatibleBackend"]
         for _ in 0..<5 {if backend.isHittable{break};app.swipeUp()}
         backend.tap();app.buttons["標準のOpenAI互換"].tap()
-        let fallback=app.textFields["AICompatibleContextFallback"];fallback.tap();fallback.typeText("32768")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
+        let fallback=app.textFields["AICompatibleContextFallback"]
+        for _ in 0..<5 where !fallback.isHittable { app.swipeUp() }
+        XCTAssertTrue(fallback.isHittable)
+        fallback.tap()
+        guard app.keyboards.firstMatch.waitForExistence(timeout: 4) else {
+            let screenshot = XCTAttachment(screenshot: app.screenshot())
+            screenshot.lifetime = .keepAlways
+            add(screenshot)
+            XCTFail("Numeric keyboard did not open")
+            return
+        }
+        fallback.typeText("32768")
+        XCTAssertTrue(done.waitForExistence(timeout: 3))
+        done.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForNonExistence(timeout: 3))
         app.buttons["AICompatibleSave"].tap();app.staticTexts["互換API接続先"].tap()
         let capacity=app.staticTexts["AIConnectionEffectiveContext"]
         for _ in 0..<8 {if capacity.exists{break};app.swipeUp()}
