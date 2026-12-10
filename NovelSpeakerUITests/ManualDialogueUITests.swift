@@ -775,6 +775,28 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         XCTAssertTrue(current.label.contains("登録済みの声A"))
     }
 
+    func testRegisteredCurrentVoicePreviewButtonJapanese() { checkRegisteredCurrentVoicePreviewButton(english: false) }
+    func testRegisteredCurrentVoicePreviewButtonEnglish() { checkRegisteredCurrentVoicePreviewButton(english: true) }
+
+    private func checkRegisteredCurrentVoicePreviewButton(english: Bool) {
+        let app = launch(slow: true, english: english)
+        let entry = app.cells["IrodoriVoiceEntry"]
+        reveal(entry, in: app)
+        entry.tap()
+
+        let preview = app.buttons["IrodoriLibraryAuditionCurrent"]
+        reveal(preview, in: app)
+        let startLabel = english ? "Preview current voice" : "現在の声を試聴"
+        let stopLabel = english ? "Stop Preview" : "試聴を停止"
+        XCTAssertEqual(preview.label, startLabel)
+        preview.tap()
+        let stopping = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", stopLabel), object: preview)
+        XCTAssertEqual(XCTWaiter.wait(for: [stopping], timeout: 5), .completed, "Actual label: \(preview.label)")
+        preview.tap()
+        let ready = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", startLabel), object: preview)
+        XCTAssertEqual(XCTWaiter.wait(for: [ready], timeout: 5), .completed)
+    }
+
     func testDirectLibrarySearchSelectionAndReturnLabel() {
         let app = launch()
         let entry = app.cells["IrodoriVoiceEntry"]; reveal(entry, in:app)

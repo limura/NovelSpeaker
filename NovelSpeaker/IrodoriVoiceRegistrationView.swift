@@ -1271,7 +1271,15 @@ struct IrodoriVoiceLibraryView: View {
             if model.isSelectionMode && !selecting {
                 Section(NSLocalizedString("IrodoriL10n_Current_voice", value: "Current voice", comment: "Irodori and AI interface")) {
                     Text(model.currentVoice.name).accessibilityIdentifier("IrodoriLibraryCurrentVoice")
-                    Button(model.isAuditionActive(model.currentVoice) ? "SpeakerPicker_StopPreview" : NSLocalizedString("IrodoriL10n_Preview_current_voice", value: "Preview current voice", comment: "Irodori and AI interface")) { model.toggleAudition(model.currentVoice) }.disabled(!model.canAudition(model.currentVoice))
+                    Button {
+                        model.toggleAudition(model.currentVoice)
+                    } label: {
+                        Text(model.isAuditionActive(model.currentVoice)
+                             ? LocalizedStringKey("SpeakerPicker_StopPreview")
+                             : LocalizedStringKey("IrodoriL10n_Preview_current_voice"))
+                    }
+                    .disabled(!model.canAudition(model.currentVoice))
+                    .accessibilityIdentifier("IrodoriLibraryAuditionCurrent")
                 }
             }
             ForEach(model.filteredVoices(query)) { row in

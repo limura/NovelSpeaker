@@ -154,7 +154,8 @@ struct PhoneActionGroupWidgetView: View {
         if let novelID = slot.novelID {
             cell(caption: slot.title ?? "",
                  accessibilityLabel: String(format: NSLocalizedString(
-                    "Phone_Widget_PlayNovel_AccessibilityFormat", comment: "%@ の再生を開始"), slot.title ?? "")) {
+                    "Phone_Widget_PlayNovel_AccessibilityFormat", tableName: "WidgetLocalizable",
+                    bundle: .main, comment: "%@ の再生を開始"), slot.title ?? "")) {
                 Button(intent: PhonePlayNovelIntent(novelID: novelID)) {
                     PhoneActionGlyphView(badgeSystemName: slot.iconSystemName, badgeColor: slot.tint, brandStyle: whiteFG)
                 }

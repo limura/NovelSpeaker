@@ -3194,6 +3194,7 @@ Version 2.6.3
 "IrodoriVoice_ClearField" = "すべて消去";
 "IrodoriPeople_Rename" = "名前を編集";
 "IrodoriVoice_CheckFields" = "声の説明と生成に使う文、seedを確認してください。";
+"声の名前を検索" = "声の名前を検索";
 "IrodoriVoice_EndSearch" = "検索を終了して消去";
 "IrodoriVoice_NameLabel" = "声の名前";
 
