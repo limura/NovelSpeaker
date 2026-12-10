@@ -2129,6 +2129,30 @@ extension IrodoriVoiceRegistrationUITests {
 
 
 extension IrodoriVoiceRegistrationUITests {
+    func testNovelDetailSpeakerLabelUpdatesWhenReturningFromPicker() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-AdditionalVoiceImprovementsTesting", "-AppleLanguages", "(ja)"]
+        app.launch()
+
+        tapOverflowAware("詳細検証", in: app)
+        let row = app.cells["NovelDefaultSpeaker"]
+        reveal(row, in: app)
+        let title = "標準の話者：検証用のシステム音声"
+        let newTitle = NSPredicate { _, _ in row.label.contains(title) || row.staticTexts[title].exists }
+        XCTAssertFalse(newTitle.evaluate(with: nil), "The fixture must start with a different speaker")
+        row.tap()
+        let selected = app.cells["SharedSpeaker-fixture-system-speaker"]
+        XCTAssertTrue(selected.waitForExistence(timeout: 10))
+        selected.tap()
+
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: newTitle, object: nil)], timeout: 5),
+                       .completed, "The updated name must appear without reopening novel details")
+        row.tap()
+        XCTAssertTrue(selected.waitForExistence(timeout: 5))
+        XCTAssertEqual(selected.value as? String, "選択中", "Reopening the picker must select the updated speaker")
+    }
+
     func testAdditionalNovelDetailAndNarrationShareSameSpeakerSetting() {
         let app = XCUIApplication(); app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-AdditionalVoiceImprovementsTesting", "-SpeakerAuditionDelayedTesting", "-AppleLanguages", "(ja)"]; app.launch()
         app.buttons["詳細検証"].tap(); let detail = app.cells["NovelDefaultSpeaker"]; reveal(detail, in: app); detail.tap()

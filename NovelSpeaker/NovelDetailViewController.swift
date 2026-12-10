@@ -130,21 +130,14 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
                 case .error(_):
                     break
                 case .change(_, let properties):
-                    for property in properties {
-                        if property.name == "defaultSpeakerID", let newValue = property.newValue as? String, let oldValue = property.oldValue as? String, newValue != oldValue {
-                            DispatchQueue.main.async {
-                                self.form.removeAll()
-                                self.createCells()
-                            }
-                            return
+                    if properties.contains(where: { ["writer", "title"].contains($0.name) }) {
+                        DispatchQueue.main.async {
+                            self.form.removeAll()
+                            self.createCells()
                         }
-                        if ["writer", "title"].contains(property.name) {
-                            DispatchQueue.main.async {
-                                self.form.removeAll()
-                                self.createCells()
-                            }
-                            return
-                        }
+                    } else if properties.contains(where: { $0.name == "defaultSpeakerID" }) {
+                        // Realm does not supply oldValue for same-thread writes.
+                        DispatchQueue.main.async { [weak self] in self?.refreshDefaultSpeakerRow() }
                     }
                 case .deleted:
                     DispatchQueue.main.async {
@@ -153,6 +146,24 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
                 }
             })
         }
+    }
+
+    private static func defaultSpeakerRowTitle(_ displayTitle: String) -> String {
+        NSLocalizedString("NovelDetailViewController_SpeakerAlertRowTitle", comment: "") + "：" + displayTitle
+    }
+
+    private func refreshDefaultSpeakerRow() {
+        let displayTitle = RealmUtil.RealmBlock { realm in
+            RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle
+        }
+        guard let row = form.rowBy(tag: "SpeakerAlertRow") as? ButtonRow, let displayTitle else {
+            // If availability changed, createCells adds or removes the row.
+            form.removeAll()
+            createCells()
+            return
+        }
+        row.title = Self.defaultSpeakerRowTitle(displayTitle)
+        row.updateCell()
     }
 
     func observeSpeakerSetting() {
@@ -596,11 +607,14 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
             // isNeedSpeechAfterDelete
             if let speaker = novel.defaultSpeakerWith(realm: realm) {
                 settingSection <<< ButtonRow("SpeakerAlertRow") { row in
-                    row.title = NSLocalizedString("NovelDetailViewController_SpeakerAlertRowTitle", comment: "") + "：" + speaker.displayTitle
+                    row.title = Self.defaultSpeakerRowTitle(speaker.displayTitle)
                 }.cellUpdate { cell, _ in cell.accessibilityIdentifier = "NovelDefaultSpeaker"; cell.textLabel?.numberOfLines = 0; cell.accessoryType = .disclosureIndicator }
                 .onCellSelection { [weak self] _, _ in
                     guard let self else { return }
-                    let picker = SpeakerSelectionViewController(style: .insetGrouped); picker.selectedID = speaker.name
+                    let picker = SpeakerSelectionViewController(style: .insetGrouped)
+                    picker.selectedID = RealmUtil.RealmBlock { realm in
+                        RealmNovel.SearchNovelWith(realm: realm, novelID: self.novelID)?.defaultSpeakerWith(realm: realm)?.name
+                    }
                     picker.onSelect = { [weak self] id in
                         guard let self else { return }
                         RealmUtil.RealmBlock { realm in
