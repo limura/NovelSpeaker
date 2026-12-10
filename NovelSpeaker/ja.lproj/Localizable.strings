@@ -3918,7 +3918,7 @@ Version 2.6.3
 "IrodoriL10n_Reference_audio_conversion_failed" = "参照音声の変換に失敗しました";
 "IrodoriL10n_Reference_audio_contains_no_audio_data" = "参照音声に音声データがありません";
 "IrodoriL10n_Small_MF_MIT_codec_foundation_Apache_2_0" = "Small-MF：MIT / codec基盤 Apache-2.0";
-"IrodoriL10n_The_model_and_codec_use_MIT_the_codec_foundation_uses_Apache_2_0_Fol" = "モデルとcodecはMIT、codecの基盤はApache-2.0です。著作権表示・ライセンス文・必要なNOTICEの保持等、各ライセンスの条件に従ってください。モデル配布元は、本人の明示許可なしの声のなりすまし、誤認させる偽情報生成を禁止しています。説明だけで生成した声が偶然実在人物に似る場合があること、利用者が用途について責任を持つことも示しています。下記の固定revisionのモデルカードとLICENSE-MIT / LICENSE-APACHE-2.0で全文を確認してください。LargeのGemma利用条件への同意を兼ねるものではありません。";
+"IrodoriL10n_The_model_and_codec_use_MIT_the_codec_foundation_uses_Apache_2_0_Fol" = "モデルとcodecはMIT、codecの基盤はApache-2.0です。著作権表示・ライセンス文・必要なNOTICEの保持等、各ライセンスの条件に従ってください。モデル配布元は、本人の明示的な許可なく実在する人物の声を複製したり、その人物になりすましたりすることを禁止しています。また、聞き手を誤認させる偽情報の生成も禁止しています。説明だけで生成した声が偶然実在人物に似る場合があること、利用者が用途について責任を持つことも示しています。下記の固定revisionのモデルカードとLICENSE-MIT / LICENSE-APACHE-2.0で全文を確認してください。LargeのGemma利用条件への同意を兼ねるものではありません。";
 "IrodoriL10n_Irodori_background_transition" = "Irodori のバックグラウンド移行";
 "IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later" = "Irodori-TTSはApple GPU Family 7以上（A14・M1以降）で利用できます。";
 "IrodoriL10n_Import_an_Irodori_TTS_model_in_settings" = "Irodori-TTSのモデルを設定画面から取り込んでください。";
