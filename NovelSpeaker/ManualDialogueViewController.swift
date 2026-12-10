@@ -3208,7 +3208,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     fileprivate func peopleIDs() -> [String] { people.map(\.id) }
     fileprivate func novelDefaultSpeakerLabel() -> String {
-        RealmUtil.RealmBlock { realm in RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle ?? "" }
+        RealmUtil.RealmBlock { realm in
+            let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+            return RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle(standardID: standardID) ?? ""
+        }
     }
     fileprivate func auditionPerson(_ index: Int) {
         guard people.indices.contains(index) else { return }
@@ -3433,7 +3436,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
                 if expected.voiceChoices.count>1 {
                     let alert=UIAlertController(title:NSLocalizedString("IrodoriL10n_Voice_to_use_after_merging", value: "Voice to use after merging", comment: "Irodori and AI interface"),message:NSLocalizedString("IrodoriL10n_Both_characters_have_voices_Choose_which_voice_to_keep", value: "Both characters have voices. Choose which voice to keep.", comment: "Irodori and AI interface"),preferredStyle:.alert)
                     for id in expected.voiceChoices {
-                        let title = RealmUtil.RealmBlock{RealmSpeakerSetting.SearchFromWith(realm:$0,name:id)?.displayTitle ?? id}
+                        let title = RealmUtil.RealmBlock { realm in
+                            let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+                            return RealmSpeakerSetting.SearchFromWith(realm: realm, name: id)?.displayTitle(standardID: standardID) ?? id
+                        }
                         alert.addAction(UIAlertAction(title:title,style:.default){[weak self] _ in self?.confirmMerge(expected,speakerID:id,proposedAlias:proposedAlias)})
                     };alert.addAction(UIAlertAction(title:NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface"),style:.cancel));showEditor(alert)
                 }else{confirmMerge(expected,speakerID:expected.voiceChoices.first ?? "",proposedAlias:proposedAlias)}

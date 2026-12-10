@@ -106,6 +106,9 @@ class MultiVoiceSpeaker: SpeakRangeDelegate {
     fileprivate var speechQueue:[SpeechQueue] = []
     private var speechGeneration = 0
     var isStopping = false
+    #if DEBUG && targetEnvironment(simulator)
+    var speechDispatchObserverForTesting: ((String, SpeechEngineSpeaking) -> Void)?
+    #endif
     
     // Legacy entry point; invalid IDs now use language/quality, not identifier word overlap.
     func getNearVoice(voiceIdentifier:String, targetLocale:String?) -> AVSpeechSynthesisVoice? {
@@ -168,6 +171,9 @@ class MultiVoiceSpeaker: SpeakRangeDelegate {
         speaker.delegate = SpeechQueueDelegate(owner: self, generation: speechGeneration)
         isStopping = false
         queue.enqueue(speaker: speaker)
+        #if DEBUG && targetEnvironment(simulator)
+        if !queue.isDummy { speechDispatchObserverForTesting?(queue.type, speaker) }
+        #endif
     }
 
     func enqueue(text:String, voiceIdentifier:String?, locale:String?, type:String = "AVSpeechSynthesizer", pitch:Float = 1, rate:Float = 1, volume:Float = 1, delay:TimeInterval = 0, isDummy:Bool = false, fallbackVoiceIdentifier: String = "") {

@@ -195,8 +195,28 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
         observeSpeechWaitSetting()
     }
     
+    private struct DefaultSpeakerSelection: Equatable {
+        let novelID: String
+        let novelSpeakerID: String?
+        let globalSpeakerID: String?
+    }
+    private let preparedDefaultSpeakerSelectionLock = NSLock()
+    private var preparedDefaultSpeakerSelection: DefaultSpeakerSelection?
+
+    private func defaultSpeakerSelection(realm: Realm, novelID: String) -> DefaultSpeakerSelection {
+        DefaultSpeakerSelection(novelID: novelID,
+            novelSpeakerID: RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerID,
+            globalSpeakerID: RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID)
+    }
+
     func ApplyStoryToSpeaker(story:Story, withMoreSplitTargets:[String], moreSplitMinimumLetterCount:Int, readLocation:Int) {
+        // Remember the selected IDs before preparing speech. Changing a novel's
+        // selection does not write to the speaker object observed elsewhere.
+        let selection = RealmUtil.RealmBlock { defaultSpeakerSelection(realm: $0, novelID: story.novelID) }
         speaker.SetStory(story: story, withMoreSplitTargets:withMoreSplitTargets, moreSplitMinimumLetterCount:moreSplitMinimumLetterCount)
+        preparedDefaultSpeakerSelectionLock.lock()
+        preparedDefaultSpeakerSelection = selection
+        preparedDefaultSpeakerSelectionLock.unlock()
         // VOICEVOX の音声ディスクキャッシュは小説ごと・話ごとに置いてあるが、
         // VoicevoxCore からは今どこを読んでいるか分からないので、ここで教える。
         VoicevoxCore.shared.setDiskCacheContext(novelID: story.novelID, chapterNumber: story.chapterNumber)
@@ -992,7 +1012,13 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
             // story をここでも参照するので怪しくこの if の中に入れます
             // A chapter opened under a different storefront must be prepared again on
             // the next start. Do not replace the block array during playback.
-            if self.isNeedApplySpeechConfigs || (!self.isPlayng && self.speaker.storyNeedsStorefrontRefresh) {
+            preparedDefaultSpeakerSelectionLock.lock()
+            let preparedSelection = preparedDefaultSpeakerSelection
+            preparedDefaultSpeakerSelectionLock.unlock()
+            let selectionChanged = preparedSelection.map {
+                $0 != defaultSpeakerSelection(realm: realm, novelID: story.novelID)
+            } ?? false
+            if self.isNeedApplySpeechConfigs || (!self.isPlayng && (self.speaker.storyNeedsStorefrontRefresh || selectionChanged)) {
                 self.ApplyStoryToSpeaker(story: story, withMoreSplitTargets: self.withMoreSplitTargets, moreSplitMinimumLetterCount: self.moreSplitMinimumLetterCount, readLocation: story.readLocation(realm: realm))
                 self.isNeedApplySpeechConfigs = false
             }

@@ -320,6 +320,17 @@ enum IrodoriVoiceRegistrationUITestFixture {
                 section.targetNovelIDArray.append(novelID);realm.add(section)
             }
         }
+        if args.contains("-SpeakerUnnamedStandardTesting") {
+            try! realm.write {
+                let unnamed = RealmSpeakerSetting()
+                unnamed.name = "4E869F64-E381-4938-B305-61C5BF701E30"
+                unnamed.type = "IRODORI"
+                unnamed.locale = "ja-JP"
+                unnamed.voiceIdentifier = speaker.voiceIdentifier
+                realm.add(unnamed)
+                RealmGlobalState.GetInstanceWith(realm: realm)!.defaultSpeakerID = unnamed.name
+            }
+        }
         var standardRenameOtherID:String?
         if args.contains("-SpeakerStandardRenameTesting") {
             try! realm.write {speaker.displayName="過去の標準名"}
@@ -354,6 +365,63 @@ enum IrodoriVoiceRegistrationUITestFixture {
                     RealmUtil.RealmBlock { realm in guard let state = RealmGlobalState.GetInstanceWith(realm: realm) else { return }; RealmUtil.WriteWith(realm: realm) { _ in state.isNeedDisableIdleTimerWhenSpeechTime.toggle() } }
                 })
             ]
+        }
+        if args.contains("-NovelSpeakerResumeRoutingTesting") {
+            VoicevoxCacheLead.keepGeneratingBelowMinutes = 0
+            VoicevoxCacheLimits.storesWhilePlaying = false
+            let host = UIViewController()
+            host.title = "同じ章の読み上げ検証"
+            host.view.backgroundColor = .systemBackground
+            let state = UILabel()
+            state.accessibilityIdentifier = "ResumeEngineProbe"
+            state.text = "idle"
+            let stack = UIStackView(arrangedSubviews: [state])
+            stack.axis = .vertical; stack.spacing = 16; stack.translatesAutoresizingMaskIntoConstraints = false
+            host.view.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.topAnchor.constraint(equalTo: host.view.safeAreaLayoutGuide.topAnchor, constant: 24),
+                stack.leadingAnchor.constraint(equalTo: host.view.safeAreaLayoutGuide.leadingAnchor, constant: 20),
+                stack.trailingAnchor.constraint(equalTo: host.view.safeAreaLayoutGuide.trailingAnchor, constant: -20)
+            ])
+            let book = StorySpeaker.shared
+            let storyID = RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: 1)
+            let content = String(repeating: "これは切り替えを確認するための本文です。", count: 3)
+            try! realm.write {
+                RealmStoryBulk.SetStoryWith(realm: realm, story: Story(url: "", subtitle: "", content: content, novelID: novelID, chapterNumber: 1, downloadDate: Date()))
+            }
+            let story = RealmStoryBulk.SearchStoryWith(realm: realm, storyID: storyID)!
+            book.storyID = storyID
+            book.ApplyStoryToSpeaker(story: story, withMoreSplitTargets: [], moreSplitMinimumLetterCount: Int.max, readLocation: 0)
+            let block = book.speaker.speechBlockArray[0]
+            let text = block.GenerateSpeechTextFrom(displayLocation: 0)
+            let key = VoicevoxCore.cacheKey(text: text, styleId: IrodoriConfiguration.styleID, voiceIdentifier: block.voiceIdentifier)
+            // Use a synthetic cached WAV so the fixture needs no native model weights.
+            let data = try! IrodoriRuntime.wav([Float](repeating: 0, count: 48000 * 8), rate: 48000)
+            try! VoicevoxDiskCacheStore.shared.store(novelID: novelID, chapterNumber: 1, key: key, data: data, durationSeconds: 8)
+            book.speaker.speaker.speechDispatchObserverForTesting = { [weak state] requested, engine in
+                let routed = (engine as? VoicevoxSpeaker)?.styleId == IrodoriConfiguration.styleID ? "IRODORI" : engine is Speaker ? "SYSTEM" : "OTHER"
+                DispatchQueue.main.async { state?.text = "\(requested):\(routed)" }
+            }
+            func button(_ title: String, id: String, action: @escaping () -> Void) {
+                let item = UIButton(type: .system)
+                item.setTitle(title, for: .normal); item.accessibilityIdentifier = id
+                item.addAction(UIAction { _ in action() }, for: .touchUpInside)
+                stack.addArrangedSubview(item)
+            }
+            button("再生", id: "ResumeEnginePlay") {
+                state.text = "starting"
+                RealmUtil.RealmBlock { book.StartSpeech(realm: $0, withMaxSpeechTimeReset: true, callerInfo: nil, isNeedRepeatSpeech: false) }
+            }
+            button("停止", id: "ResumeEngineStop") {
+                RealmUtil.RealmBlock { book.StopSpeech(realm: $0, stopAudioSession: false) }
+                state.text = "stopped"
+            }
+            button("小説専用設定", id: "ResumeEngineDetails") { [weak host] in
+                let detail = NovelDetailViewController()
+                detail.novelID = novelID
+                host?.navigationController?.pushViewController(detail, animated: true)
+            }
+            return UINavigationController(rootViewController: host)
         }
         if args.contains("-IrodoriVoiceURLTesting") || args.contains("-IrodoriBatchURLTesting") {
             let source = try! Realm(configuration: .init(inMemoryIdentifier: "VoiceURLSource-" + UUID().uuidString, schemaVersion: RealmUtil.currentSchemaVersion))

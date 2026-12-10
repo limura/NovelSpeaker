@@ -833,9 +833,22 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(RealmSpeakerSetting.selectionLabels(realm: db)[id], defaultTitle)
         XCTAssertEqual(standard.displayTitle(standardID: id), defaultTitle)
         XCTAssertEqual(standard.displayTitle(standardID: nil), id)
+        let summary = SpeakerSettingsSummary(setting: standard, standardID: id, engine: "Irodori-TTS", voice: "Test voice", people: [])
+        XCTAssertEqual(summary.id, id)
+        XCTAssertEqual(summary.title, defaultTitle)
+        XCTAssertEqual(summary.accessibilityTitle, defaultTitle)
+        XCTAssertTrue(summary.matches([SpeakerSettingsSummary.fold(defaultTitle)]))
+        XCTAssertFalse(summary.matches([SpeakerSettingsSummary.fold(id)]))
+        XCTAssertEqual(SpeakerAICandidate(standard, realm: db, standardID: id).title, defaultTitle)
+        XCTAssertEqual(SpeakerSettingsSummary(setting: standard, standardID: "other", engine: "", voice: "", people: []).title, id)
         XCTAssertEqual(standard.name, id)
         XCTAssertEqual(standard.voiceIdentifier, voiceID)
         XCTAssertEqual(standard.displayName, "  ")
+        try db.write { standard.displayName = "過去の標準名" }
+        let named = SpeakerSettingsSummary(setting: standard, standardID: id, engine: "", voice: "", people: [])
+        XCTAssertEqual(named.name, "過去の標準名")
+        XCTAssertEqual(named.title, standard.markedDisplayTitle(standardID: id))
+        XCTAssertEqual(named.accessibilityTitle, standard.markedDisplayTitle(standardID: id, forAccessibility: true))
     }
 
     func testDefaultConversationSeedKeepsLegacyIDsAndPreservesExistingChanges() throws {
@@ -994,12 +1007,18 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(db.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:id)?.displayTitle,"UUIDの表示名")
     }
     func testSpeakerSummarySearchAndJapaneseNumericStableOrdering() {
+        func summary(id: String, name: String, engine: String, voice: String, people: [String]) -> SpeakerSettingsSummary {
+            let setting = RealmSpeakerSetting()
+            setting.name = id
+            setting.displayName = name
+            return SpeakerSettingsSummary(setting: setting, standardID: "standard", engine: engine, voice: voice, people: people)
+        }
         let values=[
-            SpeakerSettingsSummary(id:"10",name:"話者10",engine:"Irodori-TTS",voice:"明るい声",people:["ひかり"]),
-            SpeakerSettingsSummary(id:"2",name:"話者2",engine:"VOICEVOX",voice:"こはる - ノーマル",people:[]),
-            SpeakerSettingsSummary(id:"standard",name:"最後の名前",engine:"システムの音声",voice:"未設定",people:[]),
-            SpeakerSettingsSummary(id:"b",name:"同じ名前",engine:"Irodori-TTS",voice:"同じ声",people:[]),
-            SpeakerSettingsSummary(id:"a",name:"同じ名前",engine:"Irodori-TTS",voice:"同じ声",people:[])]
+            summary(id:"10",name:"話者10",engine:"Irodori-TTS",voice:"明るい声",people:["ひかり"]),
+            summary(id:"2",name:"話者2",engine:"VOICEVOX",voice:"こはる - ノーマル",people:[]),
+            summary(id:"standard",name:"最後の名前",engine:"システムの音声",voice:"未設定",people:[]),
+            summary(id:"b",name:"同じ名前",engine:"Irodori-TTS",voice:"同じ声",people:[]),
+            summary(id:"a",name:"同じ名前",engine:"Irodori-TTS",voice:"同じ声",people:[])]
         let sorted=values.sorted {SpeakerSettingsSummary.precedes($0,$1,standardID:"standard")}
         XCTAssertEqual(sorted.first?.id,"standard")
         XCTAssertLessThan(try! XCTUnwrap(sorted.firstIndex(where:{$0.id == "2"})),try! XCTUnwrap(sorted.firstIndex(where:{$0.id == "10"})))

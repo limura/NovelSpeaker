@@ -886,6 +886,18 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         }
     }
 
+    func testUnnamedUUIDStandardIsLabeledInSpeakerSettings() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-SpeakerUnnamedStandardTesting", "-AppleLanguages", "(ja)", "-AppleLocale", "ja_JP"]
+        app.launch()
+        let standard = app.cells["SpeakerSummary-4E869F64-E381-4938-B305-61C5BF701E30"]
+        XCTAssertTrue(standard.waitForExistence(timeout: 5))
+        XCTAssertEqual(standard.label, "標準")
+        XCTAssertTrue(standard.staticTexts["標準"].exists)
+        standard.tap()
+        XCTAssertEqual(standard.label, "標準")
+    }
     func testSpeakerSummaryLazyExpandSearchPinAndAddReveal() {
         continueAfterFailure=false
         let app=XCUIApplication();app.launchArguments=["-IrodoriVoiceRegistrationUITesting","-SpeakerSettingsSummaryTesting","-AppleLanguages","(ja)","-AppleLocale","ja_JP"];app.launch()
@@ -2129,6 +2141,38 @@ extension IrodoriVoiceRegistrationUITests {
 
 
 extension IrodoriVoiceRegistrationUITests {
+    func testResumeSameChapterUsesNewlySelectedNovelSpeaker() {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-IrodoriVoiceRegistrationUITesting", "-AdditionalVoiceImprovementsTesting",
+                               "-NovelSpeakerResumeRoutingTesting", "-AppleLanguages", "(ja)"]
+        app.launch()
+        let probe = app.staticTexts["ResumeEngineProbe"]
+        func expectEngine(_ value: String) {
+            let predicate = NSPredicate(format: "label == %@", value)
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: probe)], timeout: 7),
+                           .completed, "Expected \(value); last dispatch: \(probe.label)")
+        }
+        let play = app.buttons["ResumeEnginePlay"]
+        XCTAssertTrue(play.waitForExistence(timeout: 12))
+        play.tap()
+        expectEngine("IRODORI:IRODORI")
+        app.buttons["ResumeEngineStop"].tap()
+        app.buttons["ResumeEngineDetails"].tap()
+        let voiceRow = app.cells["NovelDefaultSpeaker"]
+        reveal(voiceRow, in: app)
+        voiceRow.tap()
+        let system = app.cells["SharedSpeaker-fixture-system-speaker"]
+        XCTAssertTrue(system.waitForExistence(timeout: 10))
+        system.tap()
+        XCTAssertTrue(voiceRow.waitForExistence(timeout: 5))
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        XCTAssertTrue(play.waitForExistence(timeout: 5))
+        play.tap()
+        expectEngine("AVSpeechSynthesizer:SYSTEM")
+        app.buttons["ResumeEngineStop"].tap()
+    }
+
     func testNovelDetailSpeakerLabelUpdatesWhenReturningFromPicker() {
         continueAfterFailure = false
         let app = XCUIApplication()

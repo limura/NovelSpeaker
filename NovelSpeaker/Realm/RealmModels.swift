@@ -3202,9 +3202,13 @@ final class SpeakerDisplayNameSyncObject: DurablePrivateSyncable {
         }
         return displayTitle
     }
-    func markedDisplayTitle(standardID:String?) -> String {
+    func markedDisplayTitle(standardID: String?, forAccessibility: Bool = false) -> String {
         if usesUnnamedStandardTitle(standardID: standardID) { return displayTitle(standardID: standardID) }
-        return name == standardID ? NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface")+displayTitle : displayTitle
+        guard name == standardID else { return displayTitle }
+        let prefix = forAccessibility
+            ? NSLocalizedString("IrodoriL10n_Default_f0da5d", value: "Default, ", comment: "Irodori and AI interface")
+            : NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface")
+        return prefix + displayTitle
     }
     static func displayPrecedes(_ lhs: RealmSpeakerSetting, _ rhs: RealmSpeakerSetting) -> Bool {
         let result=lhs.displayTitle.compare(rhs.displayTitle,options:[.numeric,.caseInsensitive,.widthInsensitive],locale:Locale(identifier:"ja_JP"))

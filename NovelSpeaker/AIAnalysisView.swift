@@ -508,7 +508,10 @@ struct AIBatchProgressHistory {
         if let target=merge[candidate.id],let existing=snapshot.people.first(where:{$0.id==target}) {
             guard !existing.speakerID.isEmpty else{return nil}
             if let voice=snapshot.voiceCandidates.first(where:{$0.speakerID==existing.speakerID}) {return voice}
-            return RealmUtil.RealmBlock {realm in RealmSpeakerSetting.SearchFromWith(realm:realm,name:existing.speakerID).map{SpeakerAICandidate($0,realm:realm)}}
+            return RealmUtil.RealmBlock { realm in
+                let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+                return RealmSpeakerSetting.SearchFromWith(realm: realm, name: existing.speakerID).map { SpeakerAICandidate($0, realm: realm, standardID: standardID) }
+            }
         }
         return candidate.selectedVoice
     }
@@ -516,7 +519,8 @@ struct AIBatchProgressHistory {
         guard var saved=savedReview,saved.result.peoplePlan==nil,let index=saved.result.people.firstIndex(where:{$0.id==id}) else{throw AIAnalysisError.stale}
         let voice:SpeakerAICandidate?=try speakerID.map{target in try RealmUtil.RealmBlock{realm -> Result<SpeakerAICandidate,Error> in Result {
             guard let value=realm.object(ofType:RealmSpeakerSetting.self,forPrimaryKey:target),!value.isDeleted,SpeakerAIProfile.unavailableReason(value,realm:realm)==nil else{throw AIAnalysisError.stale}
-            return SpeakerAICandidate(value,realm:realm)
+            let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+            return SpeakerAICandidate(value, realm: realm, standardID: standardID)
         }}.get()}
         saved.result.people[index].selectedVoice=voice;saved.result.people[index].voiceManuallySelected=true
         if voice==nil,saved.mergeTargets?[id]?.hasPrefix("voice:")==true{saved.mergeTargets?[id]=""}

@@ -38,12 +38,16 @@ final class IrodoriFallbackRow: Row<IrodoriFallbackCell>, RowType {
 struct SpeakerSettingsSummary: Equatable {
     let id: String
     let name: String
+    let title: String
+    let accessibilityTitle: String
     let engine: String
     let voice: String
     let people: [String]
     let searchKey: String
-    init(id: String, name: String, engine: String, voice: String, people: [String]) {
-        self.id=id;self.name=name;self.engine=engine;self.voice=voice;self.people=people
+    init(setting: RealmSpeakerSetting, standardID: String?, engine: String, voice: String, people: [String]) {
+        self.id=setting.name;self.name=setting.displayTitle(standardID: standardID);self.engine=engine;self.voice=voice;self.people=people
+        title=setting.markedDisplayTitle(standardID: standardID)
+        accessibilityTitle=setting.markedDisplayTitle(standardID: standardID, forAccessibility: true)
         searchKey=Self.fold(([name,engine,voice]+people).joined(separator:" "))
     }
     static func restrictedSystemVoice(_ setting: RealmSpeakerSetting, allowsOptionalFeatures: Bool) -> AVSpeechSynthesisVoice? {
@@ -243,14 +247,14 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
     private func configureSummary(_ row: LabelRow, id: String) {
         guard let info=summaries[id] else { return }
         row.cellStyle = .subtitle
-        row.title = (id == standardSpeakerID ? NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface") : "") + info.name
+        row.title = info.title
         row.value = info.engine + NSLocalizedString("IrodoriL10n_Text_e002ca", value: " · ", comment: "Irodori and AI interface") + info.voice
         row.cellUpdate { [weak self] cell,_ in
             guard let self, let info=self.summaries[id] else { return }
             cell.textLabel?.numberOfLines=1;cell.detailTextLabel?.numberOfLines=2
             cell.accessoryView=UIImageView(image:UIImage(systemName:self.expandedSpeakerIDs.contains(id) ? "chevron.down" : "chevron.right"))
             cell.accessibilityIdentifier="SpeakerSummary-"+id
-            cell.accessibilityLabel=(id == self.standardSpeakerID ? NSLocalizedString("IrodoriL10n_Default_f0da5d", value: "Default, ", comment: "Irodori and AI interface") : "")+info.name
+            cell.accessibilityLabel=info.accessibilityTitle
             cell.accessibilityValue=(self.expandedSpeakerIDs.contains(id) ? NSLocalizedString("IrodoriL10n_Hide_details", value: "Hide details", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Show_details", value: "Show details", comment: "Irodori and AI interface"))+" / "+info.engine+" / "+info.voice
             cell.height={64}
         }
@@ -296,7 +300,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             for setting in realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false") {
                 let id=setting.name, identifier=setting.voiceIdentifier
                 if let fallback = SpeakerSettingsSummary.restrictedSystemVoice(setting, allowsOptionalFeatures: StorefrontFeaturePolicy.allowsOptionalFeatures) {
-                    next[id] = .init(id:id,name:setting.displayTitle,engine:SpeechEngineType.avSpeechSynthesizer.localizedName,voice:fallback.name,people:people[id] ?? [])
+                    next[id] = .init(setting:setting,standardID:standardSpeakerID,engine:SpeechEngineType.avSpeechSynthesizer.localizedName,voice:fallback.name,people:people[id] ?? [])
                     continue
                 }
                 let engine=SpeechEngineType(typeString:setting.type)?.localizedName ?? setting.type
@@ -314,7 +318,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
                     if let selected=voiceNamesByID[identifier] {voice=selected}
                     else if !identifier.isEmpty {voice=metadataReady ? NSLocalizedString("IrodoriL10n_Audio_not_downloaded", value: "Audio not downloaded", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Preparing_voice_information_43d205", value: "Preparing voice information", comment: "Irodori and AI interface")}
                 }
-                next[id]=SpeakerSettingsSummary(id:id,name:setting.displayTitle,engine:engine,voice:voice,people:people[id] ?? [])
+                next[id]=SpeakerSettingsSummary(setting:setting,standardID:standardSpeakerID,engine:engine,voice:voice,people:people[id] ?? [])
             }
             summaries=next
         }
@@ -341,7 +345,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
         }
         for id in order {
             if let row=form.rowBy(tag:"TitleLabelRow-"+id) as? LabelRow,let info=summaries[id] {
-                row.title=(id == standardSpeakerID ? NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface") : "")+info.name;row.value=info.engine+NSLocalizedString("IrodoriL10n_Text_e002ca", value: " · ", comment: "Irodori and AI interface")+info.voice
+                row.title=info.title;row.value=info.engine+NSLocalizedString("IrodoriL10n_Text_e002ca", value: " · ", comment: "Irodori and AI interface")+info.voice
                 if let path=row.indexPath,tableView.indexPathsForVisibleRows?.contains(path) == true {row.updateCell()}
             }
         }
@@ -1628,6 +1632,7 @@ final class SpeakerSelectionViewController: UITableViewController, UISearchResul
             let names = await Task.detached { Dictionary(AVSpeechSynthesisVoice.speechVoices().map { ($0.identifier, $0.name) }, uniquingKeysWith: { a, _ in a }) }.value
             guard let self, !Task.isCancelled else { return }
             RealmUtil.RealmBlock { realm in
+                let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
                 self.labels = RealmSpeakerSetting.selectionLabels(realm: realm)
                 let styles = Dictionary(VoicevoxCore.cachedStyles.map { (String($0.styleId), $0.speakerName + " - " + $0.name) }, uniquingKeysWith: { a, _ in a })
                 self.rows = realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").sorted(by: RealmSpeakerSetting.displayPrecedes).compactMap { setting in
@@ -1644,7 +1649,7 @@ final class SpeakerSelectionViewController: UITableViewController, UISearchResul
                         else { voice = names[setting.voiceIdentifier] ?? setting.voiceIdentifier }
                     }
                     let people = realm.objects(RealmManualDialoguePerson.self).filter("isDeleted = false AND speakerID = %@", setting.name).map(\.name)
-                    return SpeakerSettingsSummary(id: setting.name, name: setting.displayTitle, engine: engine, voice: voice, people: Array(people))
+                    return SpeakerSettingsSummary(setting: setting, standardID: standardID, engine: engine, voice: voice, people: Array(people))
                 }
             }
             self.refreshRows()

@@ -87,8 +87,8 @@ struct SpeakerAICandidate:Equatable,Codable,Identifiable {
     let profile:SpeakerAIProfile
     // Local UI fallback only; not part of the voice payload.
     var fallbackAvatarGender:String?=nil
-    init(_ value:RealmSpeakerSetting,realm:Realm?=nil) {
-        speakerID=value.name;title=value.displayTitle;engine=value.type;profile=SpeakerAIProfile(value)
+    init(_ value:RealmSpeakerSetting,realm:Realm?=nil,standardID:String?=nil) {
+        speakerID=value.name;title=value.displayTitle(standardID: standardID);engine=value.type;profile=SpeakerAIProfile(value)
         // Legacy primary keys may be free names. Only opaque IDs and the four attributes are sent.
         id="v-"+AIAnalysisSnapshot.digest(value.name).prefix(24)
         revision=AIAnalysisSnapshot.digest([SpeakerAIProfile.binding(value),value.aiVoiceBinding,String(value.pitch),String(value.rate),String(value.volume),value.locale,String(value.aiVoiceCandidate),profile.values.joined(separator:"\u{1f}")].joined(separator:"|"))
@@ -96,8 +96,9 @@ struct SpeakerAICandidate:Equatable,Codable,Identifiable {
     }
     var payload:[String:String] {profile.payload.merging(["candidate_id":id]){a,_ in a}}
     static func available(realm:Realm)->[Self] {
-        realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false AND aiVoiceCandidate = true").sorted(by:RealmSpeakerSetting.displayPrecedes)
-            .filter{SpeakerAIProfile.unavailableReason($0,realm:realm)==nil}.map{Self($0,realm:realm)}
+        let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+        return realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false AND aiVoiceCandidate = true").sorted(by:RealmSpeakerSetting.displayPrecedes)
+            .filter{SpeakerAIProfile.unavailableReason($0,realm:realm)==nil}.map{Self($0,realm:realm,standardID:standardID)}
     }
 }
 
@@ -116,11 +117,15 @@ final class AIVoiceCandidateViewController:UITableViewController,UISearchResults
     func updateSearchResults(for searchController:UISearchController){reload()}
     private func reload() {
         let query=search.searchBar.text ?? ""
-        rows=RealmUtil.RealmBlock{realm in realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").sorted(by:RealmSpeakerSetting.displayPrecedes).compactMap{value in
-            let profile=SpeakerAIProfile(value)
-            guard query.isEmpty || ([value.displayTitle,SpeakerGenderImpression(rawValue:profile.gender)?.title ?? ""]+profile.values).contains(where:{$0.localizedStandardContains(query)}) else{return nil}
-            return (value.name,value.displayTitle,value.type,value.aiVoiceCandidate,SpeakerAIProfile.unavailableReason(value,realm:realm),profile)
-        }};tableView.reloadData()
+        rows=RealmUtil.RealmBlock { realm in
+            let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+            return realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").sorted(by:RealmSpeakerSetting.displayPrecedes).compactMap { value in
+                let profile=SpeakerAIProfile(value)
+                let title=value.displayTitle(standardID: standardID)
+                guard query.isEmpty || ([title,SpeakerGenderImpression(rawValue:profile.gender)?.title ?? ""]+profile.values).contains(where:{$0.localizedStandardContains(query)}) else{return nil}
+                return (value.name,title,value.type,value.aiVoiceCandidate,SpeakerAIProfile.unavailableReason(value,realm:realm),profile)
+            }
+        };tableView.reloadData()
     }
     override func tableView(_ tableView:UITableView,numberOfRowsInSection section:Int)->Int{rows.count}
     override func tableView(_ tableView:UITableView,titleForHeaderInSection section:Int)->String?{NSLocalizedString("IrodoriL10n_Only_allowed_speech_settings_are_sent_to_AI_Newly_created_settings_a", value: "Only allowed speech settings are sent to AI. Newly created settings are enabled. Existing selections are kept.", comment: "Irodori and AI interface")}
