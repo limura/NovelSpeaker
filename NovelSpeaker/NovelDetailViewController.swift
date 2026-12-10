@@ -154,7 +154,8 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
 
     private func refreshDefaultSpeakerRow() {
         let displayTitle = RealmUtil.RealmBlock { realm in
-            RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle
+            let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+            return RealmNovel.SearchNovelWith(realm: realm, novelID: novelID)?.defaultSpeakerWith(realm: realm)?.displayTitle(standardID: standardID)
         }
         guard let row = form.rowBy(tag: "SpeakerAlertRow") as? ButtonRow, let displayTitle else {
             // If availability changed, createCells adds or removes the row.
@@ -607,7 +608,8 @@ class NovelDetailViewController: FormViewController, RealmObserverResetDelegate 
             // isNeedSpeechAfterDelete
             if let speaker = novel.defaultSpeakerWith(realm: realm) {
                 settingSection <<< ButtonRow("SpeakerAlertRow") { row in
-                    row.title = Self.defaultSpeakerRowTitle(speaker.displayTitle)
+                    let standardID = RealmGlobalState.GetInstanceWith(realm: realm)?.defaultSpeakerID
+                    row.title = Self.defaultSpeakerRowTitle(speaker.displayTitle(standardID: standardID))
                 }.cellUpdate { cell, _ in cell.accessibilityIdentifier = "NovelDefaultSpeaker"; cell.textLabel?.numberOfLines = 0; cell.accessoryType = .disclosureIndicator }
                 .onCellSelection { [weak self] _, _ in
                     guard let self else { return }

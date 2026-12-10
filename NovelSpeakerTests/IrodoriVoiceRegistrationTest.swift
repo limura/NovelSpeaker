@@ -821,6 +821,23 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(RealmGlobalState.GetInstanceWith(realm:db)?.defaultSpeakerID,otherID)
     }
 
+    func testUnnamedUUIDStandardUsesDefaultLabelWithoutChangingStoredSetting() throws {
+        let db = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString, schemaVersion: RealmUtil.currentSchemaVersion))
+        try NovelSpeakerUtility.repairRequiredSettings(realm: db)
+        let standard = try XCTUnwrap(RealmGlobalState.GetInstanceWith(realm: db)?.defaultSpeakerWith(realm: db))
+        let id = standard.name
+        XCTAssertNotNil(UUID(uuidString: id))
+        let voiceID = standard.voiceIdentifier
+        let defaultTitle = NSLocalizedString("CoreDataToRealmTool_DefaultSpeaker", bundle: Bundle(for: NovelDetailViewController.self), comment: "")
+        try db.write { standard.displayName = "  " }
+        XCTAssertEqual(RealmSpeakerSetting.selectionLabels(realm: db)[id], defaultTitle)
+        XCTAssertEqual(standard.displayTitle(standardID: id), defaultTitle)
+        XCTAssertEqual(standard.displayTitle(standardID: nil), id)
+        XCTAssertEqual(standard.name, id)
+        XCTAssertEqual(standard.voiceIdentifier, voiceID)
+        XCTAssertEqual(standard.displayName, "  ")
+    }
+
     func testDefaultConversationSeedKeepsLegacyIDsAndPreservesExistingChanges() throws {
         let db=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
         try db.write {

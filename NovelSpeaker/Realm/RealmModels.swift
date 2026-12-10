@@ -3193,8 +3193,18 @@ final class SpeakerDisplayNameSyncObject: DurablePrivateSyncable {
         }
         if realm.isInWriteTransaction {try update()} else {try realm.write {try update()}}
     }
+    private func usesUnnamedStandardTitle(standardID: String?) -> Bool {
+        name == standardID && displayName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && UUID(uuidString: name) != nil
+    }
+    func displayTitle(standardID: String?) -> String {
+        if usesUnnamedStandardTitle(standardID: standardID) {
+            return NSLocalizedString("CoreDataToRealmTool_DefaultSpeaker", comment: "標準")
+        }
+        return displayTitle
+    }
     func markedDisplayTitle(standardID:String?) -> String {
-        name == standardID ? NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface")+displayTitle : displayTitle
+        if usesUnnamedStandardTitle(standardID: standardID) { return displayTitle(standardID: standardID) }
+        return name == standardID ? NSLocalizedString("IrodoriL10n_Default", value: "Default: ", comment: "Irodori and AI interface")+displayTitle : displayTitle
     }
     static func displayPrecedes(_ lhs: RealmSpeakerSetting, _ rhs: RealmSpeakerSetting) -> Bool {
         let result=lhs.displayTitle.compare(rhs.displayTitle,options:[.numeric,.caseInsensitive,.widthInsensitive],locale:Locale(identifier:"ja_JP"))
