@@ -821,17 +821,53 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(RealmGlobalState.GetInstanceWith(realm:db)?.defaultSpeakerID,otherID)
     }
 
-    func testDisplayNameDefaultConversationSeedUsesUUIDAndPreservesLegacyChanges() throws {
+    func testDefaultConversationSeedKeepsLegacyIDsAndPreservesExistingChanges() throws {
         let db=try Realm(configuration:.init(inMemoryIdentifier:UUID().uuidString,schemaVersion:RealmUtil.currentSchemaVersion))
         try db.write {
             let legacy=RealmSpeakerSetting();legacy.name="会話文";legacy.displayName="利用者が改名した会話";legacy.pitch=0.88;db.add(legacy)
             let reused=NovelSpeakerUtility.conversationSpeakerForDefaultSeed(realm:db,title:"会話文",pitch:1.5)
             XCTAssertEqual(reused.name,"会話文");XCTAssertEqual(reused.displayTitle,"利用者が改名した会話");XCTAssertEqual(reused.pitch,0.88,accuracy:0.001)
             let fresh=NovelSpeakerUtility.conversationSpeakerForDefaultSeed(realm:db,title:"会話文2",pitch:1.2)
-            XCTAssertNotNil(UUID(uuidString:fresh.name));XCTAssertEqual(fresh.displayTitle,"会話文2");db.add(fresh)
+            XCTAssertEqual(fresh.name,"会話文2");XCTAssertEqual(fresh.displayTitle,"会話文2");db.add(fresh)
             XCTAssertEqual(NovelSpeakerUtility.conversationSpeakerForDefaultSeed(realm:db,title:"会話文2",pitch:1.2).name,fresh.name)
         }
         XCTAssertEqual(db.objects(RealmSpeakerSetting.self).count,2)
+    }
+
+    func testPublicBackupRestoresOverSeededConversationSpeakersWithoutDuplicates() throws {
+        for titles in [["会話文", "会話文 2"], ["Conversation 1", "Conversation 2"]] {
+            let configuration = Realm.Configuration(inMemoryIdentifier: UUID().uuidString, schemaVersion: RealmUtil.currentSchemaVersion)
+            let db = try Realm(configuration: configuration)
+            try db.write {
+                db.add(NovelSpeakerUtility.conversationSpeakerForDefaultSeed(realm: db, title: titles[0], pitch: 1.5))
+                db.add(NovelSpeakerUtility.conversationSpeakerForDefaultSeed(realm: db, title: titles[1], pitch: 1.2))
+            }
+            let manual = try RealmSpeakerSetting.create(realm: db, displayName: "利用者が追加した話者")
+            XCTAssertNotNil(UUID(uuidString: manual.name))
+            let speakers: [[String: Any]] = titles.map {
+                ["name": $0, "type": "AVSpeechSynthesizer", "voiceIdentifier": "backup-voice",
+                 "locale": "ja-JP", "pitch": 0.9, "rate": 0.4]
+            }
+            let sections: [[String: Any]] = [
+                ["name": titles[0], "speakerID": titles[0], "startText": "「", "endText": "」"],
+                ["name": titles[1], "speakerID": titles[1], "startText": "『", "endText": "』"]
+            ]
+            for _ in 0..<2 {
+                RealmUtil.withTemporaryRealmForTesting(configuration: configuration) {
+                    NovelSpeakerUtility.RestoreSpeechSectionConfig_V_2_0_0(sectionConfigArray: sections as NSArray, progressUpdate: { _ in })
+                    NovelSpeakerUtility.RestoreSpeakerSettings_V_2_0_0(speakerArray: speakers as NSArray, defaultSpeakerSettingID: "standard", progressUpdate: { _ in })
+                }
+                XCTAssertEqual(db.objects(RealmSpeakerSetting.self).count, 3)
+                for title in titles {
+                    let restored = try XCTUnwrap(db.object(ofType: RealmSpeakerSetting.self, forPrimaryKey: title))
+                    XCTAssertEqual(restored.displayTitle, title)
+                    XCTAssertEqual(restored.pitch, 0.9, accuracy: 0.001)
+                    XCTAssertEqual(restored.rate, 0.4, accuracy: 0.001)
+                    XCTAssertEqual(restored.voiceIdentifier, "backup-voice")
+                    XCTAssertEqual(db.object(ofType: RealmSpeechSectionConfig.self, forPrimaryKey: title)?.speakerID, restored.name)
+                }
+            }
+        }
     }
 
     func testDisplayNameMissingCloudFieldKeepsLocalLabelWithoutNetwork() throws {

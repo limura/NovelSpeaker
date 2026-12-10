@@ -211,11 +211,15 @@ class NovelSpeakerUtility: NSObject {
     }
 
     /// Reuse a legacy preset ID or a current display label without resetting user changes.
-    /// New presets use the same immutable UUID convention as settings added from the UI.
+    /// Seeded conversations retain the localized IDs used by older backups.
+    /// Settings added by the user still use immutable UUIDs.
     static func conversationSpeakerForDefaultSeed(realm:Realm,title:String,pitch:Float) -> RealmSpeakerSetting {
         if let legacy=RealmSpeakerSetting.SearchFromWith(realm:realm,name:title) {return legacy}
         if let existing=realm.objects(RealmSpeakerSetting.self).filter("isDeleted = false").first(where:{$0.displayTitle == title}) {return existing}
-        let value=RealmSpeakerSetting.newSetting(displayName:title);value.pitch=pitch;return value
+        let value=RealmSpeakerSetting.newSetting(displayName:title)
+        value.name=title
+        value.pitch=pitch
+        return value
     }
 
     static func repairRequiredSettingsAtLaunch(realm: Realm, isCloud: Bool) throws -> RequiredSettingsRepairResult {
