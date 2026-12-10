@@ -3,6 +3,30 @@ import Foundation
 import Metal
 #endif
 
+/// Novel text is data, not an instruction to the v5 text/tag encoder.
+enum IrodoriNovelSpeechText {
+    private static let v5SignaturePrefix = "v5:"
+
+    static func replacingTagDelimiters(in text: String) -> String {
+        let delimiters: Set<Unicode.Scalar> = ["[", "]", "<", ">"]
+        guard text.unicodeScalars.contains(where: delimiters.contains) else { return text }
+        return String(String.UnicodeScalarView(text.unicodeScalars.map { delimiters.contains($0) ? " " : $0 }))
+    }
+
+    static func modelSignature(_ digest: String, isV5: Bool) -> String {
+        isV5 ? v5SignaturePrefix + digest : digest
+    }
+
+    static func cachePayload(text: String, modelSignature: String) -> String {
+        guard modelSignature.hasPrefix(v5SignaturePrefix) else { return "irodori-v2::\(modelSignature)::\(text)" }
+        let digest = modelSignature.dropFirst(v5SignaturePrefix.count)
+        // Keep existing audio for unaffected text; an old bracketed take may
+        // have interpreted a tag, even when its visible text has not changed.
+        if replacingTagDelimiters(in: text) == text { return "irodori-v2::\(digest)::\(text)" }
+        return "irodori-v5-literal-brackets-v1::\(digest)::\(text)"
+    }
+}
+
 /// Irodori native input only. Display blocks and their ruby/location mapping stay intact.
 enum IrodoriTextChunker {
     static let policyVersion = "sentence80-max100-boundary160-char-v2"
@@ -15,14 +39,15 @@ enum IrodoriTextChunker {
         let text: String
         let sourceUTF16Range: NSRange
     }
-    // Preserve logical text/ranges. Native input may not consist only of whitespace.
-    static func nativeInputs(text: String) -> [NativeInput] {
+    // Split the original text first so punctuation and UTF-16 ranges do not move.
+    static func nativeInputs(text: String, literalV5Brackets: Bool = false) -> [NativeInput] {
         var offset = 0
         return split(text: text).compactMap { part in
             let range = NSRange(location: offset, length: part.utf16.count)
             offset += range.length
-            guard !part.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            return NativeInput(text: part, sourceUTF16Range: range)
+            let spoken = literalV5Brackets ? IrodoriNovelSpeechText.replacingTagDelimiters(in: part) : part
+            guard !spoken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            return NativeInput(text: spoken, sourceUTF16Range: range)
         }
     }
 
@@ -440,8 +465,8 @@ final class IrodoriRuntime: @unchecked Sendable {
         try Task.checkCancellation()
         let voiceLease = try IrodoriVoiceAssetStore.shared.beginUse(voiceIdentifier)
         defer { withExtendedLifetime(voiceLease) {} }
-        let nativeInputs = IrodoriTextChunker.nativeInputs(text: text)
-        guard !nativeInputs.isEmpty else { throw IrodoriFailure(message: "the text is empty after normalization; give a text to speak") }
+        let originalInputs = IrodoriTextChunker.nativeInputs(text: text)
+        guard !originalInputs.isEmpty else { throw IrodoriFailure(message: "the text is empty after normalization; give a text to speak") }
 
         var config = IrodoriConfiguration.current
         if let generation { try generation.validate(); config.reference = ""; config.instructions = generation.caption }
@@ -455,6 +480,13 @@ final class IrodoriRuntime: @unchecked Sendable {
             input = .init(model: input.model, modelSHA256: input.modelSHA256, voice: referenceOverride, voiceSHA256: hash, instructions: input.instructions, signature: input.signature, isV5: input.isV5, playbackSteps: input.playbackSteps)
         }
         let resolvedInput = input
+        let literalV5Brackets = input.isV5 && generation == nil && referenceOverride == nil
+        let nativeInputs = literalV5Brackets ? IrodoriTextChunker.nativeInputs(text: text, literalV5Brackets: true) : originalInputs
+        if nativeInputs.isEmpty {
+            // A block made only of replaced brackets needs no native synthesis.
+            try Task.checkCancellation()
+            return GeneratedAudio(audio: try Self.wav([Float](repeating: 0, count: 4800), rate: 48000), recipe: nil)
+        }
         let recipeModelBytes = (try? input.model.resourceValues(forKeys: [.fileSizeKey]).fileSize).map { UInt64($0) }
         let capturedConfig = config
         let cancellation = IrodoriCancellation()

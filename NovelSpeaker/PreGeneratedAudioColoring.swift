@@ -1,5 +1,4 @@
 import UIKit
-import CryptoKit
 import RealmSwift
 
 struct ReaderAudioColorSegment {
@@ -57,7 +56,7 @@ struct ReaderAudioColorSegment {
                 if let signature {
                     if value.identity == signature { return value }
                     value.identity = signature
-                    value.key = SHA256.hash(data: Data("irodori-v2::\(signature)::\(value.speech)".utf8)).map { String(format: "%02x", $0) }.joined()
+                    value.key = VoicevoxDiskCacheStore.key(text: value.speech, preparedIrodoriSignature: signature)
                 } else { value.key = nil; value.identity = nil }
             } else {
                 value.key = VoicevoxDiskCacheStore.key(text: value.speech, styleId: VoicevoxCore.styleId(fromVoiceIdentifier: value.voice))

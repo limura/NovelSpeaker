@@ -731,6 +731,31 @@ extension IrodoriSentenceChunkerTest {
         XCTAssertEqual(classified.map(\.displayText).joined(), reportedBlankPrefixText)
         XCTAssertEqual(IrodoriTextChunker.policyVersion, "sentence80-max100-boundary160-char-v2")
     }
+    func testV5NovelBracketsKeepContentAndOffsetsWhilePreviewKeepsTags() throws {
+        let text = "😀これは[注記]です。1<2>3 </emphasis> [stern, commanding]"
+        let expected = "😀これは 注記 です。1 2 3  /emphasis   stern, commanding "
+        let novel = IrodoriTextChunker.nativeInputs(text: text, literalV5Brackets: true)
+        let preview = IrodoriTextChunker.nativeInputs(text: text)
+        XCTAssertEqual(novel.map(\.text), [expected])
+        XCTAssertEqual(preview.map(\.text), [text])
+        XCTAssertEqual(novel.map(\.sourceUTF16Range), preview.map(\.sourceUTF16Range))
+        XCTAssertEqual(expected.utf16.count, text.utf16.count)
+        XCTAssertTrue(IrodoriTextChunker.nativeInputs(text: "[] <>", literalV5Brackets: true).isEmpty)
+        let long = String(repeating: text + "。", count: 6)
+        XCTAssertEqual(IrodoriTextChunker.nativeInputs(text: long, literalV5Brackets: true).map(\.sourceUTF16Range),
+                       IrodoriTextChunker.nativeInputs(text: long).map(\.sourceUTF16Range))
+    }
+    func testV5NovelBracketCacheOnlyInvalidatesAffectedTakes() throws {
+        let digest = String(repeating: "a", count: 64)
+        let signature = IrodoriNovelSpeechText.modelSignature(digest, isV5: true)
+        let unaffected = "普通の短文です。"
+        let affected = "1<2>3 [注記]"
+        XCTAssertEqual(VoicevoxDiskCacheStore.key(text: unaffected, preparedIrodoriSignature: signature),
+                       VoicevoxDiskCacheStore.key(text: unaffected, preparedIrodoriSignature: digest))
+        XCTAssertNotEqual(VoicevoxDiskCacheStore.key(text: affected, preparedIrodoriSignature: signature),
+                          VoicevoxDiskCacheStore.key(text: affected, preparedIrodoriSignature: digest))
+        XCTAssertEqual(IrodoriNovelSpeechText.modelSignature(digest, isV5: false), digest)
+    }
     func testAllWhitespaceNativeInputNeverLoadsModelOrCallsNative() async throws {
         let runtime = IrodoriRuntime.shared
         let before = await runtime.modelSnapshot()

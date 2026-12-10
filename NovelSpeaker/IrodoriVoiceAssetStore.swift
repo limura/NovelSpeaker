@@ -449,7 +449,7 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         let layout = model.metadata.integers["speech.layout"]
         let playbackSteps = IrodoriConfiguration.playbackSteps(modelLayout: layout, v5Steps: configuration.v5Steps)
         let fields = [Self.runtimeVersion, model.hash, voiceHash, configuration.instructions, "steps=\(playbackSteps)", "seed=1", "wav24k16-v1", IrodoriTextChunker.policyVersion, IrodoriSentencePause.policyVersion]
-        let signature = Self.digest(try JSONEncoder().encode(fields))
+        let signature = IrodoriNovelSpeechText.modelSignature(Self.digest(try JSONEncoder().encode(fields)), isV5: layout == 4)
         return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature, isV5: layout == 4, playbackSteps: playbackSteps)
     }
     func signatureIfPrepared(voiceIdentifier: String? = nil, configuration: IrodoriConfiguration = .current) -> String? {

@@ -144,7 +144,7 @@ final class VoicevoxDiskCacheStore {
 
     // Identical identity format; callers inspecting readiness must not prepare/hash model files.
     static func key(text: String, preparedIrodoriSignature: String) -> String {
-        sha256Hex("irodori-v2::\(preparedIrodoriSignature)::\(text)")
+        sha256Hex(IrodoriNovelSpeechText.cachePayload(text: text, modelSignature: preparedIrodoriSignature))
     }
 
     private static func sha256Hex(_ string: String) -> String {
