@@ -430,6 +430,8 @@
 		EDCE1E5BF83AE2A0DC0DF058 /* WatchMessage.swift in Sources */ = {isa = PBXBuildFile; fileRef = 320ED5957BE18A57C229BABE /* WatchMessage.swift */; };
 		EFF55EB7A13C30102D5FDCFE /* NovelSpeakerWatchApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5EB3010D5FCE0D2459A82D57 /* NovelSpeakerWatchApp.swift */; };
 		F1032AA792D5883803B42783 /* VoicevoxDiskCacheStoreTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = 381E549D1602390C4166E75B /* VoicevoxDiskCacheStoreTest.swift */; };
+		F1C86013A8D443178EFD21A1 /* irodori-cpu.txt in Resources */ = {isa = PBXBuildFile; fileRef = F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */; };
+		F1C86013A8D443178EFD21A2 /* Unicode-15.0.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */; };
 		F2962DA75A15734337DB514D /* VoicevoxVoiceModelStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20EDDB5209971DFBEF95BC4C /* VoicevoxVoiceModelStore.swift */; };
 		F2ABA0AEBAD33823BA57F27B /* IrodoriRuntime.swift in Sources */ = {isa = PBXBuildFile; fileRef = C15F4D008A1B5BA2DAE72881 /* IrodoriRuntime.swift */; };
 		F2D74BC003FA35180FE2CABB /* VoicevoxCreditViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 17ECE909428F0CE7C64D9B69 /* VoicevoxCreditViewController.swift */; };
@@ -441,8 +443,6 @@
 		FB9ABC5E6FA631E314E5785D /* VoicevoxTestVoiceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A24C54D8CC9AC56EBA360F3 /* VoicevoxTestVoiceModel.swift */; };
 		FC5D9F103C975C9375485032 /* VoicevoxPrefetchThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7096A312D405A0326E6C436 /* VoicevoxPrefetchThrottle.swift */; };
 		FE4A532FE638418FBCA44D21 /* VoicevoxSynthesisScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50333FAF9C4D45B19DD5D119 /* VoicevoxSynthesisScheduler.swift */; };
-		F1C86013A8D443178EFD21A1 /* irodori-cpu.txt in Resources */ = {isa = PBXBuildFile; fileRef = F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */; };
-		F1C86013A8D443178EFD21A2 /* Unicode-15.0.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -997,6 +997,8 @@
 		EDE8A0D00EA432B8A0EDD9FB /* ggml.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = ggml.txt; sourceTree = "<group>"; };
 		EED8F3BC23E78F95A64ECBE1 /* GatherStorySpeechSettingsBenchmarkTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = GatherStorySpeechSettingsBenchmarkTest.swift; sourceTree = "<group>"; };
 		F0AC332161B66971D522ECA3 /* en */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.plist.strings; name = en; path = en.lproj/Localizable.strings; sourceTree = "<group>"; };
+		F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = "irodori-cpu.txt"; sourceTree = "<group>"; };
+		F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = "Unicode-15.0.0.txt"; sourceTree = "<group>"; };
 		F2E60D94CC7B43A38EC1C214 /* ManualDialogueViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManualDialogueViewController.swift; sourceTree = "<group>"; };
 		F47B8C933940FFD0DC596E3F /* VoicevoxVoiceModelCatalog.json */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text.json; path = VoicevoxVoiceModelCatalog.json; sourceTree = "<group>"; };
 		F4C8FD3DD06F02430F199EE1 /* RealmSpeakerSettingDefaultValueTest.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = RealmSpeakerSettingDefaultValueTest.swift; sourceTree = "<group>"; };
@@ -1007,8 +1009,6 @@
 		F7A11E1BFA811FF6B06814D1 /* VoicevoxSilenceReporter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxSilenceReporter.swift; sourceTree = "<group>"; };
 		F8A7FEB0C160633879907522 /* WatchTextSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WatchTextSettings.swift; sourceTree = "<group>"; };
 		FA1EE513A4994137A1B9CF57 /* AIConnectionSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConnectionSettingsView.swift; sourceTree = "<group>"; };
-		F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = irodori-cpu.txt; sourceTree = "<group>"; };
-		F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = Unicode-15.0.0.txt; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -2105,18 +2105,6 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
-		F1C86013A8D443178EFD21C1 /* Build bundled Irodori CPU */ = {
-			isa = PBXShellScriptBuildPhase;
-			alwaysOutOfDate = 1;
-			buildActionMask = 2147483647;
-			files = ();
-			inputPaths = ("$(SRCROOT)/native_audio/irodori_cpu/build-app-library.sh");
-			name = "Build bundled Irodori CPU";
-			outputPaths = ("$(DERIVED_FILE_DIR)/irodori-cpu.a");
-			runOnlyForDeploymentPostprocessing = 0;
-			shellPath = /bin/bash;
-			shellScript = "bash \"$SRCROOT/native_audio/irodori_cpu/build-app-library.sh\"";
-		};
 		455CC71F8AB9A5A5AC429D00 /* [CP] Embed Pods Frameworks */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -2225,6 +2213,23 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "# 同梱カタログが古いまま/コアと食い違ったままリリースするのを防ぐ。\n# 通信しないので毎回走らせても遅くならない。\n# Debug では黙らせる(手元のビルドの度に警告が出ると読み飛ばすようになるため)。\nif [ \"${CONFIGURATION}\" != \"Release\" ]; then\n  exit 0\nfi\n/usr/bin/env python3 \"${SRCROOT}/scripts/check_voicevox_catalog.py\" --xcode\n";
+		};
+		F1C86013A8D443178EFD21C1 /* Build bundled Irodori CPU */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/native_audio/irodori_cpu/build-app-library.sh",
+			);
+			name = "Build bundled Irodori CPU";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/irodori-cpu.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"$SRCROOT/native_audio/irodori_cpu/build-app-library.sh\"";
 		};
 /* End PBXShellScriptBuildPhase section */
 
@@ -2764,7 +2769,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
 				CODE_SIGN_ENTITLEMENTS = NovelSpeakerWatch/NovelSpeakerWatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -2798,7 +2803,7 @@
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -2841,7 +2846,7 @@
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
 				COPY_PHASE_STRIP = NO;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				GCC_C_LANGUAGE_STANDARD = gnu11;
@@ -2981,7 +2986,7 @@
 				CODE_SIGN_ENTITLEMENTS = NovelSpeaker/NovelSpeaker.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEFINES_MODULE = YES;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "$(inherited) x86_64";
@@ -3000,14 +3005,26 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 2.15.0;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)/irodori-cpu.a",
+					"-lc++",
+					"-framework",
+					Accelerate,
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)/irodori-cpu.a",
+					"-lc++",
+					"-framework",
+					Accelerate,
+				);
 				OTHER_SWIFT_FLAGS = "$(inherited) \"-D\" \"COCOAPODS\" -Xfrontend -warn-long-expression-type-checking=100 -Xfrontend -warn-long-function-bodies=100";
 				PRODUCT_BUNDLE_IDENTIFIER = com.limuraproducts.novelspeaker;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
 				SUPPORTS_MACCATALYST = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
-				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
-				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
 				SWIFT_OBJC_BRIDGING_HEADER = "NovelSpeaker/NovelSpeaker-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -3026,7 +3043,7 @@
 				CODE_SIGN_ENTITLEMENTS = NovelSpeaker/NovelSpeaker.entitlements;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				"CODE_SIGN_IDENTITY[sdk=iphoneos*]" = "iPhone Developer";
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEFINES_MODULE = YES;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				"EXCLUDED_ARCHS[sdk=iphonesimulator*]" = "$(inherited) x86_64";
@@ -3045,12 +3062,24 @@
 					"@executable_path/Frameworks",
 				);
 				MARKETING_VERSION = 2.15.0;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)/irodori-cpu.a",
+					"-lc++",
+					"-framework",
+					Accelerate,
+				);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = (
+					"$(inherited)",
+					"$(DERIVED_FILE_DIR)/irodori-cpu.a",
+					"-lc++",
+					"-framework",
+					Accelerate,
+				);
 				PRODUCT_BUNDLE_IDENTIFIER = com.limuraproducts.novelspeaker;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
 				SUPPORTS_MACCATALYST = YES;
-				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
-				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
 				SWIFT_OBJC_BRIDGING_HEADER = "NovelSpeaker/NovelSpeaker-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -3193,7 +3222,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
 				CODE_SIGN_ENTITLEMENTS = NovelSpeakerWatchWidget/NovelSpeakerWatchWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				ENABLE_PREVIEWS = YES;
@@ -3226,7 +3255,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = NovelSpeakerWidget/NovelSpeakerWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEBUG_INFORMATION_FORMAT = dwarf;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				ENABLE_PREVIEWS = YES;
@@ -3257,7 +3286,7 @@
 			buildSettings = {
 				CODE_SIGN_ENTITLEMENTS = NovelSpeakerWidget/NovelSpeakerWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				ENABLE_NS_ASSERTIONS = NO;
@@ -3291,7 +3320,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
 				CODE_SIGN_ENTITLEMENTS = NovelSpeakerWatch/NovelSpeakerWatch.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				ENABLE_PREVIEWS = YES;
 				GENERATE_INFOPLIST_FILE = NO;
@@ -3317,7 +3346,7 @@
 				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = "";
 				CODE_SIGN_ENTITLEMENTS = NovelSpeakerWatchWidget/NovelSpeakerWatchWidget.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 2.15.7;
+				CURRENT_PROJECT_VERSION = 2.15.8;
 				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
 				DEVELOPMENT_TEAM = 4KZE8276ZF;
 				ENABLE_NS_ASSERTIONS = NO;
