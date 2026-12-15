@@ -71,7 +71,6 @@ struct AICompatibleHTTPKeyOption: View {
     }
 }
 
-@available(iOS 16, *)
 @MainActor struct AIConnectionSettingsView: View {
     @StateObject private var store:AIConnectionStore
     @StateObject private var connection:AIChatGPTConnection
@@ -98,7 +97,17 @@ struct AICompatibleHTTPKeyOption: View {
     }
     private var hasDeletableConnections:Bool {store.records.contains(where:canDelete)}
     private func canDelete(_ row:AIConnectionRecord)->Bool {
-        row.provider == .privateCloudCompute || row.provider == .openAICompatible
+        row.provider == .privateCloudCompute || row.provider == .openAICompatible || row.isUnregisteredChatGPT
+    }
+    private func isConnectionBusy(_ row: AIConnectionRecord) -> Bool {
+        connection.busyID == row.id || compatible.busyID == row.id
+    }
+    private func deleteActionID(_ row: AIConnectionRecord) -> String {
+        switch row.provider {
+        case .chatGPT: return "AIChatGPTDelete"
+        case .openAICompatible: return "AICompatibleDelete"
+        case .privateCloudCompute: return "AIPCCDelete"
+        }
     }
     private func connectionLabel(_ row:AIConnectionRecord)->some View {
         VStack(alignment:.leading) {
@@ -106,9 +115,24 @@ struct AICompatibleHTTPKeyOption: View {
             Text(row.provider == .privateCloudCompute ? NSLocalizedString("IrodoriL10n_Configured_availability_not_checked", value: "Configured (availability not checked)", comment: "Irodori and AI interface") : AIConnectionDetailView.status(row.status)).font(.caption).foregroundStyle(.secondary)
         }
     }
+    private var showsEditButton: Bool { hasDeletableConnections || editingConnections }
+    private var usesInlineEditButton: Bool {
+        if #available(iOS 16, *), !aiForceLegacyPresentation { return false }
+        return true
+    }
+    private var editButton: some View {
+        Button(editingConnections ? "IrodoriVoice_DoneEditing" : "IrodoriVoice_EditList") {
+            withAnimation { editingConnections.toggle() }
+        }.accessibilityIdentifier("AIConnectionEditList")
+    }
     var body:some View {
+        connectionLayout(connectionList)
+    }
+
+    private var connectionList: some View {
         List {
             Section("AIConnection_RegisteredSection") {
+                if usesInlineEditButton && showsEditButton { editButton }
                 if store.records.isEmpty {Text("AIConnection_NoRegistered").foregroundStyle(.secondary)}
                 ForEach(store.records) { row in
                     if editingConnections {
@@ -118,7 +142,7 @@ struct AICompatibleHTTPKeyOption: View {
                                     Image(systemName:"minus.circle.fill").foregroundStyle(.red)
                                         .frame(minWidth:44,minHeight:44)
                                 }.buttonStyle(.borderless)
-                                    .disabled(compatible.busyID == row.id)
+                                    .disabled(isConnectionBusy(row))
                                     .accessibilityLabel(Text(String(format:NSLocalizedString("AIConnection_DeleteRow",value:"Delete %@",comment:""),row.name)))
                                     .accessibilityIdentifier("AIConnectionEditDelete")
                             }
@@ -132,8 +156,8 @@ struct AICompatibleHTTPKeyOption: View {
                         .swipeActions(allowsFullSwipe:false) {
                             if canDelete(row) {
                                 Button(role:.destructive){deletingConnection=row}label:{Label("IrodoriL10n_Delete",systemImage:"trash")}
-                                    .disabled(compatible.busyID == row.id)
-                                    .accessibilityIdentifier(row.provider == .privateCloudCompute ? "AIPCCDelete" : "AICompatibleDelete")
+                                    .disabled(isConnectionBusy(row))
+                                    .accessibilityIdentifier(deleteActionID(row))
                             }
                         }
                     }
@@ -158,34 +182,51 @@ struct AICompatibleHTTPKeyOption: View {
                 TabSafeNavigationLink(NSLocalizedString("AIResponse_AllLogs",value:"All diagnostic logs on this device",comment:"")) {AIResponseLogView(connectionID:nil)}.accessibilityIdentifier("AIResponseAllLogs")
             }
         }.navigationTitle(NSLocalizedString("IrodoriL10n_AI_connections", value: "AI connections", comment: "Irodori and AI interface"))
-        .toolbar {
-            if hasDeletableConnections || editingConnections {
-                ToolbarItem(placement:.primaryAction) {
-                    Button(editingConnections ? "IrodoriVoice_DoneEditing" : "IrodoriVoice_EditList") {
-                        withAnimation {editingConnections.toggle()}
-                    }.accessibilityIdentifier("AIConnectionEditList")
-                }
-            }
-        }
         .onChange(of:hasDeletableConnections) { if !$0 {editingConnections=false} }
         .sheet(isPresented:$addCompatible){AICompatibleSetupView(store:store)}
         .alert(deletionTitle,isPresented:Binding(get:{deletingConnection != nil},set:{if !$0{deletingConnection=nil}}),presenting:deletingConnection) { row in
             Button("IrodoriL10n_Cancel",role:.cancel){deletingConnection=nil}
             Button("IrodoriL10n_Delete",role:.destructive){
                 do {
-                    if row.provider == .privateCloudCompute {try store.removePrivateCloudCompute(row.id)}
-                    else {try store.removeCompatible(row.id)}
+                    guard !isConnectionBusy(row) else {
+                        deletingConnection = nil
+                        return
+                    }
+                    switch row.provider {
+                    case .chatGPT: try store.removeUnregisteredChatGPT(row.id)
+                    case .openAICompatible: try store.removeCompatible(row.id)
+                    case .privateCloudCompute: try store.removePrivateCloudCompute(row.id)
+                    }
                 } catch {self.error=AIChatGPTConnection.errorMessage(error)}
                 deletingConnection=nil
             }
         }message:{row in
             if row.provider == .privateCloudCompute {
                 Text("IrodoriL10n_Delete_connection_settings_from_this_device_Apple_Developer_entitlem")
+            } else if row.provider == .chatGPT {
+                Text("AIConnection_DeleteUnregisteredChatGPTMessage")
             } else {Text("AICompatible_DeleteConnectionMessage")}
         }
         .operationErrorAlert($error, title: "IrodoriL10n_Could_not_change_connection_settings")
         .onAppear { showStoredFailure() }
         .onChange(of: store.saveNotices) { _ in showStoredFailure() }
+    }
+
+    // Keep the ToolbarContent type out of the iOS 15 screen's Body metadata.
+    private func connectionLayout<Content: View>(_ content: Content) -> AnyView {
+        if #available(iOS 16, *), !aiForceLegacyPresentation {
+            return modernConnectionLayout(content)
+        }
+        return AnyView(content)
+    }
+
+    @available(iOS 16, *)
+    private func modernConnectionLayout<Content: View>(_ content: Content) -> AnyView {
+        AnyView(content.toolbar {
+            if showsEditButton {
+                ToolbarItem(placement: .primaryAction) { editButton }
+            }
+        })
     }
 
     private func showStoredFailure() {
@@ -197,7 +238,6 @@ struct AICompatibleHTTPKeyOption: View {
         }
     }
 }
-@available(iOS 16, *)
 @MainActor struct AIConnectionDetailView: View {
     @ObservedObject var store:AIConnectionStore
     @ObservedObject var connection:AIChatGPTConnection
@@ -298,6 +338,43 @@ struct AICompatibleHTTPKeyOption: View {
         }
     }
     var body:some View {
+        detailLayout(detailForm)
+    }
+
+    private var keyboardDoneButton: some View {
+        Button("IrodoriVoice_DismissKeyboard") { focusedInput = nil }
+            .accessibilityIdentifier("AIConnectionKeyboardDone")
+    }
+
+    private func detailLayout<Content: View>(_ content: Content) -> AnyView {
+        if #available(iOS 16, *), !aiForceLegacyPresentation {
+            return modernDetailLayout(content)
+        }
+        return AnyView(content.safeAreaInset(edge: .bottom, spacing: 0) {
+            if focusedInput != nil {
+                HStack {
+                    Spacer()
+                    keyboardDoneButton
+                }
+                .padding(8)
+                .background(Color(uiColor: .systemBackground))
+            }
+        })
+    }
+
+    @available(iOS 16, *)
+    private func modernDetailLayout<Content: View>(_ content: Content) -> AnyView {
+        AnyView(content.toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if focusedInput != nil {
+                    Spacer()
+                    keyboardDoneButton
+                }
+            }
+        })
+    }
+
+    private var detailForm: some View {
         Form {
             if let row {
                 Section(NSLocalizedString("IrodoriL10n_Connection_name", value: "Connection name", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Connection_name", value: "Connection name", comment: "Irodori and AI interface"),text:$editedName).focused($focusedInput, equals: .name).textFieldStyle(.roundedBorder).disabled(busy).accessibilityIdentifier("AIConnectionEditName")}
@@ -322,7 +399,7 @@ struct AICompatibleHTTPKeyOption: View {
                     }
                 } else {
                     Section("AICompatible_APIConnection") {
-                        LabeledContent("URL"){TextField(NSLocalizedString("IrodoriL10n_HTTPS_or_local_URL", value: "HTTPS or local URL", comment: "Irodori and AI interface"),text:$urlDraft).focused($focusedInput, equals: .url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).multilineTextAlignment(.trailing).accessibilityIdentifier("AICompatibleURL")}
+                        AICompatibleLabeledContent("URL"){TextField(NSLocalizedString("IrodoriL10n_HTTPS_or_local_URL", value: "HTTPS or local URL", comment: "Irodori and AI interface"),text:$urlDraft).focused($focusedInput, equals: .url).textInputAutocapitalization(.never).autocorrectionDisabled().keyboardType(.URL).multilineTextAlignment(.trailing).accessibilityIdentifier("AICompatibleURL")}
                         SecureField(NSLocalizedString("IrodoriL10n_API_key_optional_only_to_change_it", value: "API key (optional, only to change it)", comment: "Irodori and AI interface"),text:$keyDraft).focused($focusedInput, equals: .key).textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("AICompatibleKey")
                         Toggle(NSLocalizedString("IrodoriL10n_Delete_saved_API_key", value: "Delete saved API key", comment: "Irodori and AI interface"),isOn:$clearKey)
                         Picker(NSLocalizedString("IrodoriL10n_Server_type", value: "Server type", comment: "Irodori and AI interface"),selection:$backend){ForEach(AICompatibleBackend.allCases,id:\.self){Text($0.label).tag($0)}}.pickerStyle(.menu).accessibilityIdentifier("AICompatibleBackend")
@@ -348,13 +425,13 @@ struct AICompatibleHTTPKeyOption: View {
                     }
                 }
                 Section(NSLocalizedString("IrodoriL10n_Context_b6fbd0", value: "Context", comment: "Irodori and AI interface")) {
-                    LabeledContent(NSLocalizedString("IrodoriL10n_Fallback_context_limit_optional", value: "Fallback context limit (optional)", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Not_specified", value: "Not specified", comment: "Irodori and AI interface"),text:$contextDraft).focused($focusedInput, equals: .context).textFieldStyle(.roundedBorder).keyboardType(.numberPad).multilineTextAlignment(.trailing).accessibilityIdentifier(row.provider == .chatGPT ? "AIChatGPTContextFallback" : "AICompatibleContextFallback")}.disabled(busy)
+                    AICompatibleLabeledContent(NSLocalizedString("IrodoriL10n_Fallback_context_limit_optional", value: "Fallback context limit (optional)", comment: "Irodori and AI interface")) {TextField(NSLocalizedString("IrodoriL10n_Not_specified", value: "Not specified", comment: "Irodori and AI interface"),text:$contextDraft).focused($focusedInput, equals: .context).textFieldStyle(.roundedBorder).keyboardType(.numberPad).multilineTextAlignment(.trailing).accessibilityIdentifier(row.provider == .chatGPT ? "AIChatGPTContextFallback" : "AICompatibleContextFallback")}.disabled(busy)
                     Text(String(format: NSLocalizedString("IrodoriL10n_Effective_context_tokens_nSource_nServer_type", value: "Effective context: %@ tokens\nSource: %@\nServer type: %@", comment: "Irodori and AI interface"), String(describing: row.effectiveCapacity().context), String(describing: row.effectiveCapacity().source), String(describing: row.provider == .privateCloudCompute ? "Apple PCC" : (row.provider == .chatGPT ? "ChatGPT" : row.compatibleBackend.label))))
                         .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true).accessibilityIdentifier("AIConnectionEffectiveContext")
                         .onTapGesture { focusedInput = nil }
                 }
                 Section {
-                    LabeledContent(NSLocalizedString("IrodoriL10n_Wait_time_minutes", value: "Wait time (minutes)", comment: "Irodori and AI interface")){TextField(NSLocalizedString("IrodoriL10n_min", value: "min", comment: "Irodori and AI interface"),text:$editedTimeout).focused($focusedInput, equals: .timeout).textFieldStyle(.roundedBorder).keyboardType(.decimalPad).multilineTextAlignment(.trailing).accessibilityIdentifier("AIInferenceTimeoutMinutes")}.disabled(busy)
+                    AICompatibleLabeledContent(NSLocalizedString("IrodoriL10n_Wait_time_minutes", value: "Wait time (minutes)", comment: "Irodori and AI interface")){TextField(NSLocalizedString("IrodoriL10n_min", value: "min", comment: "Irodori and AI interface"),text:$editedTimeout).focused($focusedInput, equals: .timeout).textFieldStyle(.roundedBorder).keyboardType(.decimalPad).multilineTextAlignment(.trailing).accessibilityIdentifier("AIInferenceTimeoutMinutes")}.disabled(busy)
                 } header: {
                     Text("IrodoriL10n_Inference_timeout")
                         .accessibilityIdentifier("AIInferenceTimeoutHeader")
@@ -363,18 +440,9 @@ struct AICompatibleHTTPKeyOption: View {
                 diagnosticLogs
 
             }
-        }.scrollDismissesKeyboard(.interactively).navigationTitle(String(format: NSLocalizedString("AIConnection_DetailTitle", value: "AI connections (%@)", comment: "Irodori and AI interface"), row?.name ?? "")).navigationBarTitleDisplayMode(.inline)
+        }.aiDismissKeyboardOnScroll().navigationTitle(String(format: NSLocalizedString("AIConnection_DetailTitle", value: "AI connections (%@)", comment: "Irodori and AI interface"), row?.name ?? "")).navigationBarTitleDisplayMode(.inline)
             .onSubmit { focusedInput = nil }
             .onChange(of: backend) { _ in focusedInput = nil }
-            .toolbar {
-                ToolbarItemGroup(placement: .keyboard) {
-                    if focusedInput != nil {
-                        Spacer()
-                        Button("IrodoriVoice_DismissKeyboard") { focusedInput = nil }
-                            .accessibilityIdentifier("AIConnectionKeyboardDone")
-                    }
-                }
-            }
             .operationErrorAlert($error, title: "IrodoriL10n_Could_not_change_connection_settings")
             .operationErrorAlert($signOutNotice, title: "IrodoriL10n_Sign_out")
             .onAppear{recordResponses=AIResponseRecordingPreferences.shared.isEnabled(connectionID:id.uuidString);recordSuccesses=AIResponseRecordingPreferences.shared.includesSuccess(connectionID:id.uuidString);recordSuccessfulRequests=AIResponseRecordingPreferences.shared.includesSuccessfulRequest(connectionID:id.uuidString);if !loaded{editedName=row?.name ?? "";lastObservedName=editedName;editedTimeout=String(row?.inferenceTimeoutMinutes ?? 3);contextDraft=row?.contextLimit.map(String.init) ?? "";urlDraft=row?.baseURL ?? "";httpKeyConsentURL=row?.localHTTPKeyConsentURL;backend=row?.compatibleBackend ?? .automatic;loaded=true}}
@@ -402,7 +470,6 @@ struct AICompatibleHTTPKeyOption: View {
 
 #if DEBUG && targetEnvironment(simulator)
 // Isolated UI fixture: only synthetic in-memory credentials, no production Keychain or network.
-@available(iOS 16, *)
 @MainActor enum AIConnectionUIFixture {
     final class HTTP:AIConnectionHTTP {
         func send(_ request:URLRequest)async throws->(Data,Int) {

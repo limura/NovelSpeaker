@@ -4731,3 +4731,5 @@ Version 2.6.3
 "IrodoriV5StandardModelPurpose" = "品質重視。自然な読み上げを優先。「説明から声を作る」にも対応。";
 "IrodoriV5MFModelPurpose" = "速度重視。通常版より速く音声を生成します。";
 "IrodoriV5SharedPronunciationNote" = "どちらのモデルでも、文末などの読み方が不自然になることがあります。";
+
+"AIConnection_DeleteUnregisteredChatGPTMessage" = "この端末から未登録の接続設定を削除します。ChatGPT 側の設定は変わりません。";

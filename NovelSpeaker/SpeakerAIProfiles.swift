@@ -207,12 +207,10 @@ final class VoicevoxBatchSpeakerViewController:UITableViewController {
 
 
 import SwiftUI
-@available(iOS 16, *)
 struct AIVoiceCandidateScreen:UIViewControllerRepresentable {
     func makeUIViewController(context:Context)->AIVoiceCandidateViewController{AIVoiceCandidateViewController(style:.insetGrouped)}
     func updateUIViewController(_ uiViewController:AIVoiceCandidateViewController,context:Context){}
 }
-@available(iOS 16, *)
 struct AIPersonVoicePicker:UIViewControllerRepresentable {
     let name:String,selectedID:String?
     let onChoose:(String?)->Void,onCancel:()->Void

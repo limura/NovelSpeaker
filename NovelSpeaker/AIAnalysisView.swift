@@ -1,6 +1,55 @@
 import RealmSwift
 import SwiftUI
 
+var aiForceLegacyPresentation: Bool {
+    #if DEBUG && targetEnvironment(simulator)
+    ProcessInfo.processInfo.arguments.contains("-AIUseLegacyPresentation")
+    #else
+    false
+    #endif
+}
+
+// Keep the current UI on iOS 16 and later. The AI transport is independent
+// of these controls, so older iPhones only need equivalent presentation.
+private struct AICompatibleNavigation<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+    var body: some View {
+        if #available(iOS 16, *), !aiForceLegacyPresentation {
+            NavigationStack(root: content)
+        } else {
+            NavigationView(content: content).navigationViewStyle(.stack)
+        }
+    }
+}
+
+struct AICompatibleLabeledContent<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+    var body: some View {
+        if #available(iOS 16, *), !aiForceLegacyPresentation {
+            LabeledContent(title, content: content)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                content().frame(maxWidth: .infinity)
+            }
+        }
+    }
+}
+
+extension View {
+    @ViewBuilder func aiDismissKeyboardOnScroll() -> some View {
+        if #available(iOS 16, *), !aiForceLegacyPresentation { scrollDismissesKeyboard(.interactively) } else { self }
+    }
+    @ViewBuilder func aiShowSheetDragIndicator() -> some View {
+        if #available(iOS 16, *), !aiForceLegacyPresentation { presentationDragIndicator(.visible) } else { self }
+    }
+}
+
 // Main-thread ownership shared by playback, manual generation, and foreground AI work.
 @MainActor final class AppIdleTimerCoordinator {
     static let shared=AppIdleTimerCoordinator(read:{UIApplication.shared.isIdleTimerDisabled},write:{UIApplication.shared.isIdleTimerDisabled=$0})
@@ -19,7 +68,6 @@ import SwiftUI
     }
 }
 
-@available(iOS 16, *)
 @MainActor struct AICompatibleSetupView:View {
     @ObservedObject var store:AIConnectionStore
     var editingID:UUID? = nil
@@ -39,7 +87,12 @@ import SwiftUI
         _connectionName=State(initialValue:store.suggestedCompatibleName)
     }
     var body:some View {
-        NavigationStack {
+        AICompatibleNavigation {
+            setupLayout(form)
+        }
+    }
+
+    private var form: some View {
             Form {
                 if editingID == nil {
                     Section("IrodoriL10n_Connection_name") {
@@ -64,29 +117,75 @@ import SwiftUI
                     Text(NSLocalizedString("IrodoriL10n_The_loaded_capacity_reported_by_the_server_takes_priority_Otherwise", value: "The loaded capacity reported by the server takes priority. Otherwise this fallback is used, or 8,192 if empty. This does not change the server's load settings.", comment: "Irodori and AI interface")).font(.footnote)
                         .onTapGesture { focusedInput = nil }
                 }
-            }.scrollDismissesKeyboard(.interactively).navigationTitle(editingID == nil ? NSLocalizedString("IrodoriL10n_Add_connection", value: "Add connection", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Edit_connection", value: "Edit connection", comment: "Irodori and AI interface"))
+            }.aiDismissKeyboardOnScroll().navigationTitle(editingID == nil ? NSLocalizedString("IrodoriL10n_Add_connection", value: "Add connection", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Edit_connection", value: "Edit connection", comment: "Irodori and AI interface"))
                 .onSubmit { focusedInput = nil }
                 .onChange(of: backend) { _ in focusedInput = nil }
-                .toolbar {
-                    ToolbarItemGroup(placement: .keyboard) {
-                        if focusedInput != nil {
-                            Spacer()
-                            Button("IrodoriVoice_DismissKeyboard") { focusedInput = nil }
-                                .accessibilityIdentifier("AIConnectionKeyboardDone")
-                        }
-                    }
-                    ToolbarItem(placement:.cancellationAction){Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")){dismiss()}}
-                    ToolbarItem(placement:.confirmationAction){Button(editingID == nil ? NSLocalizedString("IrodoriL10n_Add", value: "Add", comment: "Irodori and AI interface") : NSLocalizedString("IrodoriL10n_Save", value: "Save", comment: "Irodori and AI interface")){
-                        do{let raw=context.trimmingCharacters(in:.whitespacesAndNewlines);let size=raw.isEmpty ? nil : Int(raw);guard raw.isEmpty || size != nil else{throw AIAnalysisError.contextLimit};if let editingID{try store.updateCompatible(editingID,baseURL:url,key:clearKey ? "" : (key.isEmpty ? nil : key),context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))}else{_ = try store.addCompatible(name:connectionName,baseURL:url,key:key,context:size,backend:backend,allowLocalHTTPKey:httpKeyConsentURL != nil && httpKeyConsentURL==AICompatibleEndpoint.localHTTPKeyConsentTarget(url))};key="";dismiss()}
-                        catch{self.error=AIChatGPTConnection.errorMessage(error)}
-                    }.accessibilityIdentifier("AICompatibleSave")}
-                }.onAppear{if let editingID,let row=try? store.record(editingID){url=row.baseURL ?? "";httpKeyConsentURL=row.localHTTPKeyConsentURL;context=row.contextLimit.map(String.init) ?? "";backend=row.compatibleBackend}}
+                .onAppear{if let editingID,let row=try? store.record(editingID){url=row.baseURL ?? "";httpKeyConsentURL=row.localHTTPKeyConsentURL;context=row.contextLimit.map(String.init) ?? "";backend=row.compatibleBackend}}
                 .onChange(of:AICompatibleEndpoint.localHTTPKeyConsentTarget(url)){target in
                     if httpKeyConsentURL != target {httpKeyConsentURL=nil}
                 }
                 .operationErrorAlert($error)
                 .onDisappear{key=""}
+    }
+
+    private func setupLayout<Content: View>(_ content: Content) -> AnyView {
+        if #available(iOS 16, *), !aiForceLegacyPresentation {
+            return modernSetupLayout(content)
         }
+        return AnyView(content.safeAreaInset(edge: .bottom, spacing: 0) {
+            HStack {
+                cancelButton
+                Spacer()
+                if focusedInput != nil { keyboardDoneButton }
+                saveButton
+            }
+            .padding()
+            .background(Color(uiColor: .systemBackground))
+        })
+    }
+
+    @available(iOS 16, *)
+    private func modernSetupLayout<Content: View>(_ content: Content) -> AnyView {
+        AnyView(content.toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                if focusedInput != nil {
+                    Spacer()
+                    keyboardDoneButton
+                }
+            }
+            ToolbarItem(placement: .cancellationAction) { cancelButton }
+            ToolbarItem(placement: .confirmationAction) { saveButton }
+        })
+    }
+
+    private var keyboardDoneButton: some View {
+        Button("IrodoriVoice_DismissKeyboard") { focusedInput = nil }
+            .accessibilityIdentifier("AIConnectionKeyboardDone")
+    }
+
+    private var cancelButton: some View {
+        Button("IrodoriL10n_Cancel") { dismiss() }
+    }
+
+    private var saveButton: some View {
+        Button(editingID == nil ? "IrodoriL10n_Add" : "IrodoriL10n_Save") {
+            focusedInput = nil
+            do {
+                let raw = context.trimmingCharacters(in: .whitespacesAndNewlines)
+                let size = raw.isEmpty ? nil : Int(raw)
+                guard raw.isEmpty || size != nil else { throw AIAnalysisError.contextLimit }
+                let allowLocalHTTPKey = httpKeyConsentURL != nil && httpKeyConsentURL == AICompatibleEndpoint.localHTTPKeyConsentTarget(url)
+                if let editingID {
+                    try store.updateCompatible(editingID, baseURL: url, key: clearKey ? "" : (key.isEmpty ? nil : key),
+                                               context: size, backend: backend, allowLocalHTTPKey: allowLocalHTTPKey)
+                } else {
+                    _ = try store.addCompatible(name: connectionName, baseURL: url, key: key,
+                                                context: size, backend: backend, allowLocalHTTPKey: allowLocalHTTPKey)
+                }
+                key = ""
+                dismiss()
+            } catch { self.error = AIChatGPTConnection.errorMessage(error) }
+        }.accessibilityIdentifier("AICompatibleSave")
     }
 }
 enum AIAnalysisFailurePresentation {case modal,inline}
@@ -202,7 +301,6 @@ struct AIBatchProgressHistory {
         }
     }
 }
-@available(iOS 16, *)
 @MainActor struct AIAnalysisView:View {
     let novelID:String,initialChapter:Int,mode:AIAnalysisMode
     let load:(Int)throws->AIAnalysisSnapshot
@@ -294,7 +392,7 @@ struct AIBatchProgressHistory {
                 if session.running {
                     AIAnalysisProgressModal(progress:session.progress,notice:NSLocalizedString("IrodoriL10n_Keep_this_screen_open_until_completion_Auto_Lock_is_prevented_but_lo", value:"Keep this screen open until completion. Auto-Lock is prevented, but locking manually or switching apps cancels the operation.",comment:"Irodori and AI interface"),cancelLabel:NSLocalizedString("IrodoriL10n_Cancel",value:"Cancel",comment:"Irodori and AI interface"),capacity:session.capacity,cancel:session.cancel)
                 } else if let failure=session.failure {
-                    NavigationStack {
+                    AICompatibleNavigation {
                         List {
                             Section {
                                 Text(failure.title).font(.title2).accessibilityAddTraits(.isHeader).accessibilityIdentifier("AIAnalysisFailureTitle")
@@ -323,7 +421,7 @@ struct AIBatchProgressHistory {
                 },onCancel:{choosingVoice=nil})
             }
             .sheet(item:$correctingQuote) {quote in
-                NavigationStack {
+                AICompatibleNavigation {
                     List {
                         if let snapshot,let original=session.result?.quotes.first(where:{$0.id==quote.id}) {
                             if addPerson != nil {Button(NSLocalizedString("IrodoriL10n_Add_character", value: "Add character…", comment: "Irodori and AI interface")){newPersonName="";addingPerson=true}.accessibilityIdentifier("AIReviewAddPerson")}
@@ -358,7 +456,7 @@ struct AIBatchProgressHistory {
                 }
             }
             .sheet(item:$aliasCandidate) {candidate in
-                NavigationStack {
+                AICompatibleNavigation {
                     List {
                         Text(String(format: NSLocalizedString("AIAnalysis_AliasTargetSummary", value: "Choose a character for alias “%1$@”. Current: %2$@", comment: "Irodori and AI interface"), candidate.name, snapshot?.people.first{$0.id==merge[candidate.id]}?.name ?? NSLocalizedString("IrodoriL10n_Not_selected", value: "Not selected", comment: ""))).font(.footnote)
                         if let snapshot {
@@ -744,7 +842,6 @@ struct AIBatchRunSummary: Equatable {
     }
 }
 
-@available(iOS 16, *)
 @MainActor struct AIBatchAnalysisView:View {
     private struct ActionNotice {
         let title:String,detail:String
@@ -1050,7 +1147,7 @@ struct AIBatchRunSummary: Equatable {
             if (draft != nil || loadFailed) && !running {
                 Button(discardTitle,role:.destructive){confirmDiscard=true}.disabled(!locked || busy)
             }
-        }.scrollDismissesKeyboard(.interactively).navigationTitle(l("Title","Analyze consecutive pages…"))
+        }.aiDismissKeyboardOnScroll().navigationTitle(l("Title","Analyze consecutive pages…"))
             .toolbar {
                 ToolbarItemGroup(placement:.keyboard) {
                     if rangeField != nil {Spacer();Button(l("RangeInputDone","Done")){finishRangeEntry()}}
@@ -1304,7 +1401,6 @@ struct AIBatchRunSummary: Equatable {
 
 }
 
-@available(iOS 16, *)
 @MainActor private struct AIBatchLongConsentView: View {
     let title:String,warningTitle:String,warning:String,message:String,cancelTitle:String,sendTitle:String
     let cancel:()->Void,send:()->Void
@@ -1342,12 +1438,11 @@ struct AIBatchRunSummary: Equatable {
             .padding(.vertical,8)
             .background(.regularMaterial)
         }
-        .presentationDragIndicator(.visible)
+        .aiShowSheetDragIndicator()
         .accessibilityAction(.escape,cancel)
     }
 }
 
-@available(iOS 16, *)
 @MainActor struct AIAnalysisFailureLogView:View {
     let failure:AIAnalysisFailure
     var store:AIResponseLogStore = .shared
@@ -1362,7 +1457,6 @@ struct AIBatchRunSummary: Equatable {
 }
 
 #if DEBUG && targetEnvironment(simulator)
-@available(iOS 16, *)
 @MainActor enum AIAnalysisUIFixture {
     final class HTTP:AIConnectionHTTP {
         private var batchFailureSent=false
@@ -1600,7 +1694,6 @@ private final class AIQuoteReviewElement:UIAccessibilityElement {
 }
 
 
-@available(iOS 16, *)
 @MainActor struct AIResponseLogView:View {
     let connectionID:String?
     @State private var records:[AIResponseLog]=[]
@@ -1626,7 +1719,6 @@ private final class AIQuoteReviewElement:UIAccessibilityElement {
     private func reload(){do{records=try AIResponseLogStore.shared.load().filter{connectionID == nil || $0.connectionID==connectionID};message=records.isEmpty ? NSLocalizedString("IrodoriL10n_No_saved_failure_logs", value: "No saved diagnostic logs.", comment: "Irodori and AI interface") : nil}catch{operationFailure=NSLocalizedString("IrodoriL10n_Could_not_load_logs_The_original_file_has_not_been_changed", value: "Could not load logs. The original file has not been changed.", comment: "Irodori and AI interface")}}
 }
 
-@available(iOS 16, *)
 @MainActor struct AIResponseLogDetailView:View {
     let record:AIResponseLog
     @State private var copiedLogID:String?

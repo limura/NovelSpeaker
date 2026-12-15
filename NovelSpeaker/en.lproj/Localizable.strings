@@ -4674,3 +4674,5 @@ First release.
 "IrodoriV5StandardModelPurpose" = "Quality first. Prioritizes natural speech and supports “Create voice from description.”";
 "IrodoriV5MFModelPurpose" = "Speed first. Generates speech faster than the standard model.";
 "IrodoriV5SharedPronunciationNote" = "Either model may occasionally sound unnatural, for example at the end of a sentence.";
+
+"AIConnection_DeleteUnregisteredChatGPTMessage" = "Remove this unregistered connection from this device. Your ChatGPT settings will not change.";

@@ -2237,7 +2237,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         userImageToken=NotificationCenter.default.addObserver(forName:ManualDialogueUserImageStore.changed,object:nil,queue:.main){[weak self] _ in self?.refreshMetadata(force:true)}
         batchLeaseToken=NotificationCenter.default.addObserver(forName:AIBatchReviewStore.leaseReleased,object:nil,queue:.main){[weak self] note in
             guard let self,(note.object as? String)==self.novelID,self.navigationController?.topViewController === self,
-                  !self.ownsOrdinaryBatch,#available(iOS 16,*) else{return}
+                  !self.ownsOrdinaryBatch else{return}
             if self.refreshOrdinaryBatch(){self.preparePage()}
         }
         RestartObservers()
@@ -2286,13 +2286,13 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         if !capturedToolbarState { toolbarWasHidden = navigationController?.isToolbarHidden ?? true; capturedToolbarState = true }
         applySemanticBars()
         navigationController?.setToolbarHidden(true, animated: animated)
-        if #available(iOS 16,*),refreshOrdinaryBatch() {preparePage()}
+        if refreshOrdinaryBatch() {preparePage()}
         else if document != nil { refreshMetadata(); applyDisplayStyle() }
     }
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         // A pushed overview can release its draft lease after viewWillAppear.
-        if #available(iOS 16,*),refreshOrdinaryBatch(){preparePage()}
+        if refreshOrdinaryBatch(){preparePage()}
         guard document != nil else { return }
         let restore = restoreOnAppearance
         restoreOnAppearance = false
@@ -2304,7 +2304,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated); savePosition(); restoreOnAppearance = true; preview.stop()
         navigationController?.setToolbarHidden(toolbarWasHidden, animated: animated)
-        if isMovingFromParent || navigationController?.isBeingDismissed == true { if #available(iOS 16,*){detachOrdinaryBatch()};restoreBarAppearance?(); restoreBarAppearance = nil }
+        if isMovingFromParent || navigationController?.isBeingDismissed == true { detachOrdinaryBatch();restoreBarAppearance?(); restoreBarAppearance = nil }
     }
     private func applySemanticBars() {
         let nav = navigationController?.navigationBar, tab = tabBarController?.tabBar
@@ -2379,7 +2379,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         #endif
     }
     private func preparePage() {
-        if #available(iOS 16,*){_ = refreshOrdinaryBatch()}
+        _ = refreshOrdinaryBatch()
         loading = true; updateControls()
         let token = UUID(); preparation = token
         let novel = novelID, requestedChapter = chapterNumber
@@ -3030,7 +3030,7 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
     }
     @objc private func openAIAttribution(){openAIAnalysis(mode:.dialogue)}
     fileprivate func openAIAnalysis(mode:AIAnalysisMode) {
-        guard #available(iOS 16,*),!loading else{return}
+        guard !loading,StorefrontFeaturePolicy.allowsOptionalFeatures else{return}
         _ = refreshOrdinaryBatch()
         preview.stop();savePosition()
         var testingStore: AIConnectionStore?
@@ -3053,12 +3053,10 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         openBatchAnalysis(testingStore:testingStore,testingCompatible:testingCompatible)
     }
 
-    @available(iOS 16, *)
     private func detachOrdinaryBatch() {
         if ownsOrdinaryBatch {ordinaryBatchStore.release(novelID,owner:ordinaryBatchOwner);ownsOrdinaryBatch=false}
         ordinaryBatchDraft=nil
     }
-    @available(iOS 16, *)
     @discardableResult private func refreshOrdinaryBatch()->Bool {
         guard let active=try? ordinaryBatchStore.loadActive(novelID) else{detachOrdinaryBatch();updateControls();return false}
         if !ownsOrdinaryBatch {ownsOrdinaryBatch=ordinaryBatchStore.acquire(novelID,owner:ordinaryBatchOwner)}
@@ -3068,15 +3066,13 @@ final class ManualDialogueViewController: UIViewController, RealmObserverResetDe
         return false
     }
     @objc private func resumeOrdinaryBatch() {
-        guard #available(iOS 16,*) else{return}
         openBatchAnalysis(directlyResume:true)
     }
 
     @objc private func summaryOrdinaryBatch() {
-        guard #available(iOS 16,*) else{return};openBatchAnalysis()
+        openBatchAnalysis()
     }
 
-    @available(iOS 16, *)
     private func openBatchAnalysis(testingStore:AIConnectionStore?=nil,testingCompatible:AICompatibleConnection?=nil,directlyResume:Bool=false) {
         guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         // Overview is part of this editor's flow. Share its lease and keep the

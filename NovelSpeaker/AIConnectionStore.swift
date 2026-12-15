@@ -67,6 +67,7 @@ struct AIConnectionRecord: Codable, Identifiable, Equatable {
     var credentialRevision: UUID? = nil
     var clientID: String?
     var subject: String?
+    var isUnregisteredChatGPT: Bool { provider == .chatGPT && clientID == nil && subject == nil }
     var status: AIConnectionStatus = .disconnected
     var models: [AIConnectionModel] = []
     var modelID: String = ""
@@ -246,6 +247,13 @@ final class AIMemorySecrets: AIConnectionSecretStorage {
             if let previous {try? secrets.write(previous,key:key)}
             throw error
         }
+    }
+    func removeUnregisteredChatGPT(_ id: UUID) throws {
+        // Recheck the stored row: registration may have started since the UI offered deletion.
+        guard try record(id).isUnregisteredChatGPT, try tokens(id) == nil else {
+            throw AIConnectionError.invalid_client
+        }
+        try persist(records.filter { $0.id != id })
     }
     func addChatGPT() throws -> UUID {
         try add(name:uniqueName("ChatGPT",excluding:nil),clientID:nil,automaticallyNamed:true)

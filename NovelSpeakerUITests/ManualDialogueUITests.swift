@@ -2982,6 +2982,35 @@ final class AIConnectionSettingsUITests:XCTestCase {
         XCTAssertFalse(app.buttons["AIConnectionCancel"].exists);XCTAssertFalse(app.alerts.firstMatch.exists)
         app.buttons["AIConnectionAdd"].tap();XCTAssertTrue(app.staticTexts["ChatGPT(2)"].exists)
     }
+    func testCanRemoveBothUnregisteredChatGPTConnectionsWithoutSigningIn() {
+        checkDeletingUnregisteredConnections()
+    }
+    func testLegacyCanRemoveBothUnregisteredChatGPTConnectionsWithoutSigningIn() {
+        checkDeletingUnregisteredConnections(["-AIUseLegacyPresentation"])
+    }
+    private func checkDeletingUnregisteredConnections(_ extra: [String] = []) {
+        let app = launch(["-AIConnectionTestingModels"] + extra)
+        let add = app.buttons["AIConnectionAdd"]
+        add.tap()
+        add.tap()
+        XCTAssertTrue(app.staticTexts["ChatGPT(2)"].waitForExistence(timeout: 5))
+        let edit = app.buttons["AIConnectionEditList"]
+        edit.tap()
+        XCTAssertEqual(app.buttons.matching(identifier: "AIConnectionEditDelete").count, 2)
+        for name in ["ChatGPT(2)", "ChatGPT"] {
+            let delete = app.buttons.matching(identifier: "AIConnectionEditDelete")
+                .matching(NSPredicate(format: "label == %@", name + "を削除")).firstMatch
+            XCTAssertTrue(delete.waitForExistence(timeout: 5))
+            delete.tap()
+            let alert = app.alerts.firstMatch
+            XCTAssertTrue(alert.waitForExistence(timeout: 5))
+            alert.buttons["削除"].tap()
+            XCTAssertTrue(app.staticTexts[name].waitForNonExistence(timeout: 5))
+        }
+        XCTAssertTrue(app.staticTexts["検証用ChatGPT"].exists)
+        XCTAssertFalse(edit.exists)
+    }
+
     func testUnregisteredConnectionRequiresExplicitConfirmationAndBackWorks() {
         let app=launch();app.buttons["AIConnectionAdd"].tap();app.staticTexts["ChatGPT"].tap()
         XCTAssertFalse(app.textFields["AIConnectionClientID"].exists)
@@ -3030,7 +3059,17 @@ final class AIInferenceUITests:XCTestCase {
         }
     }
     func testDialoguePreviewProtectsSavedAndRequiresSelectedApply() {
-        let app=launch();send(app);XCTAssertTrue(app.textViews["AIQuoteReviewText"].waitForExistence(timeout:8))
+        checkDialoguePreview()
+    }
+    func testLegacyDialoguePreviewSendsAndAppliesOnePage() {
+        checkDialoguePreview(["-AIUseLegacyPresentation"])
+    }
+    private func checkDialoguePreview(_ extra: [String] = []) {
+        let app=launch(extra);send(app);XCTAssertTrue(app.textViews["AIQuoteReviewText"].waitForExistence(timeout:8))
+        if !extra.isEmpty {
+            let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            image.name = "ios15-dialogue-ai-review"; image.lifetime = .keepAlways; add(image)
+        }
         let protected=app.buttons.matching(NSPredicate(format:"label CONTAINS %@","「こんにちは」")).firstMatch
         reveal(app,protected);XCTAssertTrue(protected.exists);XCTAssertFalse(protected.isEnabled)
         let chosen=app.buttons.matching(NSPredicate(format:"label CONTAINS %@","「おはよう」")).firstMatch
@@ -3038,6 +3077,10 @@ final class AIInferenceUITests:XCTestCase {
         let apply=app.buttons["AIAnalysisApply"];reveal(app,apply);XCTAssertTrue(apply.exists);XCTAssertTrue(apply.isEnabled);apply.tap()
         let notice=app.alerts["保存しました"];XCTAssertTrue(notice.waitForExistence(timeout:3))
         XCTAssertTrue(notice.staticTexts.allElementsBoundByIndex.contains{$0.label.contains("割り当てを1件追加")});notice.buttons["OK"].tap()
+        if !extra.isEmpty {
+            XCTAssertTrue(notice.waitForNonExistence(timeout: 5))
+            return
+        }
         let message=app.staticTexts["AIAnalysisMessage"];reveal(app,message);XCTAssertTrue(message.exists);XCTAssertFalse(apply.isEnabled)
         XCTAssertFalse(app.alerts["保存しました"].exists)
     }
@@ -3060,12 +3103,31 @@ final class AIInferenceUITests:XCTestCase {
 
 extension AIConnectionSettingsUITests {
     func testCompatibleSetupStoresNormalizedURLWithoutCallingServer() {
-        let app=launch();app.buttons["AICompatibleAdd"].tap()
+        checkCompatibleSetup()
+    }
+    func testLegacyCompatibleSetupStoresURLAndShowsEditableConnection() {
+        checkCompatibleSetup(["-AIUseLegacyPresentation"])
+    }
+    private func checkCompatibleSetup(_ extra: [String] = []) {
+        let app=launch(extra);app.buttons["AICompatibleAdd"].tap()
         let url=app.textFields["AICompatibleURL"];XCTAssertTrue(url.waitForExistence(timeout:3));url.tap();url.typeText("http://192.168.1.22:1234/proxy/")
         app.buttons["AICompatibleSave"].tap()
-        let row=app.staticTexts["互換API接続先"];XCTAssertTrue(row.waitForExistence(timeout:3));row.tap()
+        let row=app.staticTexts["互換API接続先"];XCTAssertTrue(row.waitForExistence(timeout:3))
+        if !extra.isEmpty {
+            let edit = app.buttons["AIConnectionEditList"]
+            XCTAssertTrue(edit.isHittable)
+            XCTAssertFalse(app.navigationBars.buttons["AIConnectionEditList"].exists)
+            edit.tap()
+            XCTAssertTrue(app.buttons["AIConnectionEditDelete"].isHittable)
+            edit.tap()
+        }
+        row.tap()
         XCTAssertEqual(app.textFields["AICompatibleURL"].value as? String,"http://192.168.1.22:1234/proxy/v1")
         XCTAssertFalse(app.buttons["AIConnectionNewRegistration"].exists)
+        if !extra.isEmpty {
+            let image = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            image.name = "ios15-compatible-connection-settings"; image.lifetime = .keepAlways; add(image)
+        }
     }
 }
 

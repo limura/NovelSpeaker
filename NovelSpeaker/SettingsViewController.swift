@@ -1740,7 +1740,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
             }
             #endif
             form +++ section
-            if #available(iOS 16, *) {
+            do {
                 let aiSection = Section("AI")
                 aiSection.tag = "StorefrontAI"
                 aiSection.hidden = Condition.function([], { _ in !StorefrontFeaturePolicy.allowsOptionalFeatures })

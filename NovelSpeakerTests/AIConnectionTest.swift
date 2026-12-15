@@ -226,6 +226,24 @@ import XCTest
         let c=try store.addChatGPT();var missing=try store.record(c);store.applyInitialAccountName(nil,to:&missing);XCTAssertEqual(missing.name,"ChatGPT")
         XCTAssertTrue(http.requests.isEmpty);XCTAssertEqual(browser.count,0)
     }
+    func testOnlyUnregisteredChatGPTConnectionsCanBeRemovedLocally() throws {
+        let first = try store.addChatGPT()
+        let second = try store.addChatGPT()
+        let registered = try store.add(name: "Registered", clientID: "oaiapp_other")
+        let compatible = try store.addCompatible(baseURL: "https://fixture.invalid/v1", key: "")
+        try store.signOutLocally(registered)
+        XCTAssertThrowsError(try store.removeUnregisteredChatGPT(registered))
+        XCTAssertThrowsError(try store.removeUnregisteredChatGPT(compatible))
+        try store.removeUnregisteredChatGPT(second)
+        try store.removeUnregisteredChatGPT(first)
+        XCTAssertThrowsError(try store.record(first))
+        XCTAssertThrowsError(try store.record(second))
+        XCTAssertEqual(try store.record(registered).clientID, "oaiapp_other")
+        XCTAssertEqual(try store.record(compatible).provider, .openAICompatible)
+        XCTAssertTrue(http.requests.isEmpty)
+        XCTAssertEqual(browser.count, 0)
+    }
+
     func testRenamedConnectionSurvivesRefreshAndReconnect()async throws {
         var row=try store.record(id);row.automaticallyNamed=true;try store.update(row)
         let named=AIChatGPTConnection(store:store,http:http,browser:browser,verify:{_,_,_,_,_ in AIChatGPTIdentity(subject:"subject-fixture",name:"花子")})
