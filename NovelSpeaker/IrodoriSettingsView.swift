@@ -8,7 +8,7 @@ import RealmSwift
 struct IrodoriSettingsView: View {
     @State private var config = IrodoriConfiguration.current
     @State private var modelName = ""
-    @State private var activeV5Model = false
+    @State private var activeLayout: UInt64?
     @State private var policyVisible = false
     @State private var avoidSleep = false
     @State private var sleepObserver: NotificationToken?
@@ -23,7 +23,7 @@ struct IrodoriSettingsView: View {
                 TabSafeNavigationLink { IrodoriModelCatalogView() } label: {
                     Label("IrodoriUI_GetModels", systemImage: "arrow.down.circle").foregroundColor(.accentColor)
                 }.accessibilityIdentifier("IrodoriModelsEntry")
-                if activeV5Model {
+                if activeLayout == 4 {
                     Stepper(value: Binding(get: {
                         Int(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: config.v5Steps))
                     }, set: { steps in
@@ -38,6 +38,8 @@ struct IrodoriSettingsView: View {
                             Text(String(Int(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: config.v5Steps)))).monospacedDigit()
                         }
                     }.accessibilityIdentifier("IrodoriV5PlaybackSteps")
+                } else if activeLayout == 5 {
+                    Text("IrodoriV5MF_PlaybackSteps").font(.footnote).foregroundColor(.secondary)
                 }
 
             }
@@ -45,13 +47,21 @@ struct IrodoriSettingsView: View {
                 TabSafeNavigationLink { IrodoriVoiceManagementView() } label: { Label("IrodoriVoice_ManagementTitle", systemImage: "person.wave.2") }
                     .accessibilityIdentifier("IrodoriVoiceManagementEntry")
             }
-            Section {
-                Button { policyVisible = true } label: {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("IrodoriUI_UnavailableHelp").foregroundColor(.primary).fixedSize(horizontal: false, vertical: true)
-                        Text(NSLocalizedString(config.fallback ? "IrodoriUI_UseSystem" : "IrodoriUI_Stop", comment: "")).foregroundColor(.secondary)
-                    }.frame(maxWidth: .infinity, alignment: .leading)
-                }.accessibilityIdentifier("IrodoriUnavailablePolicy")
+            if IrodoriRuntime.isCPUOnlyPlaybackDevice {
+                Section { Text("IrodoriSE2ForegroundProbeHelp").fixedSize(horizontal: false, vertical: true) }
+            } else if IrodoriRuntime.supportsCPUPlaybackOnDevice {
+                Section {
+                    Text("IrodoriCPUBackgroundHelp").fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                Section {
+                    Button { policyVisible = true } label: {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("IrodoriUI_UnavailableHelp").foregroundColor(.primary).fixedSize(horizontal: false, vertical: true)
+                            Text(NSLocalizedString(config.fallback ? "IrodoriUI_UseSystem" : "IrodoriUI_Stop", comment: "")).foregroundColor(.secondary)
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }.accessibilityIdentifier("IrodoriUnavailablePolicy")
+                }
             }
             Section {
                 Toggle("SettingTableViewController_isNeedDisableIdleTimerWhenSpeechTime", isOn: Binding(get: { avoidSleep }, set: { value in
@@ -71,15 +81,15 @@ struct IrodoriSettingsView: View {
         .navigationTitle("IrodoriSettings_Entry")
         .task(id: config.model) {
             let selected = config.model
-            activeV5Model = false
+            activeLayout = nil
             modelName = await IrodoriModelInstaller.shared.displayName(for: selected)
             guard !selected.isEmpty, !Task.isCancelled else { return }
             let url = IrodoriConfiguration.directory.appendingPathComponent(selected)
-            let isV5 = await Task.detached(priority: .utility) {
-                (try? IrodoriGGUF.read(url).integers["speech.layout"]) == 4
+            let layout = await Task.detached(priority: .utility) {
+                try? IrodoriGGUF.read(url).integers["speech.layout"]
             }.value
             guard !Task.isCancelled, selected == config.model else { return }
-            activeV5Model = isV5
+            activeLayout = layout
         }
         .onAppear {
             config = .current

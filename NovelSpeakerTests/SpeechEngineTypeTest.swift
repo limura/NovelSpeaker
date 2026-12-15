@@ -76,6 +76,25 @@ class SpeechEngineTypeTest: XCTestCase {
         XCTAssertEqual(SpeechEngineType.voicevox.rawValue, 2)
     }
 
+    func testGeneratedAudioControlsRequireAnAvailableOptionalEngine() {
+        XCTAssertFalse(SpeechLanguageEngineCatalog.offersGeneratedAudioSettings(
+            voicevox: false, irodori: false, allowsOptionalFeatures: true))
+        XCTAssertTrue(SpeechLanguageEngineCatalog.offersGeneratedAudioSettings(
+            voicevox: true, irodori: false, allowsOptionalFeatures: true))
+        XCTAssertTrue(SpeechLanguageEngineCatalog.offersGeneratedAudioSettings(
+            voicevox: false, irodori: true, allowsOptionalFeatures: true))
+        XCTAssertFalse(SpeechLanguageEngineCatalog.offersGeneratedAudioSettings(
+            voicevox: true, irodori: true, allowsOptionalFeatures: false))
+    }
+
+    func testSpeakerSubtitleUsesTheSystemVoiceDisplayNameNotAnImplementationName() {
+        let expected = SpeechEngineType.avSpeechSynthesizer.localizedName
+        XCTAssertNotEqual(expected, "AVSpeechSynthesizer")
+        XCTAssertEqual(SpeakerSettingsSummary.engineDisplayName(forStoredType: "AVSpeechSynthesizer"), expected)
+        XCTAssertEqual(SpeakerSettingsSummary.engineDisplayName(forStoredType: "AVSpeechSynthesizer "), expected)
+        XCTAssertEqual(SpeakerSettingsSummary.engineDisplayName(forStoredType: "IRODORI"), "Irodori-TTS")
+    }
+
     // MARK: - 保存する形への正規化
 
     // 「今ある全部」を並べて保存すると、将来エンジンが増えた時に

@@ -1,0 +1,3683 @@
+diff --git a/src/codec.cpp b/src/codec.cpp
+index c166abb..7a7e2f6 100644
+--- a/src/codec.cpp
++++ b/src/codec.cpp
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "parallel.h"
++#include "kernels/reader-progress.h"
+ #include "stages.h"
+ 
+ namespace irodori {
+@@ -140,6 +141,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage
+         const Conv & up = conv(blk + ".up");
+         if (up.in != c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
+         count_macs((double) t * rates_[b] * 2 * c * up.out);
++        reader::checkpoint("upsample");
+         k_.snake_conv_transpose(x, t, snake(blk + ".snake"), x, up.w, up.bias, rates_[b], a);
+         std::swap(x, a);
+         t *= rates_[b];
+@@ -198,7 +200,16 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage
+     // frames) for the run.
+     const int64_t halo0 = halo_in_[prefix_blocks];
+     const int64_t workers = std::max<int64_t>(1, threads());
++#ifdef APPLE_CHUNK_BENCH
++    extern int apple_bench_chunk;
++    const int64_t max_chunk = apple_bench_chunk;
++    if (max_chunk < 64 || max_chunk > 8192) throw std::logic_error("bad chunk");
++#elif defined(APPLE_CODEC_CHUNK)
++    constexpr int64_t max_chunk = APPLE_CODEC_CHUNK;
++    static_assert(max_chunk > 0);
++#else
+     const int64_t max_chunk = workers >= 6 ? 256 : 384;
++#endif
+     int64_t n_chunks = std::max<int64_t>(1, (t + max_chunk - 1) / max_chunk);
+     if (workers > 1 && t >= 64 * workers) {
+         n_chunks = std::max(2 * workers, (n_chunks + workers - 1) / workers * workers);
+@@ -241,6 +252,7 @@ std::vector<float> Codec::decode(const std::vector<float> & latent, const Stage
+             // For the first block, base_x is shared across threads, so stage f32 snake in cb and write up to ca.
+             float * dst = active_buf == ca ? cb : ca;
+             float * work = active_buf ? const_cast<float *>(cur_ptr) : cb;
++            reader::checkpoint("upsample");
+             k_.snake_conv_transpose(cur_ptr, len, sb.up_snake, work, sb.up->w, sb.up->bias, sb.rate, dst);
+             cur_lo *= sb.rate;
+             cur_hi *= sb.rate;
+diff --git a/src/dit.cpp b/src/dit.cpp
+index 766336c..9900f63 100644
+--- a/src/dit.cpp
++++ b/src/dit.cpp
+@@ -1,4 +1,7 @@
+ #include "dit.h"
++#include "kernels/mac8.h"
++#include "kernels/reader-progress.h"
++#include <cstring>
+ 
+ #include <algorithm>
+ #include <cmath>
+@@ -137,6 +140,27 @@ Dit::Prepared Dit::prepare(const Conditions & c) const {
+             throw std::logic_error(std::string("the DiT has no keys of the ") + kSectionWeights[s] + " condition");
+         }
+     }
++    std::shared_ptr<Prepared::SpeakerTable> fresh;
++    if(mac8::reuse_speaker() && meanflow_ && c.speaker_tokens>0 && c.speaker_tokens<=128 &&
++       !c.speaker.empty() && c.speaker.size()<=128*2048) {
++        std::lock_guard<std::mutex> guard(table_mutex_);
++        for(int j=0;j<2;++j) {
++            const auto &table=tables_[j];
++            if(!table || table->tokens!=c.speaker_tokens || table->source.size()!=c.speaker.size() ||
++               std::memcmp(table->source.data(),c.speaker.data(),c.speaker.size()*sizeof(float)))continue;
++            p.speaker=table;
++            if(j==1)std::swap(tables_[0],tables_[1]);
++            ++mac8::counters.calls[mac8::SpeakerHit][0];
++            break;
++        }
++        if(!p.speaker) {
++            fresh=std::make_shared<Prepared::SpeakerTable>();
++            fresh->tokens=c.speaker_tokens;
++            fresh->source=c.speaker;
++            fresh->blocks.resize(layers_);
++            ++mac8::counters.calls[mac8::SpeakerMiss][0];
++        }
++    }
+     const int64_t head_dim = dim_ / heads_;
+     for (int64_t i = 0; i < layers_; i++) {
+         const std::string b = "dit.blk." + std::to_string(i) + ".";
+@@ -144,10 +168,11 @@ Dit::Prepared Dit::prepare(const Conditions & c) const {
+         Prepared::Block block;
+         for (int s = 0; s < Prepared::Sections; s++) {
+             const int64_t n = tokens[s];
+-            if (n == 0) continue;
++            if (n == 0 || (s == Prepared::Speaker && p.speaker)) continue;
++            auto &target = (s == Prepared::Speaker && fresh) ? fresh->blocks[i] : block;
+             const std::string name = kSectionWeights[s];
+-            linears_.apply_group(*rows[s], n, {{b + "attn_k_" + name, &block.k[s]}, {b + "attn_v_" + name, &block.v[s]}});
+-            std::vector<float> & ks = block.k[s];
++            linears_.apply_group(*rows[s], n, {{b + "attn_k_" + name, &target.k[s]}, {b + "attn_v_" + name, &target.v[s]}});
++            std::vector<float> & ks = target.k[s];
+             rms_norm(ks.data(), n * heads_, head_dim, eps_);
+             for (int64_t r = 0; r < n * heads_; r++) {
+                 for (int64_t d = 0; d < head_dim; d++) ks[(size_t) (r * head_dim + d)] *= k_norm[(r % heads_) * head_dim + d];
+@@ -155,14 +180,29 @@ Dit::Prepared Dit::prepare(const Conditions & c) const {
+         }
+         p.blocks.push_back(std::move(block));
+     }
++    if(fresh) {
++        p.speaker=fresh;
++        std::lock_guard<std::mutex> guard(table_mutex_);
++        tables_[1]=std::move(tables_[0]);
++        tables_[0]=std::move(fresh);
++    }
+     return p;
+ }
+ 
+ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, float t, float delta, const Prepared & p,
+-                                 const std::vector<Branch> & branches, const SpeakerScale & scale, const Block & block) {
++                                 const std::vector<Branch> & branches, const SpeakerScale & scale, const Block & block, const std::vector<Span> *spans) {
+     if ((int64_t) x_in.size() != s * latent_dim_) throw std::logic_error("the latent is not [frames, latent_dim]");
+     const std::vector<Modulation> & mods = modulation(t, delta);
+     const int64_t head_dim = dim_ / heads_, half = heads_ / 2, nb = (int64_t) branches.size(), rows_all = nb * s;
++    if (spans) {
++        if (!meanflow_ || nb!=1 || spans->empty()) throw std::logic_error("one branch required");
++        int64_t total=0;
++        for (const auto &span:*spans) {
++            if (span.frames<1 || !span.conditions || span.frames>s-total) throw std::logic_error("bad segment");
++            total += span.frames;
++        }
++        if (total!=s) throw std::logic_error("invalid frame count");
++    }
+     const float attention_scale = 1.0f / std::sqrt((float) head_dim);
+ 
+     // RoPE's angles, cached for the sentence's frame count: interleaved [cos, sin] for pair j at frame f.
+@@ -209,27 +249,40 @@ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, flo
+     for (int64_t i = 0; i < layers_; i++) {
+         const std::string b = "dit.blk." + std::to_string(i) + ".";
+         const Modulation & m = mods[(size_t) i];
+-        const Prepared::Block & pb = p.blocks[(size_t) i];
++        reader::checkpoint("dit");
+         const RmsModulate attn_mod{eps_, m.attn_shift.data(), m.attn_scale.data()};
+         linears_.apply_group(x, rows_all, {{b + "attn_q", &q}, {b + "attn_k", &k}, {b + "attn_v", &v}, {b + "attn_gate", &g}},
+                              &attn_mod, &h);
+         const float * q_norm = m_.tensor(b + "q_norm").f32(), * k_norm = m_.tensor(b + "k_norm").f32();
+-        k_.qk_norm_rope(q.data(), k.data(), rows_all, s, heads_, half, head_dim, eps_, q_norm, k_norm, rope_.data());
++        if (spans) {
++            int64_t at=0;
++            for (const auto &span:*spans) {
++                k_.qk_norm_rope(q.data()+at,k.data()+at,span.frames,span.frames,heads_,half,head_dim,eps_,q_norm,k_norm,rope_.data());
++                at+=span.frames*dim_;
++            }
++        } else {
++            k_.qk_norm_rope(q.data(), k.data(), rows_all, s, heads_, half, head_dim, eps_, q_norm, k_norm, rope_.data());
++        }
+         const bool scaling = i < scale.layers && scale.factor != 1;
+-        for (int64_t br = 0; br < nb; br++) {
+-            const size_t start = (size_t) (br * s * dim_);
++        int64_t start=0;
++        for (int64_t part=0;part<(spans ? int64_t(spans->size()) : nb);++part) {
++            const int64_t br=spans?0:part, frames=spans ? (*spans)[part].frames : s;
++            const auto &conditions=spans?*(*spans)[part].conditions:p;
+             KvSegment segs[1 + Prepared::Sections];
+             int n_segs = 0;
+-            segs[n_segs++] = {k.data() + start, v.data() + start, s, 1.0f};
+-            int64_t tokens = s;
++            segs[n_segs++] = {k.data() + start, v.data() + start, frames, 1.0f};
++            int64_t tokens = frames;
+             for (int section : sections[(size_t) br]) {
+-                const int64_t len = p.tokens[section];
++                const int64_t len = conditions.tokens[section];
++                const auto &pb = (section==Prepared::Speaker && conditions.speaker)
++                                 ? conditions.speaker->blocks[i] : conditions.blocks[i];
+                 const float sf = scaling && (section == Prepared::Speaker || section == Prepared::SpeakerNoise) ? scale.factor : 1.0f;
+                 segs[n_segs++] = {pb.k[section].data(), pb.v[section].data(), len, sf};
+                 tokens += len;
+             }
+-            count_macs(2.0 * s * tokens * dim_);
+-            k_.attention(q.data() + start, s, segs, n_segs, heads_, head_dim, attention_scale, y.data() + start);
++            count_macs(2.0 * frames * tokens * dim_);
++            k_.attention(q.data() + start, frames, segs, n_segs, heads_, head_dim, attention_scale, y.data() + start);
++            start += frames * dim_;
+         }
+         k_.sigmoid_gate(y.data(), g.data(), (int64_t) y.size());
+         apply(b + "attn_o", y, q);
+diff --git a/src/dit.h b/src/dit.h
+index 51bf875..13371a2 100644
+--- a/src/dit.h
++++ b/src/dit.h
+@@ -2,6 +2,8 @@
+ 
+ #include <functional>
+ #include <map>
++#include <memory>
++#include <mutex>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -60,8 +62,16 @@ public:
+         };
+         int64_t tokens[Sections] = {};
+         std::vector<Block> blocks;
++        struct SpeakerTable {
++            int64_t tokens;
++            std::vector<float> source;
++            std::vector<Block> blocks;
++        };
++        std::shared_ptr<const SpeakerTable> speaker;
+     };
+     Prepared prepare(const Conditions & c) const;
++    // For independent MeanFlow requests, share only row-wise products.
++    struct Span { int64_t frames; const Prepared *conditions; };
+ 
+     /** Called with each block's output [branches * S, dim], for checks. */
+     using Block = std::function<void(int block, const std::vector<float> & x)>;
+@@ -71,7 +81,8 @@ public:
+      * noise's in their place, scaled by `scale`. `delta` is a MeanFlow step's interval.
+      */
+     std::vector<float> velocity(const std::vector<float> & x, int64_t frames, float t, float delta, const Prepared & p,
+-                                const std::vector<Branch> & branches, const SpeakerScale & scale = {}, const Block & block = nullptr);
++                                const std::vector<Branch> & branches, const SpeakerScale & scale = {}, const Block & block = nullptr,
++                                const std::vector<Span> * spans = nullptr);
+ 
+     /** The time condition, [3 * dim], for checks. */
+     std::vector<float> condition(float t, float delta) const;
+@@ -92,6 +103,10 @@ private:
+     int64_t dim_, heads_, layers_, timestep_dim_, latent_dim_;
+     float eps_, theta_;
+     Linears linears_;
++    // Projection tables are local to this model, independent of the input
++    // text. Hold at most two voices for alternating narration and dialogue.
++    mutable std::mutex table_mutex_;
++    mutable std::shared_ptr<const Prepared::SpeakerTable> tables_[2];
+     std::map<std::pair<float, float>, std::vector<Modulation>> modulations_;
+     int64_t rope_frames_ = 0;
+     std::vector<float> rope_;  // cached interleaved [cos, sin] pairs for [rope_frames_, head_dim]
+diff --git a/src/gguf.cpp b/src/gguf.cpp
+index d9f94cb..2a7a241 100644
+--- a/src/gguf.cpp
++++ b/src/gguf.cpp
+@@ -1,4 +1,5 @@
+ #include "gguf.h"
++#include "../../gpu-src/ggml/ggml-quants.h"
+ 
+ #include <algorithm>
+ #include <cstring>
+@@ -103,17 +104,26 @@ size_t element_bytes(DType t) {
+         case DType::F32: return 4;
+         case DType::F16: return 2;
+         case DType::BF16: return 2;
++        case DType::Q4_K:
+         case DType::Q8_0: return 0;
+     }
+     return 0;
+ }
+ 
+ size_t tensor_bytes(DType t, int64_t elements) {
++    if(t==DType::Q4_K) return size_t(elements/kQ4KBlock)*kQ4KBytes;
+     return t == DType::Q8_0 ? (size_t) (elements / kQ8Block) * sizeof(Q8Block) : (size_t) elements * element_bytes(t);
+ }
+ 
+ }  // namespace
+ 
++static_assert(sizeof(block_q4_K)==kQ4KBytes && QK_K==kQ4KBlock, "Q4_K layout");
++void q4k_read(const void *base,int64_t offset,int64_t count,float *dst) {
++    if(offset<0 || offset%kQ4KBlock || count<=0 || count%kQ4KBlock)
++        throw std::runtime_error("Q4_K requires complete blocks");
++    dequantize_row_q4_K(static_cast<const block_q4_K*>(base)+offset/kQ4KBlock,dst,count);
++}
++
+ int64_t Tensor::elements() const {
+     int64_t n = 1;
+     for (int64_t d : ne) n *= d;
+@@ -180,7 +190,8 @@ Gguf::Gguf(const std::string & path) : path_(path) {
+     for (Info & info : infos) {
+         const auto type = static_cast<DType>(info.type);
+         if (type == DType::Q8_0 && info.ne[0] % kQ8Block != 0) throw std::runtime_error(info.name + " is Q8_0 but its rows are not whole blocks");
+-        if (type != DType::F32 && type != DType::F16 && type != DType::Q8_0 && type != DType::BF16) {
++        if (type == DType::Q4_K && (info.ne.empty() || info.ne[0]<=0 || info.ne[0]%kQ4KBlock)) throw std::runtime_error(info.name+" invalid Q4_K shape");
++        if (type != DType::F32 && type != DType::F16 && type != DType::Q8_0 && type != DType::Q4_K && type != DType::BF16) {
+             throw std::runtime_error(info.name + ": tensor type " + std::to_string(info.type) + " is not supported");
+         }
+         Tensor t{info.name, info.ne, type, base + data + info.offset, 0};
+diff --git a/src/gguf.h b/src/gguf.h
+index d1ef06a..4683d5e 100644
+--- a/src/gguf.h
++++ b/src/gguf.h
+@@ -10,7 +10,7 @@
+ 
+ namespace irodori {
+ 
+-enum class DType : uint32_t { F32 = 0, F16 = 1, Q8_0 = 8, BF16 = 30 };
++enum class DType : uint32_t { F32 = 0, F16 = 1, Q8_0 = 8, Q4_K = 12, BF16 = 30 };
+ 
+ /** ggml's Q8_0: each 32 values along ne[0] as a half-precision scale d and 32 signed bytes q, the values d q. */
+ constexpr int64_t kQ8Block = 32;
+@@ -20,6 +20,12 @@ struct Q8Block {
+ };
+ static_assert(sizeof(Q8Block) == 34, "a Q8_0 block is 34 bytes");
+ 
++// Official GGUF Q4_K blocks are unpacked one row at a time. The same
++// irodori-cpu packing and inference precision are used as for Q8_0.
++constexpr int64_t kQ4KBlock=256;
++constexpr int64_t kQ4KBytes=144;
++void q4k_read(const void *base, int64_t offset, int64_t count, float *dst);
++
+ struct Tensor {
+     std::string name;
+     std::vector<int64_t> ne;  // ne[0] varies fastest, as ggml writes it
+diff --git a/src/kernels/dispatch.cpp b/src/kernels/dispatch.cpp
+index da80205..501986e 100644
+--- a/src/kernels/dispatch.cpp
++++ b/src/kernels/dispatch.cpp
+@@ -27,7 +27,7 @@ Precision parse_precision(const std::string & name) {
+ }
+ 
+ Format format_for(Precision p, DType type, const std::string & name) {
+-    if (type != DType::F32 && type != DType::F16 && type != DType::Q8_0) throw std::runtime_error(name + " is neither F32, F16 nor Q8_0");
++    if (type != DType::F32 && type != DType::F16 && type != DType::Q8_0 && type != DType::Q4_K) throw std::runtime_error(name + " has unsupported precision");
+     switch (p) {
+         // A Q8_0 weight's values d q, rounded to half precision: 11 bits of the 18 their product may take.
+         case Precision::F32: return type == DType::F32 ? Format::F32 : Format::F16;
+diff --git a/src/kernels/mac8-attention.h b/src/kernels/mac8-attention.h
+new file mode 100644
+index 0000000..054c648
+--- /dev/null
++++ b/src/kernels/mac8-attention.h
+@@ -0,0 +1,120 @@
++#pragma once
++
++// Normalize consecutive queries concurrently, without moving a single
++// addition within a row. Keep expf and the scalar 1/sum rounding.
++template<int Rows>
++static inline void reader_softmax(float *w,int n,int pitch) {
++    float m[Rows];
++    double sum[Rows]{};
++    for(int r=0;r<Rows;++r)m[r]=score_max(w+r*pitch,n);
++    #pragma clang loop unroll_count(2)
++    for(int j=0;j<n;++j) {
++        for(int r=0;r<Rows;++r) {
++            float &v=w[r*pitch+j];
++            v=std::exp(v-m[r]);
++            sum[r]+=v;
++        }
++    }
++    for(int r=0;r<Rows;++r) {
++        float *a=w+r*pitch;
++        float inv=float(1./sum[r]);
++        for(int j=0;j<n;++j)a[j]*=inv;
++        std::fill(a+n,a+pitch,0.f);
++    }
++}
++
++// The reference dot uses eight independent chains, d%8. Give each
++// chain a matrix, with eight trailing zeros for a depth of 16. This
++// avoids the K=8 library path with a different reduction on the A13.
++static void reader_queries(const float *src,int rows,int width,int padded,float *dst) {
++    for(int i=0;i<rows;++i) {
++        const auto *p=src+i*width;
++        auto a=vld4q_f32(p),b=vld4q_f32(p+16),c=vld4q_f32(p+32),d=vld4q_f32(p+48);
++        for(int j=0;j<4;++j) {
++            auto *v=dst+16*(j*padded+i);
++            vst1q_f32(v,vuzp1q_f32(a.val[j],b.val[j]));
++            vst1q_f32(v+4,vuzp1q_f32(c.val[j],d.val[j]));
++            std::fill(v+8,v+16,0.f);
++            v+=64*padded;
++            vst1q_f32(v,vuzp2q_f32(a.val[j],b.val[j]));
++            vst1q_f32(v+4,vuzp2q_f32(c.val[j],d.val[j]));
++            std::fill(v+8,v+16,0.f);
++        }
++    }
++    if(padded!=rows)
++        for(int j=0;j<8;++j)std::fill(dst+16*(j*padded+rows),dst+16*((j+1)*padded),0.f);
++}
++
++static void reader_scores(const float *q,const float *k,int rows,int pitch,float *part,float scale,float *w) {
++    int size=rows*pitch;
++    for(int j=0;j<8;++j) {
++        cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,rows,pitch,16,1.f,
++                    q+j*rows*16,16,k+j*16*pitch,pitch,0.f,part+j*size,pitch);
++    }
++    for(int i=0;i<size;i+=4) {
++        auto z=[&](int j){return vld1q_f32(part+i+size*j);};
++        auto a=vaddq_f32(z(0),z(1)),b=vaddq_f32(z(2),z(3));
++        auto c=vaddq_f32(z(4),z(5)),d=vaddq_f32(z(6),z(7));
++        vst1q_f32(w+i,vmulq_n_f32(vaddq_f32(vaddq_f32(a,b),vaddq_f32(c,d)),scale));
++    }
++}
++
++static void reader_attention_blas(const float *q,int nq,const float *keys,const float *values,int n,
++                                  int heads,float scale,float *y) {
++    const int lanes=threads()==2 && heads>=2 ? 2 : 1;
++    const bool longForm=nq>=mac8::attentionThreshold;
++    const int align=longForm?32:16;
++    const int tile=std::min((nq+align-1)&-align,longForm?mac8::attentionBlock:128);
++    const int cols=64*heads,pitch=longForm?(n+31)&~31:n;
++    auto work=[&](int64_t lane) {
++        thread_local std::vector<float> storage;
++        const int keyWords=pitch*(longForm?128:64);
++        const size_t total=keyWords+pitch*64+tile*pitch+64*tile+
++                           (longForm?size_t(8*pitch+128)*tile:0);
++        if(storage.size()<total)storage.resize(total);
++        float *k=storage.data(),*v=k+keyWords,*w=v+64*pitch,*out=w+tile*pitch,*u=out+tile*64;
++        if(longForm)std::fill(k,k+keyWords,0.f);
++        std::fill(v+64*n,v+64*pitch,0.f);
++        for(int h=heads*lane/lanes;h<heads*(lane+1)/lanes;++h) {
++            int j=0;
++            if(longForm) {
++                for(;j+4<=n;j+=4) {
++                    alignas(64) float tmp[256];
++                    pack_four_keys(keys+cols*j+64*h,cols,tmp);
++                    for(int d=0;d<64;++d)
++                        vst1q_f32(k+((d%8)*16+d/8)*pitch+j,vld1q_f32(tmp+4*d));
++                }
++                for(;j<n;++j)for(int d=0;d<64;++d)
++                    k[((d%8)*16+d/8)*pitch+j]=keys[j*cols+64*h+d];
++            } else {
++                for(;j+4<=n;j+=4)pack_four_keys(keys+cols*j+64*h,cols,k+64*j);
++                for(;j<n;++j)std::copy_n(keys+cols*j+64*h,64,k+64*j);
++            }
++            for(int f=0;f<n;++f)std::copy_n(values+f*cols+64*h,64,v+64*f);
++            for(int base=0;base<nq;base+=tile) {
++                const int nr=std::min(nq-base,tile),padded=(nr+align-1)&-align;
++                const float *query=q+base*cols+64*h;
++                if(longForm) {
++                    reader_queries(query,nr,cols,padded,u);
++                    reader_scores(u,k,padded,pitch,u+128*padded,scale,w);
++                } else {
++                    int i=0;
++                    for(;i+4<=nr;i+=4)attend64<4,27,true>(query+i*cols,cols,n,k,v,scale,w+n*i,nullptr);
++                    for(;i<nr;++i)attend64<1,27,true>(query+i*cols,cols,n,k,v,scale,w+n*i,nullptr);
++                }
++                // Padding stays out of the maximum, exp and normalization.
++                int i=0;
++                constexpr int group=mac8::softmaxRows;
++                for(;i+group<=nr;i+=group)reader_softmax<group>(w+i*pitch,n,pitch);
++                for(;i<nr;++i)reader_softmax<1>(w+i*pitch,n,pitch);
++                std::fill(w+nr*pitch,w+padded*pitch,0.f);
++                float *dst=y+base*cols+64*h;
++                cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,padded,64,pitch,1.f,w,pitch,v,64,
++                            0.f,nr==padded?dst:out,nr==padded?cols:64);
++                if(nr!=padded)
++                    for(int r=0;r<nr;++r)std::copy_n(out+r*64,64,dst+r*cols);
++            }
++        }
++    };
++    if(lanes==2)parallel_for(2,work);else work(0);
++}
+diff --git a/src/kernels/mac8-batch.h b/src/kernels/mac8-batch.h
+new file mode 100644
+index 0000000..3aae978
+--- /dev/null
++++ b/src/kernels/mac8-batch.h
+@@ -0,0 +1,97 @@
++#pragma once
++// Caller checks eligible_snake(), including successful calibration against
++// libm. Only use the existing float scratch for rows with at most 384 values.
++// Independent rows let the peak search and scalar divisions finish before
++// rounding. The scale and all tie decisions still refer to exactly one row.
++static bool staged_activations(const float *x,int c,int count,const Snake &s,float *tmp,float *scales,float *dst) {
++    if(!mac8::enabled() || c>384 || c<=0 || c%16)return false;
++    constexpr int R=mac8::activationRows;
++    static_assert(R>0 && 384*R<=8192);
++    auto exact=[&](const float *v,int j) {
++        return std::fma(oracle_sine2(v[j]*s.alpha[j]),s.inv_alpha[j],v[j]);
++    };
++    for(int base=0;base<count;base+=R) {
++        const int rows=std::min(R,count-base);
++        float upper[R],gain[R],peaks[R][384/16];
++        bool fix[R];
++        for(int r=0;r<rows;r++) {
++            const float *p=x+c*(base+r);
++            float *y=tmp+r*c;
++            float32x4_t high{};
++            uint32x4_t range{};
++            for(int j=0;j<c;j+=16) {
++                float32x4_t a[4];
++                #pragma clang loop unroll(full)
++                for(int z=0;z<4;z++) {
++                    const int k=j+4*z;
++                    auto v=vld1q_f32(p+k);
++                    auto angle=vmulq_f32(v,vld1q_f32(s.alpha+k));
++                    auto bits=vreinterpretq_u32_f32(vabsq_f32(angle));
++                    range=vmaxq_u32(range,vsubq_u32(bits,vdupq_n_u32(reader_minarg)));
++                    auto e=vfmaq_f32(v,short_sin2(angle),vld1q_f32(s.inv_alpha+k));
++                    a[z]=vabsq_f32(e);
++                    vst1q_f32(y+k,e);
++                }
++                auto m=vmaxq_f32(vmaxq_f32(a[0],a[1]),vmaxq_f32(a[2],a[3]));
++                peaks[r][j/16]=vmaxvq_f32(m);
++                high=vmaxq_f32(high,m);
++            }
++            fix[r]=vmaxvq_u32(range)>reader_shortarg-reader_minarg;
++            upper[r]=vmaxvq_f32(high);
++        }
++        for(int r=0;r<rows;r++) {
++            const int row=base+r;
++            const float *p=x+row*c;
++            float *y=tmp+r*c;
++            if(fix[r]) {
++                for(int j=0;j<c;++j) {
++                    float a=std::fabs(p[j]*s.alpha[j]);
++                    if(!(a>=0x1p-18f && a<=2.375f))y[j]=exact(p,j);
++                }
++                upper[r]=maximum16(y,c);
++                for(int j=0;j<c;j+=16)peaks[r][j/16]=maximum16(y+j,16);
++            }
++            // Same conservative maximum and near-tie margins as checked_row.
++            float cutoff=upper[r]*.99998f,peak=0.f;
++            for(int j=0;j<c;j+=16) {
++                if(peaks[r][j/16]<cutoff)continue;
++                uint32x4_t mask[4];
++                for(int i=0;i<4;i++)mask[i]=vcgeq_f32(vabsq_f32(vld1q_f32(y+j+4*i)),vdupq_n_f32(cutoff));
++                uint64_t hits=pack_mask(mask);
++                while(hits) {
++                    int bit=__builtin_ctzll(hits);
++                    int k=j+(bit>>2);
++                    y[k]=exact(p,k);
++                    peak=std::max(peak,std::fabs(y[k]));
++                    hits&=~(uint64_t(15)<<bit);
++                }
++            }
++            gain[r]=peak>0.f?127.f/peak:0.f;
++            scales[row]=peak/127.f;
++        }
++        for(int r=0;r<rows;r++) {
++            const int row=base+r;
++            const float *p=x+row*c;
++            float *y=tmp+r*c,*out=dst+row*c;
++            for(int j=0;j<c;j+=16) {
++                uint32x4_t near[4];
++                for(int i=0;i<4;i++) {
++                    auto v=vmulq_n_f32(vld1q_f32(y+j+4*i),gain[r]);
++                    auto q=vrndnq_f32(v);
++                    near[i]=vcgeq_f32(vabdq_f32(v,q),vdupq_n_f32(.499f));
++                    vst1q_f32(out+j+4*i,vaddq_f32(q,vdupq_n_f32(0.f)));
++                }
++                if(vmaxvq_u32(vorrq_u32(vorrq_u32(near[0],near[1]),vorrq_u32(near[2],near[3])))) {
++                    uint64_t hits=pack_mask(near);
++                    while(hits) {
++                        int bit=__builtin_ctzll(hits);
++                        int k=j+(bit>>2);
++                        out[k]=float(int(std::nearbyint(exact(p,k)*gain[r])));
++                        hits&=~(uint64_t(15)<<bit);
++                    }
++                }
++            }
++        }
++    }
++    return true;
++}
+diff --git a/src/kernels/mac8-gates.h b/src/kernels/mac8-gates.h
+new file mode 100644
+index 0000000..c2f710a
+--- /dev/null
++++ b/src/kernels/mac8-gates.h
+@@ -0,0 +1,48 @@
++#pragma once
++#include <cstring>
++#include <vector>
++#include "mac8.h"
++namespace irodori::mac8 {
++// A BLAS revision or a different ARM chip may have a different FMA
++// reduction order. Check the first real use of each shape against the
++// older NEON path, on this thread. Store decisions only, never audio,
++// inputs or floating-point results. This is a runtime tripwire, not a
++// proof of associativity. Check full utterances separately on each CPU.
++struct Shape {
++    int path,m,n,k,lanes,kind;
++    bool same(const Shape &b) const {
++        return path==b.path && m==b.m && n==b.n && k==b.k && lanes==b.lanes && kind==b.kind;
++    }
++};
++struct Decision {Shape shape;bool ok;};
++struct OrderHistory {
++    Decision recent[96]{};
++    size_t inserted=0;
++};
++inline thread_local OrderHistory history;
++template<class Fast,class Plain>
++static void gated(int group,const Shape &shape,float *dst,size_t size,Fast fast,Plain plain) {
++    auto &h=history;
++    size_t count=h.inserted<96?h.inserted:96;
++    for(size_t j=0;j<count;++j) {
++        const auto &e=h.recent[(h.inserted-1-j)%96];
++        if(!e.shape.same(shape))continue;
++        if(e.ok)fast(dst);
++        else {
++            ++counters.calls[GateFallback][group];
++            plain(dst);
++        }
++        return;
++    }
++    ++counters.calls[GateCheck][group];
++    fast(dst);
++    std::vector<float> expected(size);
++    plain(expected.data());
++    const bool ok=std::memcmp(expected.data(),dst,size*sizeof(float))==0;
++    if(!ok) {
++        ++counters.calls[GateMismatch][group];
++        std::memcpy(dst,expected.data(),size*sizeof(float));
++    }
++    h.recent[(h.inserted++)%96]=Decision{shape,ok};
++}
++}
+diff --git a/src/kernels/mac8-gather.h b/src/kernels/mac8-gather.h
+new file mode 100644
+index 0000000..4a78648
+--- /dev/null
++++ b/src/kernels/mac8-gather.h
+@@ -0,0 +1,38 @@
++#pragma once
++// An interior row has seven contributions. Share each weight scale over R
++// rows. Independent accumulators retain the original sequence of FMAs.
++template<int R,int V>
++static inline void gather_rows(const float *dots,const float *weights,const float *bias,const float *scales,
++                               int c,int d,float *out) {
++    const int stride=7*c;
++    for(int o=0;o<c;o+=4*V) {
++        float32x4_t acc[R][V];
++        for(int k=0;k<V;++k) {
++            const auto b=vld1q_f32(bias+o+4*k);
++            for(int r=0;r<R;++r)acc[r][k]=b;
++        }
++        auto tap=[&](int j) {
++            float32x4_t ws[V];
++            for(int k=0;k<V;++k)ws[k]=vld1q_f32(weights+j*c+o+4*k);
++            for(int r=0;r<R;++r) {
++                const float *p=dots+(j*d+r)*stride+j*c+o;
++                const float x=scales[d*j+r];
++                for(int k=0;k<V;++k)
++                    acc[r][k]=vfmaq_f32(acc[r][k],vld1q_f32(p+4*k),vmulq_n_f32(ws[k],x));
++            }
++        };
++        #pragma clang loop unroll(disable)
++        for(int j=0;j<7;++j) tap(j);
++        for(int r=0;r<R;++r) for(int k=0;k<V;++k)
++            vst1q_f32(out+r*c+o+4*k,acc[r][k]);
++    }
++}
++
++template<int R,int V>
++static int interior(int r,int end,int from,const float *sums,const float *weights,
++                    const float *bias,const float *scales,int c,int d,float *out) {
++    int i=r;
++    for(;i+R<=end;i+=R)
++        gather_rows<R,V>(sums+(i-3*d-from)*7*c,weights,bias,scales+i-3*d,c,d,out+(i-r)*c);
++    return i-r;
++}
+diff --git a/src/kernels/mac8-half.h b/src/kernels/mac8-half.h
+new file mode 100644
+index 0000000..ae7286e
+--- /dev/null
++++ b/src/kernels/mac8-half.h
+@@ -0,0 +1,79 @@
++#pragma once
++// Reorder only the independent chains of a half-weight, float-input
++// dot. Reconstitute the same Q8_0 -> F16 values used by the plain path.
++static void input_chains(const float *x,int rows,int padded,int dim,float *a) {
++    const int depth=dim/8,step=padded*depth;
++    for(int r=0;r<rows;++r) {
++        for(int i=0;i<dim;i+=32) {
++            const auto p=vld4q_f32(x+r*dim+i),q=vld4q_f32(x+r*dim+i+16);
++            for(int j=0;j<4;j++) {
++                vst1q_f32(a+j*step+r*depth+i/8,vuzp1q_f32(p.val[j],q.val[j]));
++                vst1q_f32(a+(j+4)*step+r*depth+i/8,vuzp2q_f32(p.val[j],q.val[j]));
++            }
++        }
++    }
++    if(padded!=rows) for(int j=0;j<8;j++)
++        std::fill(a+j*step+rows*depth,a+(j+1)*step,0.f);
++}
++
++// Four output rows at a time. Interleave half values across output rows
++// before the exact conversion to FP32; the BLAS right operand is then KxN.
++__attribute__((target("fullfp16")))
++static void weight_chains(const Packed &w,int col,int n,int dim,float *b) {
++    const int depth=dim/8,step=depth*n;
++    const auto *src=w.q8_rows();
++    const auto *base=src?nullptr:static_cast<const uint16_t *>(w.values)+col*dim;
++    for(int from=0;from<n;from+=32) {
++        const int to=std::min(n,from+32);
++        for(int i=0;i<dim;i+=32)for(int r=from;r<to;r+=4) {
++            float16x8_t factors[4];
++            if(src)for(int j=0;j<4;j++) {
++                const auto &block=src[((col+r+j)*dim+i)/32];
++                factors[j]=vreinterpretq_f16_u16(vdupq_n_u16(block.d));
++            }
++            for(int z=0;z<32;z+=8) {
++                uint16x8_t a[4];
++                for(int j=0;j<4;j++) {
++                    if(src) {
++                        const auto &block=src[((col+r+j)*dim+i)/32];
++                        auto v=vcvtq_f16_s16(vmovl_s8(vld1_s8(block.q+z)));
++                        a[j]=vreinterpretq_u16_f16(vmulq_f16(v,factors[j]));
++                    } else a[j]=vld1q_u16(base+(r+j)*dim+i+z);
++                }
++                auto pair=[&](int lane,uint16x8_t t) {
++                    float *p=b+step*lane+((i+z)/8)*n+r;
++                    auto f=vreinterpretq_f16_u16(t);
++                    vst1q_f32(p,vcvt_f32_f16(vget_low_f16(f)));
++                    vst1q_f32(p+step,vcvt_high_f32_f16(f));
++                };
++                auto l=vzip1q_u16(a[0],a[2]),h=vzip1q_u16(a[1],a[3]);
++                pair(0,vzip1q_u16(l,h)); pair(2,vzip2q_u16(l,h));
++                l=vzip2q_u16(a[0],a[2]);h=vzip2q_u16(a[1],a[3]);
++                pair(4,vzip1q_u16(l,h)); pair(6,vzip2q_u16(l,h));
++            }
++        }
++    }
++}
++
++static void chained_half(const float *x,int rows,const Packed &w,const float *bias,float *y,int first,int length) {
++    const int dim=int(w.in),cols=int(w.out),depth=dim/8,padded=(rows+15)&~15;
++    constexpr int tile=512;
++    thread_local std::vector<float> storage;
++    const size_t words=size_t(padded+tile)*dim+8*tile*padded;
++    if(storage.size()<words)storage.resize(words);
++    float *a=storage.data(),*b=a+padded*dim,*partial=b+tile*dim;
++    input_chains(x,rows,padded,dim,a);
++    for(int col=first;col<first+length;col+=tile) {
++        int n=std::min(tile,first+length-col);
++        weight_chains(w,col,n,dim,b);
++        for(int j=0;j<8;++j)
++            cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,padded,n,depth,1.f,
++                        a+j*padded*depth,depth,b+j*n*depth,n,0.f,partial+j*n*padded,n);
++        for(int r=0;r<rows;++r)for(int o=0;o<n;o+=4) {
++            auto chain=[&](int j){return vld1q_f32(partial+j*padded*n+r*n+o);};
++            auto left=vaddq_f32(vaddq_f32(chain(0),chain(1)),vaddq_f32(chain(2),chain(3)));
++            auto right=vaddq_f32(vaddq_f32(chain(4),chain(5)),vaddq_f32(chain(6),chain(7)));
++            vst1q_f32(y+r*cols+col+o,vaddq_f32(vld1q_f32(bias+col+o),vaddq_f32(left,right)));
++        }
++    }
++}
+diff --git a/src/kernels/mac8.h b/src/kernels/mac8.h
+new file mode 100644
+index 0000000..40cb220
+--- /dev/null
++++ b/src/kernels/mac8.h
+@@ -0,0 +1,24 @@
++#pragma once
++#include <cstddef>
++
++namespace irodori::mac8 {
++// Choose the profile before dispatching any workers. The application
++// supplies 500 with one thread, or 1500 for a foreground run on two.
++inline int trial=0;
++inline bool detail=false;
++inline bool enabled() {return trial==500;}
++inline bool reuse_speaker() {return enabled();}
++// A ten-token input pays back layout conversion on the SE 2. The
++// foreground pair keeps the existing short NEON path through 11 tokens.
++inline constexpr int halfThreshold(int threads) {return threads==2?12:10;}
++inline constexpr int attentionThreshold=128;
++inline constexpr int attentionBlock=256;
++inline constexpr int softmaxRows=4;
++inline constexpr int activationRows=16;
++inline constexpr int fullWidthRows=256;
++enum Slice { SpeakerHit, SpeakerMiss, GateCheck, GateMismatch, GateFallback, Slices };
++struct Counters {
++    long calls[Slices][2]{};
++};
++inline thread_local Counters counters;
++}
+diff --git a/src/kernels/plain.cpp b/src/kernels/plain.cpp
+index ad6914c..6489059 100644
+--- a/src/kernels/plain.cpp
++++ b/src/kernels/plain.cpp
+@@ -1,16 +1,68 @@
+ // The kernels in plain C++, for any CPU: the reference the others are tested against.
+ 
+ #include <algorithm>
++#include "kernels/reader-progress.h"
+ #include <cmath>
++#include <memory>
+ #include <stdexcept>
++#include <chrono>
++#include <cstdio>
++#include <cstring>
++#if defined(__aarch64__)
++#include <arm_neon.h>
++#include <Accelerate/Accelerate.h>
++#include "se2-fc.h"
++#include "reader-map.h"
++#endif
++#include "parallel.h"
++#include "kernels/reader-reuse.h"
+ 
+ #include "gguf.h"
+ #include "kernels.h"
+ #include "numeric.h"
++#include "se2-profile.h"
++#include "mac8.h"
++#include "mac8-gates.h"
+ 
+ namespace irodori {
++bool reader_group(const float *,int64_t,const Packed *const *,const float *const *,float *const *,int);
+ 
+ namespace {
++using Tick = std::chrono::steady_clock;
++static int experiment = 0;
++static bool fast_packing = false;
++static bool compact_halves = false;
++static thread_local bool profiling = false;
++static thread_local double seconds_by_stage[6];
++enum { NORMAL, TRANSPOSE, INPUT, SNAKE, BIAS, OTHER };
++struct Profile {
++    int stage;
++    Tick::time_point start;
++    explicit Profile(int n) : stage(n), start(profiling ? Tick::now() : Tick::time_point{}) {}
++    ~Profile() {
++        if (profiling) seconds_by_stage[stage] += std::chrono::duration<double>(Tick::now() - start).count();
++    }
++};
++
++int32_t dot8(const int8_t *a, const int8_t *b, int64_t n) {
++    int32_t s = 0;
++    int64_t i = 0;
++#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++    if (experiment >= 2) {
++        int32x4_t x = vdupq_n_s32(0), y = x;
++        for (; i + 32 <= n; i += 32) {
++            x = vdotq_s32(x, vld1q_s8(a + i), vld1q_s8(b + i));
++            y = vdotq_s32(y, vld1q_s8(a + i + 16), vld1q_s8(b + i + 16));
++        }
++        for (; i + 16 <= n; i += 16) x = vdotq_s32(x, vld1q_s8(a + i), vld1q_s8(b + i));
++        s = vaddvq_s32(vaddq_s32(x, y));
++    }
++#elif defined(__aarch64__)
++#error Dot product must be enabled for this iPad experiment
++#endif
++    for (; i<n; ++i) s += int32_t(a[i]) * b[i];
++    return s;
++}
+ 
+ // Eight running sums in a fixed order, which the compiler may vectorize without reassociating.
+ float dot(const float * a, const float * b, int64_t n) {
+@@ -30,14 +82,29 @@ void source_row(const Source & w, int64_t tap, int64_t o, float * row) {
+     } else if (w.type == DType::F16) {
+         const uint16_t * h = static_cast<const uint16_t *>(w.data) + at;
+         for (int64_t i = 0; i < w.in; i++) row[i] = f16_to_f32(h[i]);
++    } else if (w.type == DType::Q4_K) {
++        q4k_read(w.data,at,w.in,row);
+     } else {
+         const Q8Block * b = static_cast<const Q8Block *>(w.data) + at / kQ8Block;
++#if defined(__aarch64__)
++        if (fast_packing && w.in%kQ8Block==0) {
++            for (int64_t i=0;i<w.in;i+=kQ8Block,++b) {
++                const float scale=f16_to_f32(b->d);
++                for(int j=0;j<kQ8Block;++j) row[i+j]=scale*b->q[j];
++            }
++            return;
++        }
++#endif
+         for (int64_t i = 0; i < w.in; i++) row[i] = f16_to_f32(b[i / kQ8Block].d) * b[i / kQ8Block].q[i % kQ8Block];
+     }
+ }
+ 
+ int64_t blocks(int64_t in) { return (in + kBlock - 1) / kBlock; }
+ 
++#if defined(__aarch64__)
++float quantize_neon(const float *,int64_t,int8_t *);
++#endif
++
+ // The file's layout, [tap][out][in], read in place for F32 and F16 weights; F16 from Q8_0, BF16 and int8 copied so,
+ // int8's rows padded with zeros to whole blocks, a scale each.
+ void pack(const Source & w, Format format, Packed & p) {
+@@ -46,32 +113,108 @@ void pack(const Source & w, Format format, Packed & p) {
+     p.out = w.out;
+     p.k = w.k;
+     const int64_t rows = w.k * w.out;
++#if defined(__APPLE__) && defined(__aarch64__)
++    if (compact_halves && format==Format::F16 && w.type==DType::Q8_0 &&
++        w.k==1 && w.in%kQ8Block==0 && w.out%4==0) {
++        const auto *blocks=static_cast<const Q8Block*>(w.data);
++        if(auto *file=ReaderMap::active()){
++            p.borrowed=blocks;
++            file->borrowed+=size_t(rows*w.in/kQ8Block)*sizeof(Q8Block);
++        } else p.half_source.assign(blocks,blocks+rows*w.in/kQ8Block);
++        p.values=nullptr;
++        return;
++    }
++#endif
+     if ((format == Format::F32 && w.type == DType::F32) || (format == Format::F16 && w.type == DType::F16)) {
+         p.values = w.data;
+         return;
+     }
+     if (format == Format::F32) throw std::logic_error("an F32 weight is packed from F32 alone");
+     std::vector<float> row((size_t) w.in);
++    size_t packed_bytes;
+     if (format == Format::F16 || format == Format::BF16) {
+-        p.store.reset(new uint8_t[(size_t) (rows * w.in) * 2]);
++        p.store.reset(new uint8_t[packed_bytes = (size_t) (rows * w.in) * 2]);
+         uint16_t * dst = reinterpret_cast<uint16_t *>(p.store.get());
+         for (int64_t r = 0; r < rows; r++) {
+             source_row(w, r / w.out, r % w.out, row.data());
++#if defined(__aarch64__)
++            if (fast_packing && format==Format::F16 && w.in%8==0) {
++                for (int64_t i=0;i<w.in;i+=8) {
++                    auto lo=vcvt_f16_f32(vld1q_f32(row.data()+i));
++                    auto h=vcvt_high_f16_f32(lo,vld1q_f32(row.data()+i+4));
++                    vst1q_u16(dst+r*w.in+i,vreinterpretq_u16_f16(h));
++                }
++                continue;
++            }
++#endif
+             for (int64_t i = 0; i < w.in; i++) dst[r * w.in + i] = format == Format::F16 ? f16_bits(row[(size_t) i]) : bf16_bits(row[(size_t) i]);
+         }
+     } else {
+         const int64_t padded = blocks(w.in) * kBlock;
+-        p.store.reset(new uint8_t[(size_t) (rows * padded)]());
++        p.store.reset(new uint8_t[packed_bytes = (size_t) (rows * padded)]());
+         p.scales.resize((size_t) rows);
+         int8_t * dst = reinterpret_cast<int8_t *>(p.store.get());
++        p.exact_sgemm = w.in <= 8192;
+         for (int64_t r = 0; r < rows; r++) {
+             source_row(w, r / w.out, r % w.out, row.data());
+-            p.scales[(size_t) r] = quantize(row.data(), w.in, dst + r * padded);
++#if defined(__aarch64__)
++            if (fast_packing) p.scales[r]=quantize_neon(row.data(),w.in,dst+r*padded);
++            else
++#endif
++                p.scales[(size_t) r] = quantize(row.data(), w.in, dst + r * padded);
++#if defined(__aarch64__)
++            if (p.exact_sgemm && w.in>1024) {
++                uint32x4_t sums=vdupq_n_u32(0);
++                for (int i=0; i<padded; i+=16) {
++                    auto a=vreinterpretq_u8_s8(vabsq_s8(vld1q_s8(dst+r*padded+i)));
++                    sums=vpadalq_u16(sums,vpaddlq_u8(a));
++                }
++                if (vaddvq_u32(sums)>(1u<<17)) p.exact_sgemm=false;
++            }
++#else
++            p.exact_sgemm=false;
++#endif
+         }
+     }
+     p.values = p.store.get();
++#if defined(__APPLE__) && defined(__aarch64__)
++    if(auto *file=ReaderMap::active();file && packed_bytes>=65536){
++        p.mapped=file->save(p.store.get(),packed_bytes);
++        p.values=p.mapped.get();
++        p.store.reset();
++    }
++#endif
+ }
+ 
++#if defined(__aarch64__)
++#include "reader-scalar.h"
++float quantize_neon(const float *v,int64_t n,int8_t *out) {
++    if((experiment==59 || experiment>=70) && n%16==0 && n<=16384) return quant16(v,int(n),out);
++    int64_t i=0;
++    float32x4_t largest=vdupq_n_f32(0);
++    for (;i+4<=n;i+=4) largest=vmaxnmq_f32(largest,vabsq_f32(vld1q_f32(v+i)));
++    float most=vmaxnmvq_f32(largest);
++    for (;i<n;++i) most=std::fmax(most,std::fabs(v[i]));
++    const float inverse=most>0 ? 127.0f/most : 0.0f;
++    i=0;
++    for (;i+16<=n;i+=16) {
++        auto q=[&](int d){return vqmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v+i+d),inverse)));};
++        auto lo=vqmovn_s16(vcombine_s16(q(0),q(4)));
++        auto hi=vqmovn_s16(vcombine_s16(q(8),q(12)));
++        vst1q_s8(out+i,vcombine_s8(lo,hi));
++    }
++    for(;i<n;++i) out[i]=(int8_t)std::nearbyint(v[i]*inverse);
++    return most/127.0f;
++}
++#endif
++struct CachedWideWeights {
++    const int8_t *src;
++    size_t size;
++    std::vector<float> packed;
++};
++static thread_local std::vector<CachedWideWeights> wideCache;
++static thread_local size_t cachedFloats=0;
++
+ /** The input of a product as the weight's format takes it: float32 (rounded to BF16 for BF16), or int8 rows. */
+ struct Input {
+     std::vector<float> rounded;
+@@ -80,7 +223,9 @@ struct Input {
+     const float * x;
+     int64_t in, padded;
+ 
+-    Input(const Packed & w, const float * x_in, int64_t t) : x(x_in), in(w.in), padded(blocks(w.in) * kBlock) {
++    Input(const Packed &w, const float *x_in) : x(x_in), in(w.in), padded(blocks(w.in)*kBlock) {}
++    Input(const Packed & w, const float * x_in, int64_t t) : Input(w,x_in) {
++        Profile time(INPUT);
+         if (w.format == Format::BF16) {
+             rounded.resize((size_t) (t * in));
+             for (int64_t i = 0; i < t * in; i++) rounded[(size_t) i] = bf16_value(bf16_bits(x_in[i]));
+@@ -88,16 +233,272 @@ struct Input {
+         } else if (w.format == Format::Int8) {
+             q.assign((size_t) (t * padded), 0);
+             scales.resize((size_t) t);
+-            for (int64_t r = 0; r < t; r++) scales[(size_t) r] = quantize(x_in + r * in, in, &q[(size_t) (r * padded)]);
++            auto quant_row = [&](int64_t r) {
++#if defined(__aarch64__)
++                if (experiment >= 11) {
++                    scales[(size_t)r]=quantize_neon(x_in+r*in,in,q.data()+r*padded);
++                    return;
++                }
++#endif
++                scales[(size_t) r] = quantize(x_in + r * in, in, &q[(size_t)(r*padded)]);
++            };
++            if (experiment >= 5 && t*in >= 65536) {
++                parallel_for((t+63)/64, [&](int64_t b) { for(int64_t r=b*64;r<std::min(t,(b+1)*64);++r) quant_row(r); });
++            } else {
++                for(int64_t r=0;r<t;++r) quant_row(r);
++            }
+         }
+     }
+ };
+ 
++#if defined(__aarch64__)
++void se2_gemm(int rows, int cols, int k, const float *x, int ldx, const float *w, int ldw,
++              float *sums, int ldy) {
++    se2_profile::Timer timer(profiling ? se2_profile::CodecBLAS : se2_profile::OtherBLAS, double(rows)*cols*k);
++    cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasTrans,rows,cols,k,1.f,x,ldx,w,ldw,0.f,sums,ldy);
++}
++
++void pin_blas_on_this_worker() {
++    // The Accelerate thread setting is attached to the calling thread.
++    if (__builtin_available(iOS 18.0, macOS 15.0, *)) {
++        thread_local const bool pinned = BLASSetThreading(BLAS_THREADING_SINGLE_THREADED) == 0
++                                      && BLASGetThreading() == BLAS_THREADING_SINGLE_THREADED;
++        if (!pinned) std::terminate(); // Trial only: do not silently allow oversubscription.
++    }
++}
++#endif
++
+ /**
+  * y[n * stride + o] += tap `tap`'s product with input row r, for each (r, n) of `pairs`; int8 adds the row's integer sum
+  * times its two scales, as the AVX-512 kernels do.
+  */
+-void product(const Packed & w, const Input & in, int64_t tap, const std::vector<std::pair<int64_t, int64_t>> & pairs, float * y, int64_t stride) {
++void product(const Packed & w, const Input & in, int64_t tap, const std::vector<std::pair<int64_t, int64_t>> & pairs, float * y, int64_t stride, int stage) {
++    Profile time(stage);
++    se2_profile::Timer components(w.format!=Format::Int8 ? se2_profile::FloatDot :
++                                 (w.in>1024 && pairs.size()>=32 ? se2_profile::Wide : se2_profile::SmallDot),
++                                 double(pairs.size())*w.in*w.out);
++    auto int_product = [&](int64_t begin, int64_t end, int64_t lo, int64_t hi) {
++        for (int64_t o = lo; o < hi; ++o) {
++            const int64_t r = tap*w.out + o;
++            const auto *wq = static_cast<const int8_t *>(w.values) + r*in.padded;
++            const float scale = w.scales[(size_t)r];
++            int64_t j=begin;
++#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++            if (experiment >= 4 && in.in == in.padded) {
++                for (; j+4<=end; j+=4) {
++                    int32x4_t v0=vdupq_n_s32(0), v1=v0, v2=v0, v3=v0;
++                    const int8_t *p0=in.q.data()+pairs[j].first*in.padded;
++                    const int8_t *p1=in.q.data()+pairs[j+1].first*in.padded;
++                    const int8_t *p2=in.q.data()+pairs[j+2].first*in.padded;
++                    const int8_t *p3=in.q.data()+pairs[j+3].first*in.padded;
++                    for (int64_t i=0;i<in.in;i+=16) {
++                        const auto ww=vld1q_s8(wq+i);
++                        v0=vdotq_s32(v0,vld1q_s8(p0+i),ww);
++                        v1=vdotq_s32(v1,vld1q_s8(p1+i),ww);
++                        v2=vdotq_s32(v2,vld1q_s8(p2+i),ww);
++                        v3=vdotq_s32(v3,vld1q_s8(p3+i),ww);
++                    }
++                    int32_t sums[4]={vaddvq_s32(v0),vaddvq_s32(v1),vaddvq_s32(v2),vaddvq_s32(v3)};
++                    for(int d=0;d<4;++d) {
++                        auto [src,n] = pairs[j+d];
++                        y[n*stride+o] = std::fma((float)sums[d],scale*in.scales[src],y[n*stride+o]);
++                    }
++                }
++            }
++#endif
++            for (; j<end; ++j) {
++                const auto [src, n] = pairs[j];
++                const int8_t *xq = &in.q[(size_t)(src*in.padded)];
++                const auto sum = dot8(xq, wq, in.in);
++                y[n * stride + o] = std::fma((float)sum, scale * in.scales[(size_t)src], y[n * stride + o]);
++            }
++        }
++    };
++    if (experiment && w.format == Format::Int8) {
++        const int64_t n = pairs.size();
++#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
++        // For <=1024 signed int8 products, even the worst-case absolute sum fits exactly
++        // in float32. Keep the original int8 scales and tap accumulation order.
++        const bool direct = experiment == 18 && stage == NORMAL && w.out % 4 == 0 &&
++                            in.in == in.padded && in.in >= 32;
++        const bool tiled = experiment == 19 || experiment == 20 || experiment == 21;
++        if (!direct && experiment >= 9 && in.in > 1024 && in.in <= 8192 && n >= 32 && w.out >= 32) {
++            // Compute integer-exact partial dot products then add those into a wider integer.
++            // In contrast to scaling the partial floats, this keeps the original rounding.
++            const int dim=int(in.in), cols=int(w.out);
++            constexpr int segment=1024;
++            const int rowBlock = tiled && threads() > 1 ? 96 : 256;
++            const int width=(dim+segment-1)/segment;
++            const auto *wq=static_cast<const int8_t *>(w.values)+tap*w.out*in.padded;
++            const size_t weightSize=size_t(dim)*cols;
++            std::vector<float> temporary;
++            const float *packed=nullptr;
++            if ((experiment == 12 || experiment == 14) && w.k==1) {
++                for (const auto &entry:wideCache) {
++                    if (entry.src==wq && entry.size==weightSize) {packed=entry.packed.data(); break;}
++                }
++            }
++            if (!packed) {
++                std::vector<float> *target=&temporary;
++                if ((experiment == 12 || experiment == 14) && w.k==1 && (weightSize+cachedFloats)*4 <= 64*1024*1024) {
++                    wideCache.push_back({wq,weightSize,{}});
++                    target=&wideCache.back().packed;
++                    cachedFloats+=weightSize;
++                }
++                target->resize(weightSize);
++                packed=target->data();
++                for(int seg=0;seg<width;++seg) {
++                    const int offset=seg*segment, k=std::min(segment,dim-offset);
++                    float *wpacked=target->data()+size_t(offset)*cols;
++                    for(int o=0;o<cols;++o) for(int j=0;j<k;++j) wpacked[o*k+j]=wq[o*in.padded+offset+j];
++                }
++            }
++            std::vector<float> local_xf, local_block;
++            std::vector<int32_t> local_accu;
++            auto run_tile = [&](int64_t tile) {
++                if (tiled) pin_blas_on_this_worker();
++                const int64_t i=tile*rowBlock;
++                const int rows=int(std::min<int64_t>(rowBlock,n-i));
++                thread_local std::vector<float> cache_xf, cache_block;
++                thread_local std::vector<int32_t> cache_accu;
++                auto &xf = tiled ? cache_xf : local_xf;
++                auto &block = tiled ? cache_block : local_block;
++                auto &accu = tiled ? cache_accu : local_accu;
++                xf.resize(size_t(segment)*rows);
++                block.resize(size_t(cols)*rows);
++                accu.resize(size_t(cols)*rows);
++                std::fill_n(accu.data(),size_t(rows)*cols,0);
++                for(int seg=0;seg<width;++seg) {
++                    const int offset=seg*segment, k=std::min(segment,dim-offset);
++                    for(int r=0;r<rows;++r) {
++                        const auto *x=in.q.data()+pairs[i+r].first*in.padded+offset;
++                        for(int j=0;j<k;++j) xf[r*k+j]=x[j];
++                    }
++                    se2_gemm(rows,cols,k,xf.data(),k,packed+size_t(offset)*cols,k,block.data(),cols);
++                    const int z=rows*cols;
++                    int j=0;
++                    for(;j+4<=z;j+=4) vst1q_s32(accu.data()+j,
++                        vaddq_s32(vld1q_s32(accu.data()+j),vcvtq_s32_f32(vld1q_f32(block.data()+j))));
++                    for(;j<z;++j) accu[j]+=int32_t(block[j]);
++                }
++                for(int r=0;r<rows;++r) {
++                    const auto [src,dst]=pairs[i+r];
++                    float *yy=y+dst*stride;
++                    const float *ws=w.scales.data()+tap*w.out;
++                    const float xs=in.scales[src];
++                    int o=0;
++                    for(;o+4<=cols;o+=4) {
++                        const auto scale=vmulq_n_f32(vld1q_f32(ws+o),xs);
++                        const auto val=vcvtq_f32_s32(vld1q_s32(accu.data()+r*cols+o));
++                        vst1q_f32(yy+o,vfmaq_f32(vld1q_f32(yy+o),val,scale));
++                    }
++                    for(;o<cols;++o) yy[o]=std::fma(float(accu[r*cols+o]),ws[o]*xs,yy[o]);
++                }
++            };
++            const int64_t jobs = (n+rowBlock-1)/rowBlock;
++            if (tiled && threads() > 1 && jobs > 1) parallel_for(jobs, run_tile);
++            else for (int64_t j=0;j<jobs;++j) run_tile(j);
++            return;
++        }
++        if (!direct && experiment >= 7 && in.in <= 1024 && in.in >= 32 && n >= 64 && w.out >= 32) {
++            const int dim=int(in.in), cols=int(w.out);
++            const auto *wq=static_cast<const int8_t *>(w.values)+tap*w.out*in.padded;
++            std::vector<float> wf(size_t(dim)*cols);
++            for (int o=0;o<cols;++o) for(int k=0;k<dim;++k) wf[o*dim+k]=wq[o*in.padded+k];
++            const int64_t rows_per_job = tiled && threads() > 1 ? 96 : 256;
++            std::vector<float> local_xf, local_sums;
++            auto run_tile = [&](int64_t tile) {
++                if (tiled) pin_blas_on_this_worker();
++                const int64_t i=tile*rows_per_job;
++                const int rows=int(std::min(rows_per_job,n-i));
++                thread_local std::vector<float> cache_xf, cache_sums;
++                auto &xf = tiled ? cache_xf : local_xf;
++                auto &sums = tiled ? cache_sums : local_sums;
++                xf.resize(size_t(dim)*rows);
++                sums.resize(size_t(cols)*rows);
++                for(int r=0;r<rows;++r) {
++                    const auto* xq=in.q.data()+pairs[i+r].first*in.padded;
++                    for(int k=0;k<dim;++k) xf[r*dim+k]=xq[k];
++                }
++                se2_gemm(rows,cols,dim,xf.data(),dim,wf.data(),dim,sums.data(),cols);
++                for(int r=0;r<rows;++r) {
++                    const auto [src,dst]=pairs[i+r];
++                    float *yy=y+dst*stride;
++                    const float *ws=w.scales.data()+tap*w.out;
++                    const float xs=in.scales[src];
++                    int o=0;
++                    for(;o+4<=cols;o+=4) {
++                        const auto scale=vmulq_n_f32(vld1q_f32(ws+o),xs);
++                        vst1q_f32(yy+o,vfmaq_f32(vld1q_f32(yy+o),vld1q_f32(sums.data()+r*cols+o),scale));
++                    }
++                    for(;o<cols;++o) yy[o]=std::fma(sums[r*cols+o],ws[o]*xs,yy[o]);
++                }
++            };
++            const int64_t jobs = (n+rows_per_job-1)/rows_per_job;
++            if (tiled && threads() > 1 && jobs > 1) parallel_for(jobs, run_tile);
++            else for (int64_t j=0;j<jobs;++j) run_tile(j);
++            return;
++        }
++        if ((experiment == 6 || direct) && w.out % 4 == 0 && in.in == in.padded && in.in >= 32) {
++            const int64_t groups=w.out/4, dim=in.in;
++            const auto *ww = static_cast<const int8_t *>(w.values)+tap*w.out*dim;
++            std::vector<int8_t> packed(size_t(w.out * dim));
++            for (int64_t g=0;g<groups;++g) {
++                auto *dst=packed.data()+g*dim*4;
++                for (int64_t k=0;k<dim;k+=16) {
++                    const int8_t *p=ww+g*4*dim+k;
++                    const auto a=vreinterpretq_s32_s8(vld1q_s8(p));
++                    const auto b=vreinterpretq_s32_s8(vld1q_s8(p+dim));
++                    const auto c=vreinterpretq_s32_s8(vld1q_s8(p+dim*2));
++                    const auto d=vreinterpretq_s32_s8(vld1q_s8(p+dim*3));
++                    const auto ab0=vzip1q_s32(a,b), ab1=vzip2q_s32(a,b);
++                    const auto cd0=vzip1q_s32(c,d), cd1=vzip2q_s32(c,d);
++                    auto out=[&](int i,int32x4_t v) { vst1q_s8(dst+4*k+16*i,vreinterpretq_s8_s32(v)); };
++                    out(0,vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(ab0),vreinterpretq_s64_s32(cd0))));
++                    out(1,vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(ab0),vreinterpretq_s64_s32(cd0))));
++                    out(2,vreinterpretq_s32_s64(vzip1q_s64(vreinterpretq_s64_s32(ab1),vreinterpretq_s64_s32(cd1))));
++                    out(3,vreinterpretq_s32_s64(vzip2q_s64(vreinterpretq_s64_s32(ab1),vreinterpretq_s64_s32(cd1))));
++                }
++            }
++            const int64_t block=std::max<int64_t>(1,std::min<int64_t>(64,(n+threads()*2-1)/(threads()*2)));
++            parallel_for((n+block-1)/block,[&](int64_t b){
++                for(int64_t g=0;g<groups;++g) {
++                    const auto *w4=packed.data()+g*dim*4;
++                    const auto scales=vld1q_f32(w.scales.data()+tap*w.out+g*4);
++                    for(int64_t j=b*block;j<std::min(n,(b+1)*block);++j){
++                        const auto [r,dst]=pairs[j];
++                        const auto *x=in.q.data()+r*dim;
++                        auto s0=vdupq_n_s32(0),s1=s0;
++                        for(int64_t k=0;k<dim;k+=16){
++                            const auto v=vld1q_s8(x+k);
++                            s0=vdotq_laneq_s32(s0,vld1q_s8(w4+4*k),v,0);
++                            s1=vdotq_laneq_s32(s1,vld1q_s8(w4+4*k+16),v,1);
++                            s0=vdotq_laneq_s32(s0,vld1q_s8(w4+4*k+32),v,2);
++                            s1=vdotq_laneq_s32(s1,vld1q_s8(w4+4*k+48),v,3);
++                        }
++                        auto *yy=y+dst*stride+g*4;
++                        const auto scale=vmulq_n_f32(scales,in.scales[r]);
++                        vst1q_f32(yy,vfmaq_f32(vld1q_f32(yy),vcvtq_f32_s32(vaddq_s32(s0,s1)),scale));
++                    }
++                }
++            });
++            return;
++        }
++#endif
++        if (experiment >= 3) {
++            const int64_t block = experiment >= 8
++                ? std::max<int64_t>(8,std::min<int64_t>(64,(n+threads()*2-1)/(threads()*2)))
++                : 64;
++            parallel_for((n+block-1)/block, [&](int64_t k) {
++                int_product(k*block, std::min(n,(k+1)*block), 0, w.out);
++            });
++        } else {
++            // Each block writes distinct rows. Keep the original summation order across taps.
++            const int64_t jobs = std::min<int64_t>(threads(), n);
++            parallel_for(jobs, [&](int64_t k) { int_product(k*n/jobs, (k+1)*n/jobs, 0, w.out); });
++        }
++        return;
++    }
+     static const std::vector<float> half = [] {
+         std::vector<float> v(65536);
+         for (uint32_t h = 0; h < 65536; h++) v[h] = f16_to_f32((uint16_t) h);
+@@ -128,12 +529,55 @@ void product(const Packed & w, const Input & in, int64_t tap, const std::vector<
+     }
+ }
+ 
++#if defined(__aarch64__)
++#include "se2-codec.h"
++#include "se2-ends.h"
++#include "se2-linear.h"
++#include "se2-attention.h"
++#endif
++
+ void fill_bias(float * y, int64_t rows, const float * bias, int64_t out) {
++    Profile time(BIAS);
+     for (int64_t n = 0; n < rows; n++) std::copy(bias, bias + out, y + n * out);
+ }
+ 
+ void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, int64_t dilation, float * y) {
++#if defined(__aarch64__)
++    if ((experiment>=25 || w.q8_rows()!=nullptr) && w.k==1 && w.format==Format::F16 && w.in%8==0 && w.out%4==0) {
++        half_linear(x,int(t),w,bias,y);
++        return;
++    }
++#endif
+     const Input in(w, x, t);
++#if defined(__aarch64__)
++    if (experiment>=44 && w.format==Format::Int8 && w.k==7 && dilation==1 && t>0 && t<=1000000 && in.in==in.padded) {
++        if(w.in==96 && w.out==1) {
++            output_wave(in,int(t),w,bias[0],y);
++            return;
++        }
++        if(experiment>=45 && w.in==1024 && w.out==1536 && t<=512) {
++            input_wave(in,int(t),w,bias,y);
++            return;
++        }
++    }
++    // A small batch of condition rows costs less in the single-threaded
++    // signed-byte layer. Keep the same proof of exact accumulation.
++    if(mac8::enabled() && !profiling && w.k==1 && w.format==Format::Int8 && w.exact_sgemm &&
++       t>=8 && t<64 && w.in>=256 && w.in<=1024 && w.in==in.padded && w.out>=256 && w.out%4==0) {
++        wide_linear(in,int(t),w,bias,y);
++        return;
++    }
++    if (experiment>=24 && w.k==1 && w.format==Format::Int8 && w.exact_sgemm &&
++        w.in>1024 && in.padded==w.in && w.out%4==0 && t>=(experiment>=99 ? 8 : 32)) {
++        wide_linear(in,int(t),w,bias,y);
++        return;
++    }
++    if (experiment>=22 && w.format==Format::Int8 && w.k==7 && w.in==w.out &&
++        w.in<=768 && w.in==in.padded && t>=64) {
++        tile_conv7(in.q.data(),in.scales.data(),int(t),w,bias,int(dilation),y,256,[](float*,int,int){});
++        return;
++    }
++#endif
+     const int64_t pad = (w.k - 1) * dilation / 2;
+     fill_bias(y, t, bias, w.out);
+     for (int64_t tap = 0; tap < w.k; tap++) {
+@@ -142,7 +586,7 @@ void conv1d(const float * x, int64_t t, const Packed & w, const float * bias, in
+             const int64_t src = n + tap * dilation - pad;
+             if (src >= 0 && src < t) pairs.push_back({src, n});
+         }
+-        product(w, in, tap, pairs, y, w.out);
++        product(w, in, tap, pairs, y, w.out, NORMAL);
+     }
+ }
+ 
+@@ -161,11 +605,31 @@ void linear_group(const float * x, int64_t t, const LinearOut * outs, int n, con
+         rms_norm_modulate(x, t, in, mod->eps, mod->shift, mod->scale, work);
+         src = work;
+     }
++    if (n >= 2 && n <= 4) {
++        const Packed *w[4];
++        const float *bias[4];
++        float *y[4];
++        for (int i = 0; i < n; ++i) {
++            w[i] = outs[i].w;
++            bias[i] = outs[i].bias;
++            y[i] = outs[i].y;
++        }
++        if (reader_group(src, t, w, bias, y, n)) return;
++    }
+     for (int i = 0; i < n; i++) conv1d(src, t, *outs[i].w, outs[i].bias, 1, outs[i].y);
+ }
+ 
+ void conv_transpose(const float * x, int64_t t, const Packed & w, const float * bias, int64_t stride, float * y) {
+     const Input in(w, x, t);
++#if defined(__aarch64__)
++    const bool phases=experiment==26 || experiment>=30;
++    const int width=experiment>=34 ? 1536 : (experiment>=32 ? 384 : 768);
++    if (phases && w.format==Format::Int8 && w.in==in.padded && w.in<=width && w.exact_sgemm &&
++        w.out%4==0 && w.k==2*stride && stride%2==0 && t>0) {
++        tile_up(in,int(t),w,bias,int(stride),y);
++        return;
++    }
++#endif
+     const int64_t pad = stride / 2, n_out = t * stride;
+     fill_bias(y, n_out, bias, w.out);
+     // Output sample n gets tap n - f * s + pad of each input frame f that reaches it.
+@@ -175,36 +639,114 @@ void conv_transpose(const float * x, int64_t t, const Packed & w, const float *
+             const int64_t n = f * stride + tap - pad;
+             if (n >= 0 && n < n_out) pairs.push_back({f, n});
+         }
+-        product(w, in, tap, pairs, y, w.out);
++        product(w, in, tap, pairs, y, w.out, TRANSPOSE);
+     }
+ }
+ 
+ void snake(const float * x, float * y, int64_t t, int64_t c, const float * alpha, const float * inv_alpha) {
+-    for (int64_t n = 0; n < t; n++) {
++    Profile time(SNAKE);
++#if defined(__aarch64__)
++    if ((experiment==60 || experiment>=70) && c%4==0 && c>0 && c<=2048 && t<1000000) {
++        sine4(x,y,int(t),int(c),alpha,inv_alpha);
++        return;
++    }
++    if ((experiment == 10 || experiment == 16 || experiment == 20) && t*c >= 8192 && c <= 2048) {
++        const int64_t blockRows=std::min<int64_t>(128,std::max<int64_t>(8,8192/c));
++        std::vector<float> packbuf(size_t(blockRows*c)), sinbuf(size_t(blockRows*c));
++        for (int64_t base=0;base<t;base+=blockRows) {
++            const int64_t rows=std::min(blockRows,t-base);
++            const int count=int(rows*c);
++            for (int64_t n=0;n<rows;++n)
++                for (int64_t j=0;j<c;++j) packbuf[n*c+j]=x[(base+n)*c+j]*alpha[j];
++            vvsinf(sinbuf.data(),packbuf.data(),&count);
++            for (int64_t n=0;n<rows;++n) for (int64_t j=0;j<c;++j) {
++                const float a=sinbuf[n*c+j];
++                y[(base+n)*c+j]=x[(base+n)*c+j]+a*a*inv_alpha[j];
++            }
++        }
++        return;
++    }
++#endif
++    auto row = [&](int64_t n) {
+         const float * xn = x + n * c;
+         float * yn = y + n * c;
+         for (int64_t i = 0; i < c; i++) {
+             const float s = std::sin(xn[i] * alpha[i]);
+             yn[i] = xn[i] + s * s * inv_alpha[i];
+         }
++    };
++    if (experiment >= 5 && t*c >= 65536) {
++        parallel_for((t+63)/64, [&](int64_t b) { for(int64_t n=b*64;n<std::min(t,(b+1)*64);++n) row(n); });
++    } else {
++        for (int64_t n=0;n<t;++n) row(n);
+     }
+ }
+ 
+ void snake_conv1d(const float * x, int64_t t, const Snake & s, float * work, const Packed & w, const float * bias,
+                   int64_t dilation, float * y) {
++#if defined(__aarch64__)
++    if(experiment>=46 && w.format==Format::Int8 && t>0 && t<=1000000 &&
++       w.k==7 && dilation==1 && w.in==96 && w.out==1) {
++        auto in=activated_input(x,int(t),s,w);
++        output_wave(in,int(t),w,bias[0],y);
++        return;
++    }
++#endif
+     snake(x, work, t, w.in, s.alpha, s.inv_alpha);
+     conv1d(work, t, w, bias, dilation, y);
+ }
+ 
+ void snake_conv_transpose(const float * x, int64_t t, const Snake & s, float * work, const Packed & w, const float * bias,
+                           int64_t stride, float * y) {
++#if defined(__aarch64__)
++    se2_profile::Scope group(w.in==192?se2_profile::Up192:w.in==384?se2_profile::Up384:w.in==768?se2_profile::Up768:se2_profile::Up1536);
++    if(experiment>=46 && w.format==Format::Int8 && w.exact_sgemm && t>0 && t<100000 &&
++       w.in%32==0 && w.in<=1536 && w.out%4==0 && w.k==2*stride && stride%2==0) {
++        auto in=activated_input(x,int(t),s,w);
++        tile_up(in,int(t),w,bias,int(stride),y);
++        return;
++    }
++#endif
+     snake(x, work, t, w.in, s.alpha, s.inv_alpha);
+     conv_transpose(work, t, w, bias, stride, y);
+ }
+ 
+ float * residual_units(float * x, int64_t t, const ResidualUnit * us, int n, float * work) {
+     for (int j = 0; j < n; j++) {
++        reader::checkpoint("residual");
+         const ResidualUnit & u = us[j];
++#if defined(__aarch64__)
++        if((experiment==91 || experiment==164 || experiment==165 || experiment==167) &&
++           work!=x && threads()==2 && !in_parallel() && t>=256 && u.conv1->in>=384 && u.conv1->in<=768 &&
++           u.conv1->k==7 && u.conv2->k==1 && u.conv1->out==u.conv1->in && u.conv2->in==u.conv1->in &&
++           u.conv2->out==u.conv1->in && u.conv1->in%32==0 && u.conv1->format==Format::Int8 && u.conv2->format==Format::Int8) {
++            // Timed separately. Both halves read the original halo for this
++            // residual unit and only publish non-overlapping central rows.
++            const int64_t c=u.conv1->in;
++            std::copy_n(x,t*c,work);
++            parallel_for(2,[&](int64_t part) {
++                int64_t lo=t*part/2,hi=t*(part+1)/2;
++                int64_t from=std::max<int64_t>(0,lo-u.dilation*3),to=std::min<int64_t>(t,hi+u.dilation*3);
++                thread_local std::vector<float> block;
++                block.assign(work+from*c,work+to*c);
++                if(!tile_residual(block.data(),int(to-from),u)) std::terminate();
++                std::copy_n(block.data()+(lo-from)*c,(hi-lo)*c,x+lo*c);
++            });
++            continue;
++        }
++        if (experiment>=23 && tile_residual(x,int(t),u)) continue;
++#endif
++        if (experiment >= 15 && x != work && u.conv2->out == u.conv1->in) {
++            const size_t count=size_t(t)*u.conv2->out;
++            // Work is already the size of a full codec layer. Its first use is dead
++            // after conv1, so reuse it for conv2 rather than allocating a second output.
++            // conv1 writes its entire destination, so h need not start zeroed.
++            std::unique_ptr<float[]> h(new float[size_t(t)*u.conv1->out]);
++            snake_conv1d(x,t,u.snake1,work,*u.conv1,u.bias1,u.dilation,h.get());
++            snake_conv1d(h.get(),t,u.snake2,h.get(),*u.conv2,u.bias2,1,work);
++            for (size_t i=0;i<count;++i) x[i]+=work[i];
++            continue;
++        }
+         std::vector<float> h((size_t) (t * u.conv1->out)), a((size_t) (t * u.conv2->out));
+         snake_conv1d(x, t, u.snake1, work, *u.conv1, u.bias1, u.dilation, h.data());
+         snake_conv1d(h.data(), t, u.snake2, h.data(), *u.conv2, u.bias2, 1, a.data());
+@@ -218,6 +760,31 @@ void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs,
+     const int64_t width = heads * head_dim;
+     int64_t n_kv = 0;
+     for (int s = 0; s < n_segs; s++) n_kv += segs[s].len;
++    se2_profile::Timer time(se2_profile::Attn,2.0*n_q*n_kv*heads*head_dim);
++#if defined(__aarch64__)
++    if (experiment>=29 && head_dim==64 && n_q>=4 && n_kv>0) {
++        if (n_segs==1 && segs[0].scale==1.0f) {
++            compact_attention(q,int(n_q),segs[0].k,segs[0].v,int(n_kv),int(heads),scale,y);
++            return;
++        }
++        // Reuse the tested Apple attention kernels. Keep scale before the softmax.
++        std::vector<float> k, v;
++        k.reserve(n_kv*width);
++        v.reserve(n_kv*width);
++        for (int s=0;s<n_segs;s++) {
++            const auto &seg=segs[s];
++            if (!seg.len) continue;
++            const auto start=k.size();
++            k.insert(k.end(),seg.k,seg.k+seg.len*width);
++            v.insert(v.end(),seg.v,seg.v+seg.len*width);
++            if (seg.scale!=1.0f) {
++                for (auto j=start;j<k.size();++j) { k[j]*=seg.scale; v[j]*=seg.scale; }
++            }
++        }
++        compact_attention(q,int(n_q),k.data(),v.data(),int(n_kv),int(heads),scale,y);
++        return;
++    }
++#endif
+     // A segment's scale multiplies its keys and values, as the official code scales the speaker's, before they are
+     // used; scaling the scores and weights instead is the same in exact arithmetic but not in float32.
+     std::vector<float> w((size_t) n_kv), scaled((size_t) head_dim);
+@@ -257,11 +824,36 @@ void attention(const float * q, int64_t n_q, const KvSegment * segs, int n_segs,
+ }
+ 
+ void swiglu(float * a, const float * b, int64_t n) {
+-    for (int64_t i = 0; i < n; i++) a[i] = a[i] / (1.0f + std::exp(-a[i])) * b[i];
++    se2_profile::Timer timer(se2_profile::Swi,0);
++    int64_t i=0;
++#if defined(__aarch64__)
++    if(experiment>=150 || experiment==126 || experiment==128 || experiment==129) {
++        for(;i+4<=n;i+=4) {
++            auto v=vld1q_f32(a+i);
++            float32x4_t z{std::exp(-v[0]),std::exp(-v[1]),std::exp(-v[2]),std::exp(-v[3])};
++            auto f=vdivq_f32(v,vaddq_f32(vdupq_n_f32(1.f),z));
++            vst1q_f32(a+i,vmulq_f32(f,vld1q_f32(b+i)));
++        }
++    }
++#endif
++    for (; i < n; i++) a[i] = a[i] / (1.0f + std::exp(-a[i])) * b[i];
+ }
+ 
+ void sigmoid_gate(float * y, const float * g, int64_t n) {
+-    for (int64_t i = 0; i < n; i++) y[i] *= 1.0f / (1.0f + std::exp(-g[i]));
++    se2_profile::Timer timer(se2_profile::Sigmoid,0);
++    int64_t i=0;
++#if defined(__aarch64__)
++    if(experiment>=150 || experiment==127 || experiment==128 || experiment==129) {
++        for(;i+4<=n;i+=4) {
++            auto v=vld1q_f32(g+i);
++            float32x4_t z{std::exp(-v[0]),std::exp(-v[1]),std::exp(-v[2]),std::exp(-v[3])};
++            auto one=vdupq_n_f32(1.f);
++            auto f=vdivq_f32(one,vaddq_f32(one,z));
++            vst1q_f32(y+i,vmulq_f32(vld1q_f32(y+i),f));
++        }
++    }
++#endif
++    for (; i < n; i++) y[i] *= 1.0f / (1.0f + std::exp(-g[i]));
+ }
+ 
+ void tanh_op(float * x, int64_t n) {
+@@ -319,6 +911,41 @@ void add_gated(float * x, const float * d, const float * gate, int64_t rows, int
+ 
+ }  // namespace
+ 
++bool reader_group(const float *x,int64_t t,const Packed *const *w,const float *const *bias,float *const *y,int count) {
++#if defined(__aarch64__)
++    if(t<8 || t>1000000 || count<2 || count>4) return false;
++    for(int j=0;j<count;++j) {
++        const auto &a=*w[j];
++        if(a.k!=1 || a.format!=Format::Int8 || !a.exact_sgemm || a.in!=w[0]->in ||
++           a.in<=1024 || a.in%kBlock || a.out%4) return false;
++    }
++    const Input in(*w[0],x,t);
++    for(int j=0;j<count;++j) wide_linear(in,int(t),*w[j],bias[j],y[j]);
++    return true;
++#else
++    return false;
++#endif
++}
++
++bool reader_sine_check(float *stats) {
++#if defined(__aarch64__)
++    return scan_sine(stats);
++#else
++    return false;
++#endif
++}
++void set_trial(int mode) {
++    mac8::trial=mode;
++    if(mode>=200 && !mac8::enabled()) throw std::invalid_argument("unsupported reader trial");
++    experiment=mac8::enabled() ? (threads()==2 ? 167 : 166) : mode;
++}
++void set_fast_packing(bool enable) { fast_packing=enable; }
++void set_compact_halves(bool enable) { compact_halves=enable; }
++int bench_trial_mode() { return experiment; }
++void profile_decode(bool enable) { profiling = enable; }
++void profile_start() { std::fill_n(seconds_by_stage, 6, 0.0); }
++void profile_stop(double *out) { profiling = false; std::copy_n(seconds_by_stage, 6, out); }
++
+ const Kernels & plain_kernels() {
+     static const Kernels k{"plain", Precision::F32, pack, conv1d, linear_group, conv_transpose, snake, snake_conv1d,
+                            snake_conv_transpose, residual_units, attention, swiglu, sigmoid_gate, tanh_op, rms_norm_modulate,
+diff --git a/src/kernels/reader-envelope.h b/src/kernels/reader-envelope.h
+new file mode 100644
+index 0000000..8c72db1
+--- /dev/null
++++ b/src/kernels/reader-envelope.h
+@@ -0,0 +1,202 @@
++#pragma once
++// The current process must validate both approximations against its own libm.
++// Do this before starting synthesis workers. No scan means scalar fallback.
++static constexpr uint32_t reader_minarg=0x36800000u; // 2^-18
++static constexpr uint32_t reader_maxarg=0x40200000u; // 2.5
++static constexpr uint32_t reader_extended=0x44800000u; // 1024
++static bool reader_checked=false;
++__attribute__((noinline)) static float oracle_sine2(float z) {
++    float s=std::sin(z);
++    return s*s;
++}
++
++// Degree 4 interpolant of sin(z)/z in z^2 on [0,2.375^2]. Only used
++// when it too passes the per-process calibration against the same oracle.
++static constexpr uint32_t reader_shortarg=0x40180000u;
++static inline float32x4_t short_sin2(float32x4_t z) {
++    auto t=vmulq_f32(z,z);
++    auto a=vfmaq_n_f32(vdupq_n_f32(-1.96798893868e-04f),t,2.42248320586e-06f);
++    a=vfmaq_f32(vdupq_n_f32(8.33011001485e-03f),a,t);
++    a=vfmaq_f32(vdupq_n_f32(-1.66664402773e-01f),a,t);
++    a=vfmaq_f32(vdupq_n_f32(9.99999744793e-01f),a,t);
++    return vmulq_f32(t,vmulq_f32(a,a));
++}
++// One enumeration, one oracle call per bit pattern. All three estimates
++// share the oracle and the absolute-value bound. stats[0] is the worst
++// normalized error over BOTH short-domain approximations.
++static bool scan_sine(float *stats) {
++    float32x4_t worst{},maxRatio{},wideWorst{},smallRatio{};
++    for(unsigned sign=0;sign<2;++sign) {
++        uint32x4_t bits={reader_minarg,reader_minarg+1,reader_minarg+2,reader_minarg+3};
++        if(sign) bits=vorrq_u32(bits,vdupq_n_u32(0x80000000u));
++        for(unsigned i=reader_minarg;i<=reader_extended;i+=4) {
++            auto z=vreinterpretq_f32_u32(bits);
++            float32x4_t actual{oracle_sine2(z[0]),oracle_sine2(z[1]),oracle_sine2(z[2]),oracle_sine2(z[3])};
++            auto az=vabsq_f32(z);
++            auto ratio=vdivq_f32(actual,az);
++            maxRatio=vmaxq_f32(maxRatio,ratio);
++            wideWorst=vmaxq_f32(wideWorst,vdivq_f32(vabdq_f32(actual,estimate_sin2(z)),az));
++            if(i<=reader_maxarg) {
++                auto err=vabdq_f32(actual,small_sin2(z));
++                if(i<=reader_shortarg) err=vmaxq_f32(err,vabdq_f32(actual,short_sin2(z)));
++                worst=vmaxq_f32(worst,vdivq_f32(err,az));
++                smallRatio=vmaxq_f32(smallRatio,ratio);
++            }
++            bits=vaddq_u32(bits,vdupq_n_u32(4));
++        }
++    }
++    stats[0]=vmaxvq_f32(worst);
++    stats[1]=vmaxvq_f32(smallRatio);
++    stats[2]=vmaxvq_f32(wideWorst);
++    stats[3]=vmaxvq_f32(maxRatio);
++    reader_checked=stats[0]<1.15e-6f && stats[1]<.74f && stats[2]<1.15e-6f && stats[3]<.74f;
++    return reader_checked;
++}
++
++static inline uint64_t pack_mask(const uint32x4_t *p) {
++    auto a=vmovn_high_u32(vmovn_u32(p[0]),p[1]);
++    auto b=vmovn_high_u32(vmovn_u32(p[2]),p[3]);
++    return vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(
++        vreinterpretq_u16_u8(vmovn_high_u16(vmovn_u16(a),b)),4)),0);
++}
++
++static bool eligible_snake(const Snake &s,int c) {
++    if(!reader_checked || c%16 || c>2048 || c<=0) return false;
++    for(int j=0;j<c;++j) {
++        float a=std::abs(s.alpha[j]),b=std::abs(s.inv_alpha[j]);
++        if(!(a>=1.e-5f && a<=1.e5f && b<=1.e5f && a*b<=1.001f)) return false;
++    }
++    return true;
++}
++
++// For a verified domain, the difference between a tentative activation and
++// the scalar FMA is <1.5e-6*|x|. The reference magnitude is >=.258*|x|.
++// Recompute every possible maximum, then every possible rounding tie.
++template<bool Wide,bool Extend,bool Masks,bool FloatOut,int Options=0>
++static float checked_row(const float *x,int c,const Snake &s,float *tmp,int8_t *dst,float *out) {
++    auto scalar=[&](int i) {
++        float z=x[i]*s.alpha[i];
++        return std::fma(oracle_sine2(z),s.inv_alpha[i],x[i]);
++    };
++    float32x4_t maxv[4]={};
++    uint32x4_t range{};
++    for(int i=0;i<c;i+=16) {
++        #pragma clang loop unroll(full)
++        for(int j=0;j<4;++j) {
++            int k=i+4*j;
++            auto v=vld1q_f32(x+k);
++            auto z=vmulq_f32(v,vld1q_f32(s.alpha+k));
++            auto bits=vreinterpretq_u32_f32(vabsq_f32(z));
++            range=vmaxq_u32(range,vsubq_u32(bits,vdupq_n_u32(reader_minarg)));
++            auto est=Wide?estimate_sin2(z):((Options&1)?short_sin2(z):small_sin2(z));
++            auto y=vfmaq_f32(v,est,vld1q_f32(s.inv_alpha+k));
++            vst1q_f32(tmp+k,y);
++            maxv[j]=vmaxq_f32(maxv[j],vabsq_f32(y));
++        }
++    }
++    if(vmaxvq_u32(range)>(Wide?reader_extended:((Options&1)?reader_shortarg:reader_maxarg))-reader_minarg) {
++        if constexpr(!Wide && Extend) return checked_row<true,true,Masks,FloatOut>(x,c,s,tmp,dst,out);
++        for(int i=0;i<c;++i) tmp[i]=scalar(i);
++        if constexpr(FloatOut) return quant_for_gemm(tmp,c,out);
++        return quant16(tmp,c,dst);
++    }
++    float peak=vmaxvq_f32(vmaxq_f32(vmaxq_f32(maxv[0],maxv[1]),vmaxq_f32(maxv[2],maxv[3])));
++    float cutoff=peak*.99998f,most=0;
++    if constexpr(Options&2) {
++        for(int i=0;i<c;i+=16) {
++            uint32x4_t near[4];
++            auto values=vld1q_f32_x4(tmp+i);
++            for(int j=0;j<4;++j)
++                near[j]=vcgeq_f32(vabsq_f32(values.val[j]),vdupq_n_f32(cutoff));
++            uint64_t mask=pack_mask(near);
++            while(mask) {
++                auto bit=__builtin_ctzll(mask);
++                int k=i+(bit>>2);
++                most=std::max(most,std::fabs(tmp[k]=scalar(k)));
++                mask &= ~(uint64_t(15)<<bit);
++            }
++        }
++    } else {
++    constexpr int span=Masks?16:4;
++    for(int i=0;i<c;i+=span) {
++        auto a=vabsq_f32(vld1q_f32(tmp+i));
++        for(int j=4;j<span;j+=4) a=vmaxq_f32(a,vabsq_f32(vld1q_f32(tmp+i+j)));
++        if(vmaxvq_f32(a)>=cutoff) {
++            for(int j=i;j<i+span;++j) if(std::fabs(tmp[j])>=cutoff)
++                most=std::max(most,std::fabs(tmp[j]=scalar(j)));
++        }
++    }
++    }
++    float inv=most>0 ? 127.f/most : 0.f;
++    for(int i=0;i<c;i+=16) {
++        uint32x4_t near[4];
++        int16x4_t lo[4];
++        #pragma clang loop unroll(full)
++        for(int j=0;j<4;++j) {
++            auto v=vmulq_n_f32(vld1q_f32(tmp+i+4*j),inv);
++            auto q=vrndnq_f32(v);
++            near[j]=vcgeq_f32(vabdq_f32(v,q),vdupq_n_f32(.499f));
++            if constexpr(FloatOut && (Options&4)) {
++                // Input to the GEMM includes +0 instead of -0 for the integer zero.
++                vst1q_f32(out+i+4*j,vaddq_f32(q,vdupq_n_f32(0.f)));
++            } else if constexpr(FloatOut) vst1q_f32(out+i+4*j,vcvtq_f32_s32(vcvtq_s32_f32(q)));
++            else lo[j]=vmovn_s32(vcvtq_s32_f32(q));
++        }
++        if constexpr(!FloatOut) {
++            auto a=vmovn_s16(vcombine_s16(lo[0],lo[1])),b=vmovn_s16(vcombine_s16(lo[2],lo[3]));
++            vst1q_s8(dst+i,vcombine_s8(a,b));
++        }
++        auto redo=[&](int k) {
++            int q=static_cast<int>(std::nearbyint(scalar(k)*inv));
++            if constexpr(FloatOut) out[k]=static_cast<float>(q);
++            else dst[k]=static_cast<int8_t>(q);
++        };
++        if constexpr(Masks && (Options&8)) {
++            if(vmaxvq_u32(vorrq_u32(vorrq_u32(near[0],near[1]),vorrq_u32(near[2],near[3])))) {
++                uint64_t mask=pack_mask(near);
++                while(mask) {
++                    auto bit=__builtin_ctzll(mask);
++                    redo(i+(bit>>2));
++                    mask &= ~(uint64_t(15)<<bit);
++                }
++            }
++        } else if constexpr(Masks) {
++            uint64_t mask=pack_mask(near);
++            while(mask) {
++                auto bit=__builtin_ctzll(mask);
++                redo(i+(bit>>2));
++                mask &= ~(uint64_t(15)<<bit);
++            }
++        } else if(vmaxvq_u32(vorrq_u32(vorrq_u32(near[0],near[1]),vorrq_u32(near[2],near[3])))) {
++            for(int k=i;k<i+16;++k) {
++                float quant=FloatOut?out[k]:float(dst[k]);
++                if(std::fabs(tmp[k]*inv-quant)>=.499f) redo(k);
++            }
++        }
++    }
++    return most/127.f;
++}
++
++template<bool FloatOut>
++static float checked_variant(const float *x,int c,const Snake &s,float *tmp,int8_t *dst,float *out) {
++    switch(experiment) {
++        case 151: return checked_row<false,true,true,FloatOut,5>(x,c,s,tmp,dst,out);
++        case 152: return checked_row<false,true,true,FloatOut,9>(x,c,s,tmp,dst,out);
++        case 162: case 163: case 164: case 165: case 166: case 167:
++        case 153: return checked_row<false,true,true,FloatOut,13>(x,c,s,tmp,dst,out);
++        case 109: return checked_row<false,true,true,FloatOut,1>(x,c,s,tmp,dst,out);
++        case 110: return checked_row<false,true,true,FloatOut,2>(x,c,s,tmp,dst,out);
++        case 111: return checked_row<false,true,true,FloatOut,4>(x,c,s,tmp,dst,out);
++        case 112: return checked_row<false,true,true,FloatOut,8>(x,c,s,tmp,dst,out);
++        case 113: return checked_row<false,true,true,FloatOut,7>(x,c,s,tmp,dst,out);
++        case 114: return checked_row<false,true,true,FloatOut,15>(x,c,s,tmp,dst,out);
++        default:
++            if(experiment>=150) return checked_row<false,true,true,FloatOut,1>(x,c,s,tmp,dst,out);
++            return checked_row<false,true,true,FloatOut>(x,c,s,tmp,dst,out);
++    }
++}
++static float reader_row(const float *x,int c,const Snake &s,float *tmp,int8_t *dst) {
++    if(experiment==76) return checked_row<false,false,false,false>(x,c,s,tmp,dst,nullptr);
++    if(experiment==77) return checked_row<false,true,false,false>(x,c,s,tmp,dst,nullptr);
++    return checked_variant<false>(x,c,s,tmp,dst,nullptr);
++}
+diff --git a/src/kernels/reader-half.h b/src/kernels/reader-half.h
+new file mode 100644
+index 0000000..42c6ef9
+--- /dev/null
++++ b/src/kernels/reader-half.h
+@@ -0,0 +1,56 @@
++#pragma once
++#if defined(__APPLE__)
++// Two outputs leave register space for four or five queries. Direct=true
++// restores the model's Q8_0 blocks to half one vector at a time. The eight
++// float32 accumulation chains and final pairwise reduction are unchanged.
++template<int Rows,bool Direct>
++__attribute__((target("fullfp16")))
++static void half_pair(const uint16_t *w,const Q8Block *source,const float *x,int k,
++                      const float *bias,float *y,int out) {
++    float32x4_t lo[Rows][2]{},hi[Rows][2]{};
++    for(int i=0;i<k;i+=8) {
++        float32x4_t l[2],h[2];
++        for(int j=0;j<2;++j) {
++            float16x8_t a;
++            if constexpr(Direct) {
++                const auto &b=source[(j*k+i)/32];
++                auto d=vreinterpretq_f16_u16(vdupq_n_u16(b.d));
++                auto q=vcvtq_f16_s16(vmovl_s8(vld1_s8(b.q+(i&31))));
++                a=vmulq_f16(q,d);
++            } else a=vreinterpretq_f16_u16(vld1q_u16(w+j*k+i));
++            l[j]=vcvt_f32_f16(vget_low_f16(a));
++            h[j]=vcvt_high_f32_f16(a);
++        }
++        for(int r=0;r<Rows;++r) {
++            auto a=vld1q_f32(x+r*k+i),b=vld1q_f32(x+r*k+i+4);
++            for(int j=0;j<2;++j) {
++                lo[r][j]=vfmaq_f32(lo[r][j],l[j],a);
++                hi[r][j]=vfmaq_f32(hi[r][j],h[j],b);
++            }
++        }
++    }
++    for(int r=0;r<Rows;++r) {
++        auto a=vpaddq_f32(lo[r][0],hi[r][0]);
++        auto b=vpaddq_f32(lo[r][1],hi[r][1]);
++        auto c=vpaddq_f32(a,b);
++        auto sum=vpadd_f32(vget_low_f32(c),vget_high_f32(c));
++        vst1_f32(y+r*out,vadd_f32(vld1_f32(bias),sum));
++    }
++}
++
++template<bool Direct>
++static void pair_group(int rows,const uint16_t *weights,const Q8Block *source,
++                       const float *x,int k,const float *bias,float *y,int cols) {
++    for(int j=0;j<4;j+=2) {
++        const uint16_t *w=Direct?nullptr:weights+j*k;
++        const Q8Block *b=Direct?source+j*k/32:nullptr;
++        switch(rows) {
++            case 5: half_pair<5,Direct>(w,b,x,k,bias+j,y+j,cols);break;
++            case 4: half_pair<4,Direct>(w,b,x,k,bias+j,y+j,cols);break;
++            case 3: half_pair<3,Direct>(w,b,x,k,bias+j,y+j,cols);break;
++            case 2: half_pair<2,Direct>(w,b,x,k,bias+j,y+j,cols);break;
++            case 1: half_pair<1,Direct>(w,b,x,k,bias+j,y+j,cols);break;
++        }
++    }
++}
++#endif
+diff --git a/src/kernels/reader-heads.h b/src/kernels/reader-heads.h
+new file mode 100644
+index 0000000..04db6c6
+--- /dev/null
++++ b/src/kernels/reader-heads.h
+@@ -0,0 +1,45 @@
++#pragma once
++
++// Four adjacent keys occupy the four lanes. The eight accumulation
++// chains feed the same pairwise reduction as the scalar/NEON reference.
++template<int R>
++static inline void score4(const float *q,int step,const float *data,float scale,float *w,int count) {
++    float32x4_t sum[R][8]{};
++    #pragma clang loop unroll(disable)
++    for(int d=0;d<64;d+=8) {
++        #pragma clang loop unroll(full)
++        for(int s=0;s<8;++s) {
++            auto k=vld1q_f32(data+4*(d+s));
++            for(int r=0;r<R;++r) sum[r][s]=vfmaq_n_f32(sum[r][s],k,q[r*step+d+s]);
++        }
++    }
++    for(int r=0;r<R;++r) {
++        auto a=vaddq_f32(sum[r][0],sum[r][1]),b=vaddq_f32(sum[r][2],sum[r][3]);
++        auto c=vaddq_f32(sum[r][4],sum[r][5]),d=vaddq_f32(sum[r][6],sum[r][7]);
++        auto z=vaddq_f32(vaddq_f32(a,b),vaddq_f32(c,d));
++        vst1q_f32(w+count*r,vmulq_n_f32(z,scale));
++    }
++}
++
++static inline void pack_four_keys(const float *src,int step,float *dst) {
++    for(int d=0;d<64;d+=4) {
++        float32x4x4_t rows;
++        for(int r=0;r<4;++r) rows.val[r]=vld1q_f32(src+r*step+d);
++        vst4q_f32(dst+d*4,rows);
++    }
++}
++
++static inline float score_max(const float *w,int n) {
++    float32x4_t a=vdupq_n_f32(-INFINITY),b=a,c=a,d=a;
++    int j=0;
++    for(;j+16<=n;j+=16) {
++        auto p=vld1q_f32_x4(w+j);
++        a=vmaxnmq_f32(a,p.val[0]); b=vmaxnmq_f32(b,p.val[1]);
++        c=vmaxnmq_f32(c,p.val[2]); d=vmaxnmq_f32(d,p.val[3]);
++    }
++    a=vmaxnmq_f32(vmaxnmq_f32(a,b),vmaxnmq_f32(c,d));
++    for(;j+4<=n;j+=4) a=vmaxnmq_f32(a,vld1q_f32(w+j));
++    float most=vmaxnmvq_f32(a);
++    for(;j<n;++j) most=std::max(most,w[j]);
++    return most;
++}
+diff --git a/src/kernels/reader-layers.h b/src/kernels/reader-layers.h
+new file mode 100644
+index 0000000..4e51cd8
+--- /dev/null
++++ b/src/kernels/reader-layers.h
+@@ -0,0 +1,20 @@
++#pragma once
++// Head-wise RMS. Four independent sums break the dependency between
++// different heads. Each individual reduction still runs from 0 to n-1.
++static inline void rms_heads4(float *x,int64_t heads,int64_t n,float eps) {
++    int64_t r=0;
++    for(;r+4<=heads;r+=4) {
++        double a=0,b=0,c=0,d=0;
++        for(int i=0;i<n;++i) {
++            double u=x[i],v=x[n+i],w=x[2*n+i],z=x[3*n+i];
++            a+=u*u; b+=v*v; c+=w*w; d+=z*z;
++        }
++        float sa=1.f/std::sqrt(float(a/n)+eps),sb=1.f/std::sqrt(float(b/n)+eps);
++        float sc=1.f/std::sqrt(float(c/n)+eps),sd=1.f/std::sqrt(float(d/n)+eps);
++        for(int i=0;i<n;++i) {
++            x[i]*=sa; x[n+i]*=sb; x[2*n+i]*=sc; x[3*n+i]*=sd;
++        }
++        x+=4*n;
++    }
++    if(r<heads) rms_norm(x,heads-r,n,eps);
++}
+diff --git a/src/kernels/reader-map.h b/src/kernels/reader-map.h
+new file mode 100644
+index 0000000..2859bd4
+--- /dev/null
++++ b/src/kernels/reader-map.h
+@@ -0,0 +1,64 @@
++#pragma once
++// Optional storage for the *same* packed bytes. Only the foreground loader writes the file.
++// A read-only mapping keeps its own reference after close, just as the GGUF mapping does.
++#include <cerrno>
++#include <cstdlib>
++#include <cstdint>
++#include <memory>
++#include <stdexcept>
++#include <string>
++#include <vector>
++#include <sys/mman.h>
++#include <sys/statvfs.h>
++#include <unistd.h>
++
++namespace irodori {
++class ReaderMap {
++    int fd_=-1;
++    off_t end_=0;
++    size_t page_=0;
++    inline static thread_local ReaderMap *active_=nullptr;
++public:
++    size_t written=0,borrowed=0,count=0;
++    explicit ReaderMap(const std::string &directory) {
++        if(directory.empty())return;
++        if(active_)throw std::logic_error("nested weight mapping");
++        long page=sysconf(_SC_PAGESIZE);
++        if(page<=0)throw std::runtime_error("no page size");
++        page_=size_t(page);
++        std::string name=directory+"/reader-XXXXXX";
++        fd_=mkstemp(name.data());
++        if(fd_==-1)throw std::runtime_error("weight file unavailable");
++        struct statvfs fs{};
++        if(unlink(name.c_str())!=0 || fstatvfs(fd_,&fs)!=0 || fs.f_frsize==0 ||
++           fs.f_bavail < (uint64_t(2)<<30)/fs.f_frsize) {
++            close(fd_);fd_=-1;
++            throw std::runtime_error("cannot open private weight file with 2 GiB free");
++        }
++        active_=this;
++    }
++    ReaderMap(const ReaderMap&)=delete;
++    ReaderMap& operator=(const ReaderMap&)=delete;
++    ~ReaderMap(){finish();}
++    void finish() {
++        if(fd_!=-1){active_=nullptr;close(fd_);fd_=-1;}
++    }
++    static ReaderMap *active(){return active_;}
++    std::shared_ptr<const void> save(const uint8_t *src,size_t bytes) {
++        if(!src || !bytes || bytes>(size_t(1)<<30) || size_t(end_)+bytes>(size_t(1536)<<20))
++            throw std::runtime_error("unexpected mapped weight size");
++        off_t offset=(end_+page_-1)/page_*page_;
++        size_t pos=0;
++        while(pos<bytes){
++            ssize_t n=pwrite(fd_,src+pos,bytes-pos,offset+pos);
++            if(n<0 && errno==EINTR)continue;
++            if(n<=0)throw std::runtime_error("weight file write failed");
++            pos+=size_t(n);
++        }
++        void *p=mmap(nullptr,pos,PROT_READ,MAP_PRIVATE,fd_,offset);
++        if(p==MAP_FAILED)throw std::runtime_error("weight map failed");
++        end_=offset+pos;written+=pos;++count;
++        return std::shared_ptr<const void>(p,[pos](const void *addr){munmap(const_cast<void*>(addr),pos);});
++    }
++};
++} // namespace irodori
+diff --git a/src/kernels/reader-matrix.h b/src/kernels/reader-matrix.h
+new file mode 100644
+index 0000000..a262410
+--- /dev/null
++++ b/src/kernels/reader-matrix.h
+@@ -0,0 +1,37 @@
++#pragma once
++// Every term and every possible partial sum is an integer in [-2^24,2^24].
++// This changes only storage order. Reuse one conversion across tiles.
++static void reader_weights(const int8_t *src,float *dst,int cols,int k,bool transpose) {
++    if(!transpose) return expand_bytes(src,dst,cols*k);
++    for(int i=0;i<k;i+=4) {
++        for(int j=0;j<cols;j+=4) {
++            float32x4_t f[4];
++            for(int l=0;l<4;++l) {
++                const auto *p=src+(j+l)*k+i;
++                uint32_t bits;
++                std::memcpy(&bits,p,4);
++                auto x=vmovl_s8(vreinterpret_s8_u64(vcreate_u64(bits)));
++                f[l]=vcvtq_f32_s32(vmovl_s16(vget_low_s16(x)));
++            }
++            auto a=vtrn1q_f32(f[0],f[1]),b=vtrn2q_f32(f[0],f[1]);
++            auto c=vtrn1q_f32(f[2],f[3]),d=vtrn2q_f32(f[2],f[3]);
++            vst1q_f32(dst+(i+0)*cols+j,vcombine_f32(vget_low_f32(a),vget_low_f32(c)));
++            vst1q_f32(dst+(i+1)*cols+j,vcombine_f32(vget_low_f32(b),vget_low_f32(d)));
++            vst1q_f32(dst+(i+2)*cols+j,vcombine_f32(vget_high_f32(a),vget_high_f32(c)));
++            vst1q_f32(dst+(i+3)*cols+j,vcombine_f32(vget_high_f32(b),vget_high_f32(d)));
++        }
++    }
++}
++
++static const float *prepare_matrix(const int8_t *src,TileStorage &tmp,int n,int k,bool trans) {
++    if(trans && reader::active) return reader::active->get(src,n,k,reader_weights);
++    tmp.resize(n*k,0,0);
++    reader_weights(src,tmp.weights.data(),n,k,trans);
++    return tmp.weights.data();
++}
++
++static void reader_gemm(int n,int cols,int k,const float *x,const float *w,float *y,bool transpose) {
++    if(!transpose) return se2_gemm(n,cols,k,x,k,w,k,y,cols);
++    se2_profile::Timer timer(profiling ? se2_profile::CodecBLAS : se2_profile::OtherBLAS, double(n)*cols*k);
++    cblas_sgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,n,cols,k,1.f,x,k,w,cols,0.f,y,cols);
++}
+diff --git a/src/kernels/reader-progress.h b/src/kernels/reader-progress.h
+new file mode 100644
+index 0000000..942ee1b
+--- /dev/null
++++ b/src/kernels/reader-progress.h
+@@ -0,0 +1,12 @@
++#pragma once
++namespace irodori::reader {
++// Only the synthesis caller installs a callback. A parked worker never sleeps on its behalf.
++struct Progress {
++    void *context=nullptr;
++    void (*call)(void *,const char *)=nullptr;
++};
++inline thread_local Progress progress;
++inline void checkpoint(const char *at) {
++    if(progress.call) progress.call(progress.context,at);
++}
++} // namespace irodori::reader
+diff --git a/src/kernels/reader-reuse.h b/src/kernels/reader-reuse.h
+new file mode 100644
+index 0000000..8624800
+--- /dev/null
++++ b/src/kernels/reader-reuse.h
+@@ -0,0 +1,33 @@
++#pragma once
++#include <cstdint>
++#include <utility>
++#include <vector>
++namespace irodori::reader {
++// The model's packed arrays stay immutable for the entire call to a
++// decoder lane. No buffer address is remembered across calls or models.
++struct LateMatrices;
++inline thread_local LateMatrices *active=nullptr;
++struct LateMatrices {
++    struct Entry {
++        const int8_t *source;
++        int columns,k;
++        std::vector<float> values;
++    };
++    std::vector<Entry> storage;
++    LateMatrices *previous;
++    explicit LateMatrices(bool enable):previous(active) { active=enable ? this : nullptr; }
++    LateMatrices(const LateMatrices &)=delete;
++    LateMatrices &operator=(const LateMatrices &)=delete;
++    ~LateMatrices() { active=previous; }
++
++    template<class Convert>
++    const float *get(const int8_t *source,int columns,int k,Convert convert) {
++        for(auto &e:storage)
++            if(e.source==source && e.columns==columns && e.k==k) return e.values.data();
++        storage.push_back({source,columns,k,std::vector<float>(size_t(k)*columns)});
++        auto *p=storage.back().values.data();
++        convert(source,p,columns,k,true);
++        return p;
++    }
++};
++}
+diff --git a/src/kernels/reader-scalar.h b/src/kernels/reader-scalar.h
+new file mode 100644
+index 0000000..fa27aff
+--- /dev/null
++++ b/src/kernels/reader-scalar.h
+@@ -0,0 +1,51 @@
++#pragma once
++// Keep sinf for every lane and use the same one rounding for the final multiply-add.
++static inline void sine4(const float *x,float *y,int t,int c,const float *alpha,const float *inv) {
++    for(int r=0;r<t;++r) {
++        for(int j=0;j<c;j+=4) {
++            auto a=vld1q_f32(x+j);
++            auto z=vmulq_f32(a,vld1q_f32(alpha+j));
++            float32x4_t s{std::sin(vgetq_lane_f32(z,0)),std::sin(vgetq_lane_f32(z,1)),
++                          std::sin(vgetq_lane_f32(z,2)),std::sin(vgetq_lane_f32(z,3))};
++            vst1q_f32(y+j,vfmaq_f32(a,vmulq_f32(s,s),vld1q_f32(inv+j)));
++        }
++        x+=c;
++        y+=c;
++    }
++}
++
++// Independent chains for the maximum. Valid for the finite activations here.
++static inline float maximum16(const float *v,int n) {
++    auto a=vdupq_n_f32(0),b=a,c=a,d=a;
++    for(int i=0;i<n;i+=16) {
++        auto vv=vld1q_f32_x4(v+i);
++        a=vmaxnmq_f32(a,vabsq_f32(vv.val[0]));
++        b=vmaxnmq_f32(b,vabsq_f32(vv.val[1]));
++        c=vmaxnmq_f32(c,vabsq_f32(vv.val[2]));
++        d=vmaxnmq_f32(d,vabsq_f32(vv.val[3]));
++    }
++    return vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(a,b),vmaxnmq_f32(c,d)));
++}
++
++static inline float quant16(const float *v,int n,int8_t *dst) {
++    float m=maximum16(v,n);
++    float inv=m>0 ? 127.f/m : 0;
++    for(int i=0;i<n;i+=16) {
++        auto narrow=[&](int j){return vmovn_s32(vcvtnq_s32_f32(vmulq_n_f32(vld1q_f32(v+i+j),inv)));};
++        auto p=vcombine_s16(narrow(0),narrow(4)),q=vcombine_s16(narrow(8),narrow(12));
++        vst1q_s8(dst+i,vcombine_s8(vmovn_s16(p),vmovn_s16(q)));
++    }
++    return m/127.f;
++}
++
++// Identical signed integer values and row scale, kept as float for SGEMM.
++static inline float quant_for_gemm(const float *v,int n,float *dst) {
++    float m=maximum16(v,n);
++    float inv=m>0 ? 127.f/m : 0;
++    for(int i=0;i<n;i+=16) {
++        auto a=vld1q_f32_x4(v+i);
++        for(auto &z:a.val) z=vcvtq_f32_s32(vcvtnq_s32_f32(vmulq_n_f32(z,inv)));
++        vst1q_f32_x4(dst+i,a);
++    }
++    return m/127.f;
++}
+diff --git a/src/kernels/se2-attention.h b/src/kernels/se2-attention.h
+new file mode 100644
+index 0000000..c2172c5
+--- /dev/null
++++ b/src/kernels/se2-attention.h
+@@ -0,0 +1,161 @@
++#pragma once
++#include "reader-heads.h"
++
++// Combine two keys so the query load serves both. Retain the eight FMA chains.
++template<int Rows>
++static inline void two_keys(const float *q, int width, const float *k, float scale,
++                            int n, float *weights) {
++    float32x4_t a[Rows][2]{},b[Rows][2]{};
++    for(int d=0;d<64;d+=8) {
++        float32x4_t k0[2]={vld1q_f32(k+d),vld1q_f32(k+64+d)};
++        float32x4_t k1[2]={vld1q_f32(k+d+4),vld1q_f32(k+64+d+4)};
++        for(int r=0;r<Rows;++r) {
++            auto q0=vld1q_f32(q+r*width+d),q1=vld1q_f32(q+r*width+d+4);
++            for(int j=0;j<2;++j) {
++                a[r][j]=vfmaq_f32(a[r][j],q0,k0[j]);
++                b[r][j]=vfmaq_f32(b[r][j],q1,k1[j]);
++            }
++        }
++    }
++    for(int r=0;r<Rows;++r) {
++        auto z=vpaddq_f32(vpaddq_f32(a[r][0],b[r][0]),vpaddq_f32(a[r][1],b[r][1]));
++        auto sums=vpadd_f32(vget_low_f32(z),vget_high_f32(z));
++        vst1_f32(weights+r*n,vmul_n_f32(sums,scale));
++    }
++}
++
++// A compact copy prevents a 5 KiB stride between adjacent keys of one head.
++template<int Rows,int Layout=0,bool OnlyScores=false>
++static inline void attend64(const float *q, int width, int n, const float *k, const float *v,
++                            float scale, float *weights, float *y) {
++    int key=0;
++    if constexpr(Layout & 6) {
++        for(;key+4<=n;key+=4) {
++            constexpr int block=(Layout&4)?3:2;
++            int r=0;
++            for(;r+block<=Rows;r+=block)
++                score4<block>(q+r*width,width,k+64*key,scale,weights+r*n+key,n);
++            for(;r<Rows;++r) score4<1>(q+r*width,width,k+64*key,scale,weights+r*n+key,n);
++        }
++    }
++    if(experiment==53 && Rows==4)
++        for(;key+2<=n;key+=2) two_keys<Rows>(q,width,k+64*key,scale,n,weights+key);
++    for(int j=key;j<n;++j) {
++        float32x4_t a[Rows]{},b[Rows]{};
++        for(int d=0; d<64; d+=8) {
++            auto k0=vld1q_f32(k+j*64+d),k1=vld1q_f32(k+j*64+d+4);
++            for(int r=0;r<Rows;++r) {
++                a[r]=vfmaq_f32(a[r],vld1q_f32(q+r*width+d),k0);
++                b[r]=vfmaq_f32(b[r],vld1q_f32(q+r*width+d+4),k1);
++            }
++        }
++        for(int r=0;r<Rows;++r) {
++            auto pairs=vpaddq_f32(a[r],b[r]);
++            weights[r*n+j]=vaddvq_f32(pairs)*scale;
++        }
++    }
++    if constexpr(OnlyScores)return;
++    for(int r=0;r<Rows;++r) {
++        float *w=weights+r*n;
++        float most=-INFINITY;
++        if constexpr(Layout&1) most=score_max(w,n);
++        else for(int j=0;j<n;++j) most=std::max(most,w[j]);
++        double sum=0;
++        int index=0;
++        if constexpr(Layout&16) {
++            for(;index+4<=n;index+=4) {
++                auto z=vsubq_f32(vld1q_f32(w+index),vdupq_n_f32(most));
++                float32x4_t f{std::exp(z[0]),std::exp(z[1]),std::exp(z[2]),std::exp(z[3])};
++                vst1q_f32(w+index,f);
++                sum+=f[0]; sum+=f[1]; sum+=f[2]; sum+=f[3];
++            }
++        }
++        for(;index<n;++index) sum+=(w[index]=std::exp(w[index]-most));
++        float inv=float(1./sum);
++        for(int j=0;j<n;++j) w[j]*=inv;
++    }
++    for (int d=0;d<64;d+=16) {
++        float32x4_t acc[Rows][4]{};
++        for (int j=0;j<n;++j) {
++            auto z=vld1q_f32_x4(v+((Layout&8)?d*n+j*16:j*64+d));
++            for(int r=0;r<Rows;++r) {
++                const float weight=weights[r*n+j];
++                for(int h=0;h<4;++h) acc[r][h]=vfmaq_n_f32(acc[r][h],z.val[h],weight);
++            }
++        }
++        for(int r=0;r<Rows;++r) for(int h=0;h<4;++h)
++            vst1q_f32(y+r*width+d+4*h,acc[r][h]);
++    }
++}
++
++template<int Layout>
++static void reader_attention(const float *q, int nq, const float *keys, const float *values, int n,
++                              int heads, float scale, float *y) {
++    const int lanes=threads()==2 && experiment>=66 && heads>=2 ? 2 : 1;
++    auto work=[&](int64_t part) {
++        const bool six=experiment==159 || experiment==160;
++        std::vector<float> tmp(size_t(n)*(experiment==54 || six ? 134 : 132));
++        float *k=tmp.data(), *v=k+64*n, *w=v+64*n;
++        const int width=heads*64;
++        for(int h=heads*part/lanes;h<heads*(part+1)/lanes;++h) {
++            for(int j=0;j<n;++j) {
++                auto src=keys+j*width+h*64;
++                if((Layout&6) && j<n-n%4) {
++                    if(j%4==0) pack_four_keys(src,width,k+j*64);
++                } else std::copy_n(src,64,k+j*64);
++                if constexpr(Layout&8) {
++                    for(int d=0;d<64;d+=16) std::copy_n(values+j*width+h*64+d,16,v+d*n+j*16);
++                } else std::copy_n(values+j*width+h*64,64,v+j*64);
++            }
++            int r=0;
++            if constexpr(Layout==0) if(experiment==54) for(;r+6<=nq;r+=6) {
++                int off=r*width+h*64;
++                attend64<6>(q+off,width,n,k,v,scale,w,y+off);
++            }
++            if constexpr(Layout==27 || Layout==29) if(six) for(;r+6<=nq;r+=6) {
++                int off=r*width+h*64;
++                attend64<6,Layout>(q+off,width,n,k,v,scale,w,y+off);
++            }
++            for(;r+4<=nq;r+=4) {
++                int off=r*width+h*64;
++                attend64<4,Layout>(q+off,width,n,k,v,scale,w,y+off);
++            }
++            for(;r<nq;++r) {
++                int off=r*width+h*64;
++                attend64<1,Layout>(q+off,width,n,k,v,scale,w,y+off);
++            }
++        }
++    };
++    if(lanes==2) parallel_for(2,work); else work(0);
++}
++
++#include "mac8-attention.h"
++
++static void compact_attention(const float *q,int nq,const float *keys,const float *values,int n,
++                              int heads,float scale,float *y) {
++    if(mac8::enabled() && nq>=64 && nq<=1024 && n>=64 && n<=1024 && heads>=1 && heads<=64) {
++        auto fast=[&](float *dst){reader_attention_blas(q,nq,keys,values,n,heads,scale,dst);};
++        auto plain=[&](float *dst){reader_attention<27>(q,nq,keys,values,n,heads,scale,dst);};
++        return mac8::gated(0,{1,nq,n,heads,threads(),0},y,size_t(nq)*64*heads,fast,plain);
++    }
++    auto run=[&](auto layout) {
++        reader_attention<decltype(layout)::value>(q,nq,keys,values,n,heads,scale,y);
++    };
++    switch(experiment) {
++        case 93: return run(std::integral_constant<int,1>{});  // vector maximum
++        case 94: return run(std::integral_constant<int,8>{});  // contiguous V blocks
++        case 95: return run(std::integral_constant<int,2>{});  // 2 queries x 4 keys
++        case 96: return run(std::integral_constant<int,4>{});  // 3 queries x 4 keys
++        case 97: return run(std::integral_constant<int,17>{}); // vector max and 4 exps
++        case 98: return run(std::integral_constant<int,11>{}); // max, V and 2 x 4 keys
++        case 160: return run(std::integral_constant<int,29>{}); // 3 queries per block
++        case 161: return run(std::integral_constant<int,19>{}); // contiguous key/value rows
++        case 129:
++        case 121: return run(std::integral_constant<int,19>{});
++        case 122: return run(std::integral_constant<int,27>{});
++        default:
++            if(experiment>=150) return run(std::integral_constant<int,27>{});
++            if(experiment>=115) return run(std::integral_constant<int,17>{});
++            return run(std::integral_constant<int,0>{});
++    }
++}
+diff --git a/src/kernels/se2-codec.h b/src/kernels/se2-codec.h
+new file mode 100644
+index 0000000..09db3af
+--- /dev/null
++++ b/src/kernels/se2-codec.h
+@@ -0,0 +1,262 @@
++// Included in the ARM plain kernels after Input. All matrix products use the caller's BLAS thread.
++#pragma once
++
++struct TileStorage {
++    std::vector<float> weights, x, sums;
++    void resize(size_t weightsCount, size_t inputCount, size_t productCount) {
++        if (weights.size()<weightsCount) weights.resize(weightsCount);
++        if (x.size()<inputCount) x.resize(inputCount);
++        if (sums.size()<productCount) sums.resize(productCount);
++    }
++};
++
++static void expand_bytes(const int8_t * __restrict p, float * __restrict y, size_t n) {
++    for (size_t j=0; j<n; ++j) y[j]=p[j];
++}
++
++static void add_scaled(float * __restrict dst, const float * __restrict sums,
++                       const float *ws, float xs, int cols) {
++    for (int o=0; o<cols; o+=4) {
++        auto scale=vmulq_n_f32(vld1q_f32(ws+o),xs);
++        vst1q_f32(dst+o,vfmaq_f32(vld1q_f32(dst+o),vld1q_f32(sums+o),scale));
++    }
++}
++
++// Keep seven taps on the same output rows, expanding a shared input window once.
++// max |sum| <= 768 * 127^2, so SGEMM is integer-exact. Apply the original scales per tap.
++static thread_local TileStorage residual_scratch;
++#include "reader-matrix.h"
++#include "se2-taps.h"
++#include "se2-snake-trial.h"
++#include "mac8-batch.h"
++static bool guarded_snake(const Snake &s,int c) {
++    if(experiment>=76) return eligible_snake(s,c);
++    return experiment==36 || experiment==37 || experiment==47 || experiment==49 ||
++           experiment==52 || experiment==55 || experiment==56 || experiment==58;
++}
++
++template<class Finish>
++static void tile_conv7(const int8_t *q, const float *scales, int t, const Packed &w, const float *bias,
++                       int dilation, float *output, int tile, Finish finish) {
++    const int c=int(w.in), pad=3*dilation;
++    auto &tmp=residual_scratch;
++    std::unique_ptr<SE2FC> filters[7];
++    const bool direct=experiment==28 || (experiment>=33 && c>=192);
++    {
++        Profile time(NORMAL);
++        const auto *weights=static_cast<const int8_t *>(w.values);
++        if (direct) {
++            tmp.resize(0,0,tile*c);
++            for(int j=0;j<7;++j) filters[j]=std::make_unique<SE2FC>(weights+j*c*c,c,c);
++        } else {
++            tmp.resize(7*c*c,(tile+2*pad)*c,tile*c);
++            expand_bytes(weights,tmp.weights.data(),7*c*c);
++        }
++    }
++    std::vector<float> local(output ? 0 : tile*c);
++    for (int base=0; base<t; base+=tile) {
++        const int end=std::min(base+tile,t), from=std::max(base-pad,0), to=std::min(end+pad,t);
++        float *y=output ? output+base*c : local.data();
++        {
++            Profile time(NORMAL);
++            if (!direct) expand_bytes(q+from*c,tmp.x.data(),(to-from)*c);
++            for (int n=0; n<end-base; ++n) std::copy_n(bias,c,y+n*c);
++            for (int tap=0; tap<7; ++tap) {
++                const int shift=tap*dilation-pad, lo=std::max(base,-shift), hi=std::min(end,t-shift);
++                if (hi<=lo) continue;
++                if (direct) {
++                    se2_profile::Timer op(se2_profile::CodecBLAS,double(hi-lo)*c*c);
++                    filters[tap]->run(q+(lo+shift)*c,hi-lo,tmp.sums.data());
++                } else {
++                    se2_gemm(hi-lo,c,c,tmp.x.data()+(lo+shift-from)*c,c,tmp.weights.data()+tap*c*c,c,tmp.sums.data(),c);
++                }
++                const auto *ws=w.scales.data()+tap*c;
++                for (int j=lo; j<hi; ++j)
++                    add_scaled(y+(j-base)*c,tmp.sums.data()+(j-lo)*c,ws,scales[j+shift],c);
++            }
++        }
++        finish(y,base,end-base);
++    }
++}
++
++void snake(const float *, float *, int64_t, int64_t, const float *, const float *);
++
++// Consume the intermediate on this tile. The first quantized input is immutable
++// across all tiles, including the neighbouring rows needed for dilation.
++static bool tile_residual(float *x, int t, const ResidualUnit &u) {
++    const auto &a=*u.conv1, &b=*u.conv2;
++    const int c=int(a.in);
++    if (a.format!=Format::Int8 || b.format!=Format::Int8 || a.k!=7 || b.k!=1 ||
++        a.out!=c || b.in!=c || b.out!=c || c%32 || c>768 || c<32 || t<64) return false;
++    se2_profile::Scope group(c==96?se2_profile::Res96:c==192?se2_profile::Res192:c==384?se2_profile::Res384:se2_profile::Res768);
++    const int tile=experiment==134 && c==384 ? 512 :
++                   experiment==135 && c==384 ? 128 :
++                   experiment==102 && c==96 ? 1536 :
++                   experiment==107 && c==192 ? 1024 :
++                   experiment==108 && c==192 ? 384 :
++                   experiment==86 && c==96 ? 512 :
++                   experiment==87 && c==96 ? 1536 :
++                   experiment==75 && c==96 ? 1536 :
++                   experiment>=71 && experiment!=74 && c==96 ? 1024 :
++                   experiment==61 && c<=192 ? 1024 :
++                   experiment==62 && c<=192 ? 768 :
++                   experiment==63 && c>=384 ? 512 :
++                   experiment==39 || (experiment==50 && c<=192) ? 128 :
++                   experiment==40 || (experiment>=51 && c<=192) ? 512 : 256;
++    const int block=std::max(1,8192/c);
++    const bool guard1=guarded_snake(u.snake1,c),guard2=guarded_snake(u.snake2,c);
++    const bool combine384=experiment==103 || experiment>=130;
++    const int joinedChannels=experiment==131 ? 768 : (combine384 || experiment==41) ? 384 : 192;
++    const bool stream=experiment>=73 && c<=joinedChannels && (!guard1 || experiment>=80);
++    std::unique_ptr<int8_t[]> q(stream ? nullptr : new int8_t[size_t(t)*c]);
++    std::vector<float> scales(t), temp(block*c);
++    for(int i=0; !stream && i<t; i+=block) {
++        const int rows=std::min(block,t-i);
++        if(guard1) {
++            Profile time(SNAKE);
++            for(int j=0;j<rows;++j)
++                scales[i+j]=guarded_row(x+(i+j)*c,c,u.snake1,temp.data(),q.get()+(i+j)*c);
++            continue;
++        }
++        snake(x+i*c,temp.data(),rows,c,u.snake1.alpha,u.snake1.inv_alpha);
++        Profile time(INPUT);
++        for(int j=0; j<rows; ++j)
++            scales[i+j]=quantize_neon(temp.data()+j*c,c,q.get()+(i+j)*c);
++    }
++
++    const bool trans2=experiment==83 || experiment>=101;
++    thread_local TileStorage next;
++    std::unique_ptr<SE2FC> second;
++    const float *matrix=nullptr;
++    if(experiment==28 || experiment==42 || (experiment>=33 && c>=192 &&
++            !((experiment==104 || experiment>=130) && c==192) && !(experiment==132 && c==384))) {
++        next.resize(0,0,tile*c);
++        second=std::make_unique<SE2FC>(static_cast<const int8_t *>(b.values),c,c);
++    } else {
++        next.resize(0,tile*c,tile*c);
++        matrix=prepare_matrix(static_cast<const int8_t *>(b.values),next,c,c,trans2);
++    }
++    std::vector<float> xs(tile);
++    std::vector<int8_t> row(second ? tile*c : c);
++    auto finish=[&](float *h,int base,int rows) {
++        if(guard2) {
++            Profile time(SNAKE);
++            const bool staged=!second && staged_activations(h,c,rows,u.snake2,temp.data(),xs.data(),next.x.data());
++            if(!staged)for(int r=0;r<rows;++r) {
++                if(!second && experiment>=79) {
++                    xs[r]=checked_variant<true>(h+r*c,c,u.snake2,temp.data(),nullptr,next.x.data()+r*c);
++                    continue;
++                }
++                xs[r]=guarded_row(h+r*c,c,u.snake2,temp.data(),row.data()+(second ? r*c : 0));
++                if(!second) expand_bytes(row.data(),next.x.data()+r*c,c);
++            }
++        } else {
++            snake(h,h,rows,c,u.snake2.alpha,u.snake2.inv_alpha);
++            Profile time(INPUT);
++            for(int r=0; r<rows; ++r) {
++                if(!second && experiment>=72) {
++                    xs[r]=quant_for_gemm(h+r*c,c,next.x.data()+r*c);
++                    continue;
++                }
++                xs[r]=quantize_neon(h+r*c,c,row.data()+(second ? r*c : 0));
++                if(!second) expand_bytes(row.data(),next.x.data()+r*c,c);
++            }
++        }
++        Profile time(NORMAL);
++        if(second) {
++            se2_profile::Timer op(se2_profile::CodecBLAS,double(rows)*c*c);
++            second->run(row.data(),rows,next.sums.data());
++        } else {
++            reader_gemm(rows,c,c,next.x.data(),matrix,next.sums.data(),trans2);
++        }
++        for(int r=0; r<rows; ++r) {
++            auto *dst=x+(base+r)*c;
++            for(int o=0; o<c; o+=4) {
++                auto scale=vmulq_n_f32(vld1q_f32(b.scales.data()+o),xs[r]);
++                auto value=vfmaq_f32(vld1q_f32(u.bias2+o),vld1q_f32(next.sums.data()+r*c+o),scale);
++                vst1q_f32(dst+o,vaddq_f32(vld1q_f32(dst+o),value));
++            }
++        }
++    };
++    if((experiment==35 || experiment>=37) && c<=joinedChannels) {
++        auto stage=[&](int from,int to,float *out) {
++            if(!stream) {
++                Profile time(NORMAL);
++                expand_bytes(q.get()+from*c,out,(to-from)*c);
++                return;
++            }
++            if(guard1) {
++                Profile time(SNAKE);
++                if(staged_activations(x+from*c,c,to-from,u.snake1,temp.data(),scales.data()+from,out))return;
++                for(int i=from;i<to;++i)
++                    scales[i]=checked_variant<true>(x+i*c,c,u.snake1,temp.data(),nullptr,out+(i-from)*c);
++                return;
++            }
++            // Read each row before finish can update x. Earlier overlapping
++            // contributions already live in sums, so the row is never reread.
++            for(int i=from;i<to;i+=block) {
++                int n=std::min(block,to-i);
++                snake(x+i*c,temp.data(),n,c,u.snake1.alpha,u.snake1.inv_alpha);
++                Profile time(INPUT);
++                for(int j=0;j<n;++j)
++                    scales[i+j]=quant_for_gemm(temp.data()+j*c,c,out+(i+j-from)*c);
++            }
++        };
++        joined_conv7(q.get(),scales.data(),t,a,u.bias1,int(u.dilation),tile,finish,stage);
++    } else
++        tile_conv7(q.get(),scales.data(),t,a,u.bias1,int(u.dilation),nullptr,tile,finish);
++    return true;
++}
++
++// Output phase j at time f receives tap j from input f and tap j+s
++// from input f-1, in that order. One product computes all phases.
++static void tile_up(const Input &in, int t, const Packed &w, const float *bias, int s, float *y) {
++    Profile time(TRANSPOSE);
++    const int dim=int(w.in), c=int(w.out), phase=s*c, cols=2*phase;
++    const int tile=experiment==136 && dim==384 ? 256 :
++                   (experiment==85 || experiment==106 || experiment>=130) && dim==192 ? 512 : phase>=1500 ? 128 : 256;
++    const bool extraUp=((experiment==105 || experiment>=130) && dim==384) ||
++                       (experiment==133 && dim==768);
++    const bool transup=extraUp || ((experiment==84 || experiment>=101) && dim==192);
++    thread_local TileStorage tmp;
++    std::unique_ptr<SE2FC> layer;
++    const float *matrix=nullptr;
++    if (experiment>=34 && !extraUp && !(experiment>=38 && dim==192)) {
++        tmp.resize(0,0,(tile+1)*cols);
++        layer=std::make_unique<SE2FC>(static_cast<const int8_t *>(w.values),dim,cols);
++    } else {
++        tmp.resize(0,(tile+1)*dim,(tile+1)*cols);
++        matrix=prepare_matrix(static_cast<const int8_t *>(w.values),tmp,cols,dim,transup);
++    }
++    std::vector<float> biases(phase);
++    for(int j=0;j<s;++j) std::copy_n(bias,c,biases.data()+j*c);
++    for(int base=0; base<=t; base+=tile) {
++        const int from=std::max(0,base-1), end=std::min(t+1,base+tile), count=std::min(end,t)-from;
++        if(layer) {
++            se2_profile::Timer op(se2_profile::CodecBLAS,double(count)*cols*dim);
++            layer->run(in.q.data()+from*dim,count,tmp.sums.data());
++        } else {
++            expand_bytes(in.q.data()+from*dim,tmp.x.data(),count*dim);
++            reader_gemm(count,cols,dim,tmp.x.data(),matrix,tmp.sums.data(),transup);
++        }
++        for(int f=base; f<end; ++f) {
++            const int lo=f==0 ? phase/2 : 0, hi=f==t ? phase/2 : phase;
++            auto *dst=y+(f*phase+lo-phase/2);
++            const float *curr=tmp.sums.data()+(f-from)*cols;
++            const float *prev=f>0 ? curr-phase : nullptr;
++            const float *ws=w.scales.data();
++            if (f==0 || f==t) {
++                std::copy_n(biases.data()+lo,hi-lo,dst);
++                if (f==0) add_scaled(dst,curr+lo,ws+lo,in.scales[0],hi-lo);
++                else add_scaled(dst,prev,ws+phase,in.scales[t-1],hi-lo);
++                continue;
++            }
++            for(int j=0;j<phase;j+=4) {
++                auto first=vmulq_n_f32(vld1q_f32(ws+j),in.scales[f]);
++                auto last=vmulq_n_f32(vld1q_f32(ws+phase+j),in.scales[f-1]);
++                auto sum=vfmaq_f32(vld1q_f32(biases.data()+j),vld1q_f32(curr+j),first);
++                vst1q_f32(dst+j,vfmaq_f32(sum,vld1q_f32(prev+j),last));
++            }
++        }
++    }
++}
+diff --git a/src/kernels/se2-ends.h b/src/kernels/se2-ends.h
+new file mode 100644
+index 0000000..52fd064
+--- /dev/null
++++ b/src/kernels/se2-ends.h
+@@ -0,0 +1,72 @@
++#pragma once
++
++// Quantize the activation before evicting the float tile from cache.
++static Input activated_input(const float *x,int t,const Snake &s,const Packed &w) {
++    Input in(w,x);
++    const int c=int(w.in),block=8192/c;
++    in.q.resize(t*c);
++    in.scales.resize(t);
++    std::vector<float> tmp(block*c);
++    if(guarded_snake(s,c)) {
++        Profile time(SNAKE);
++        for(int r=0;r<t;++r)
++            in.scales[r]=guarded_row(x+r*c,c,s,tmp.data(),in.q.data()+r*c);
++    } else {
++        for(int i=0;i<t;i+=block) {
++            int n=std::min(block,t-i);
++            snake(x+i*c,tmp.data(),n,c,s.alpha,s.inv_alpha);
++            Profile time(INPUT);
++            for(int j=0;j<n;++j)
++                in.scales[i+j]=quantize_neon(tmp.data()+j*c,c,in.q.data()+(i+j)*c);
++        }
++    }
++    return in;
++}
++
++// The decoder's last layer emits a single channel. Rows are contiguous
++// within each tap, so a vector can accumulate four adjacent samples.
++static void output_wave(const Input &in,int t,const Packed &w,float bias,float *y) {
++    Profile time(NORMAL);
++    se2_profile::Timer op(se2_profile::SmallDot,7.*96*t);
++    std::fill_n(y,t,bias);
++    for(int tap=0;tap<7;++tap) {
++        int shift=tap-3,hi=std::min(t,t-shift),i=std::max(0,-shift);
++        const auto *weight=static_cast<const int8_t*>(w.values)+96*tap;
++        float ws=w.scales[tap];
++        for(;i+4<=hi;i+=4) {
++            int32x4_t sums[4]{};
++            const auto *input=in.q.data()+96*(i+shift);
++            for(int j=0;j<96;j+=16) {
++                auto block=vld1q_s8(weight+j);
++                for(int r=0;r<4;++r)
++                    sums[r]=vdotq_s32(sums[r],vld1q_s8(input+96*r+j),block);
++            }
++            auto sum=vpaddq_s32(vpaddq_s32(sums[0],sums[1]),vpaddq_s32(sums[2],sums[3]));
++            auto scale=vmulq_n_f32(vld1q_f32(in.scales.data()+i+shift),ws);
++            vst1q_f32(y+i,vfmaq_f32(vld1q_f32(y+i),vcvtq_f32_s32(sum),scale));
++        }
++        for(;i<hi;++i) {
++            int dot=dot8(in.q.data()+96*(i+shift),weight,96);
++            y[i]=std::fma(float(dot),ws*in.scales[i+shift],y[i]);
++        }
++    }
++}
++
++// No staging of the 7 x 1536 x 1024 integer kernel in float32.
++static void input_wave(const Input &in,int t,const Packed &w,const float *bias,float *y) {
++    Profile time(NORMAL);
++    constexpr int width=1024,cols=1536;
++    std::vector<float> sums(t*cols);
++    for(int r=0;r<t;++r)std::copy_n(bias,cols,y+r*cols);
++    for(int tap=0;tap<7;++tap) {
++        const int shift=tap-3,lo=std::max(0,-shift),hi=std::min(t,t-shift);
++        if(hi<=lo)continue;
++        {
++            se2_profile::Timer op(se2_profile::CodecBLAS,double(hi-lo)*width*cols);
++            SE2FC layer(static_cast<const int8_t*>(w.values)+tap*cols*width,width,cols);
++            layer.run(in.q.data()+(lo+shift)*width,hi-lo,sums.data());
++        }
++        for(int r=lo;r<hi;++r)
++            add_scaled(y+r*cols,sums.data()+(r-lo)*cols,w.scales.data()+tap*cols,in.scales[r+shift],cols);
++    }
++}
+diff --git a/src/kernels/se2-fc.h b/src/kernels/se2-fc.h
+new file mode 100644
+index 0000000..a8a945a
+--- /dev/null
++++ b/src/kernels/se2-fc.h
+@@ -0,0 +1,37 @@
++#pragma once
++#include <Accelerate/Accelerate.h>
++#include <cstdint>
++#include <stdexcept>
++
++namespace irodori {
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++// Keep the signed bytes live for the entire call. No bias or requantization
++// inside BNNS; the caller applies the original per-frame/per-channel scales.
++class SE2FC {
++    BNNSFilter filter=nullptr;
++    size_t width,outputs;
++public:
++    SE2FC(const int8_t *weights, size_t dim, size_t cols, bool share=true):width(dim),outputs(cols) {
++        BNNSFilterParameters params{};
++        params.n_threads=1;
++        if (share) params.flags=BNNSFlagsUseClientPtr;
++        BNNSLayerParametersFullyConnected f{};
++        f.i_desc.layout=BNNSDataLayoutVector; f.i_desc.size[0]=dim; f.i_desc.data_type=BNNSDataTypeInt8;
++        f.o_desc.layout=BNNSDataLayoutVector; f.o_desc.size[0]=cols; f.o_desc.data_type=BNNSDataTypeFloat32;
++        f.w_desc.layout=BNNSDataLayoutRowMajorMatrix; f.w_desc.size[0]=dim; f.w_desc.size[1]=cols;
++        f.w_desc.data_type=BNNSDataTypeInt8; f.w_desc.data=const_cast<int8_t*>(weights);
++        f.activation.function=BNNSActivationFunctionIdentity;
++        filter=BNNSFilterCreateLayerFullyConnected(&f,&params);
++        if(!filter) throw std::runtime_error("BNNS could not create the signed-byte CPU filter");
++    }
++    void run(const int8_t *x, size_t n, float *y, size_t rowStride=0) const {
++        if(BNNSFilterApplyBatch(filter,n,x,width,y,rowStride ? rowStride : outputs)!=0)
++            throw std::runtime_error("BNNS fully connected execution failed");
++    }
++    ~SE2FC() {BNNSFilterDestroy(filter);}
++    SE2FC(const SE2FC&)=delete;
++    SE2FC &operator=(const SE2FC&)=delete;
++};
++#pragma clang diagnostic pop
++}
+diff --git a/src/kernels/se2-linear.h b/src/kernels/se2-linear.h
+new file mode 100644
+index 0000000..f817205
+--- /dev/null
++++ b/src/kernels/se2-linear.h
+@@ -0,0 +1,230 @@
++#pragma once
++
++// The input is still the same signed byte per value. With the pack-time
++// L1 bound, every partial dot fits in float32, in any reduction order.
++static void wide_linear(const Input &in, int rows, const Packed &w, const float *bias, float *y) {
++    int dim=int(w.in), cols=int(w.out);
++    se2_profile::Timer time(se2_profile::Wide,double(rows)*cols*dim);
++    // Foreground only. Split whole output channels between the two
++    // explicit callers, including the original bias and scale operations.
++    if(mac8::enabled() && threads()==2 && dim>1024 && cols>=256 && !(cols%8)) {
++        se2_profile::Timer op(se2_profile::OtherBLAS,double(rows)*cols*dim);
++        const auto *weights=static_cast<const int8_t*>(w.values);
++        parallel_for(2,[&](int64_t lane) {
++            int first=int(lane)*(cols/2),last=first+cols/2;
++            SE2FC filter(weights+first*dim,dim,cols/2);
++            filter.run(in.q.data(),rows,y+first,cols);
++            for(int r=0;r<rows;++r) {
++                auto *dst=y+r*cols;
++                for(int o=first;o<last;o+=4) {
++                    auto sc=vmulq_n_f32(vld1q_f32(w.scales.data()+o),in.scales[r]);
++                    vst1q_f32(dst+o,vfmaq_f32(vld1q_f32(bias+o),vld1q_f32(dst+o),sc));
++                }
++            }
++        });
++        return;
++    }
++    if (experiment>=27) {
++        {
++            se2_profile::Timer op(se2_profile::OtherBLAS,double(rows)*cols*dim);
++            auto weights=static_cast<const int8_t *>(w.values);
++            bool split=experiment>=67 && experiment!=88 && experiment!=89 && experiment!=91 && experiment!=92;
++            if(experiment==163 || experiment==164 || experiment==166 || experiment==167) split=false;
++            if(experiment==90 && rows>=64) split=false;
++            if(experiment==100 && rows<32) {
++                // Some library versions handle small non-multiple batches
++                // differently. Independent padding rows never reach attention.
++                thread_local std::vector<int8_t> padded;
++                thread_local std::vector<float> tmp;
++                padded.resize(32*dim);
++                std::copy_n(in.q.data(),rows*dim,padded.data());
++                std::fill(padded.begin()+rows*dim,padded.end(),0);
++                tmp.resize(32*cols);
++                SE2FC layer(weights,dim,cols);
++                layer.run(padded.data(),32,tmp.data());
++                std::copy_n(tmp.data(),rows*cols,y);
++            } else if((experiment>=137 && experiment<=140) || experiment==158 ||
++                      ((experiment==166 || experiment==167) && rows>=128 && !(mac8::enabled() && rows>=mac8::fullWidthRows))) {
++                // Split the output channels, never the reduction dimension.
++                // The batch and input scales are unchanged for every part.
++                const int tile=experiment==137 ? 256 : experiment==138 ? 512 :
++                               (experiment==139 || experiment==158) ? 1024 : dim>2048 ? 256 : 768;
++                for(int o=0;o<cols;o+=tile) {
++                    int n=std::min(tile,cols-o);
++                    SE2FC fc(weights+o*dim,dim,n);
++                    fc.run(in.q.data(),rows,y+o,cols);
++                }
++            } else if(experiment==141 || experiment==142) {
++                // Round only a partial library batch. Padded rows are
++                // private to this product and disappear before rescaling.
++                const int width=experiment==141 ? 16 : 32;
++                const int total=(rows+width-1)/width*width;
++                SE2FC layer(weights,dim,cols);
++                if(total==rows) layer.run(in.q.data(),rows,y);
++                else {
++                    thread_local std::vector<int8_t> padded;
++                    thread_local std::vector<float> tmp;
++                    padded.resize(size_t(total)*dim);
++                    std::copy_n(in.q.data(),rows*dim,padded.data());
++                    std::fill(padded.begin()+rows*dim,padded.end(),0);
++                    tmp.resize(size_t(total)*cols);
++                    layer.run(padded.data(),total,tmp.data());
++                    std::copy_n(tmp.data(),rows*cols,y);
++                }
++            } else if(threads()==2 && split && cols>=256 && cols%8==0) {
++                if(experiment==68) {
++                    parallel_for(2,[&](int64_t i) {
++                        int lo=rows*i/2,hi=rows*(i+1)/2;
++                        SE2FC layer(weights,dim,cols);
++                        layer.run(in.q.data()+lo*dim,hi-lo,y+lo*cols);
++                    });
++                } else {
++                    parallel_for(2,[&](int64_t i) {
++                        int begin=int(i)*cols/2;
++                        SE2FC layer(weights+begin*dim,dim,cols/2);
++                        layer.run(in.q.data(),rows,y+begin,cols);
++                    });
++                }
++            } else {
++                SE2FC layer(weights,dim,cols);
++                layer.run(in.q.data(),rows,y);
++            }
++        }
++        for(int r=0;r<rows;r++) {
++            auto *dst=y+r*cols;
++            for(int o=0;o<cols;o+=4) {
++                auto scale=vmulq_n_f32(vld1q_f32(w.scales.data()+o),in.scales[r]);
++                vst1q_f32(dst+o,vfmaq_f32(vld1q_f32(bias+o),vld1q_f32(dst+o),scale));
++            }
++        }
++        return;
++    }
++    constexpr int tile=256, block=256;
++    thread_local TileStorage tmp;
++    tmp.resize(tile*dim,block*dim,block*tile);
++    for(int base=0; base<rows; base+=block) {
++        int n=std::min(block,rows-base);
++        expand_bytes(in.q.data()+base*dim,tmp.x.data(),n*dim);
++        for(int col=0; col<cols; col+=tile) {
++            int count=std::min(cols-col,tile);
++            auto *first=static_cast<const int8_t *>(w.values)+col*dim;
++            expand_bytes(first,tmp.weights.data(),count*dim);
++            se2_gemm(n,count,dim,tmp.x.data(),dim,tmp.weights.data(),dim,tmp.sums.data(),count);
++            for(int r=0; r<n; r++) {
++                auto *dst=y+(base+r)*cols+col;
++                for(int o=0; o<count; o+=4) {
++                    auto scale=vmulq_n_f32(vld1q_f32(w.scales.data()+col+o),in.scales[base+r]);
++                    auto sums=vld1q_f32(tmp.sums.data()+r*count+o);
++                    vst1q_f32(dst+o,vfmaq_f32(vld1q_f32(bias+col+o),sums,scale));
++                }
++            }
++        }
++    }
++}
++
++// Four weight rows and up to three tokens. Preserve dot()'s eight chains
++// and the binary tree used to reduce them, including the final bias add.
++template<int Rows>
++static inline void half_tile(const uint16_t *w, const float *x, int k,
++                             const float *bias, float *y, int out) {
++    float32x4_t lo[Rows][4]{}, hi[Rows][4]{};
++    for(int i=0; i<k; i+=8) {
++        float32x4_t a[Rows],b[Rows];
++        for(int r=0; r<Rows; ++r) {
++            a[r]=vld1q_f32(x+r*k+i); b[r]=vld1q_f32(x+r*k+i+4);
++        }
++        for(int j=0; j<4; ++j) {
++            auto h=vreinterpretq_f16_u16(vld1q_u16(w+j*k+i));
++            auto f0=vcvt_f32_f16(vget_low_f16(h));
++            auto f1=vcvt_high_f32_f16(h);
++            for(int r=0; r<Rows; ++r) {
++                lo[r][j]=vfmaq_f32(lo[r][j],f0,a[r]);
++                hi[r][j]=vfmaq_f32(hi[r][j],f1,b[r]);
++            }
++        }
++    }
++    for (int r=0; r<Rows; ++r) {
++        float32x4_t v[4];
++        for(int j=0; j<4; ++j) v[j]=vpaddq_f32(lo[r][j],hi[r][j]);
++        auto sums=vpaddq_f32(vpaddq_f32(v[0],v[1]),vpaddq_f32(v[2],v[3]));
++        vst1q_f32(y+r*out,vaddq_f32(vld1q_f32(bias),sums));
++    }
++}
++
++#if defined(__APPLE__)
++// F16 scale times a signed byte is exact in F32. One F16 multiply
++// therefore gives the same rounded half as the load-time conversion.
++__attribute__((target("fullfp16")))
++static void expand_half_rows(const Q8Block *b, int n, uint16_t *p) {
++    for(int i=0;i<n;++i) {
++        auto d=vreinterpretq_f16_u16(vdupq_n_u16(b[i].d));
++        for(int j=0;j<32;j+=8) {
++            auto q=vcvtq_f16_s16(vmovl_s8(vld1_s8(b[i].q+j)));
++            vst1q_u16(p+32*i+j,vreinterpretq_u16_f16(vmulq_f16(q,d)));
++        }
++    }
++}
++#endif
++
++#include "reader-half.h"
++#include "mac8-half.h"
++
++static void half_reference(const float *x, int rows, const Packed &w, const float *bias, float *y) {
++    const int dim=int(w.in), cols=int(w.out);
++    const bool pairs=experiment>=150 || experiment==116 || experiment==118 || experiment==119;
++    const int group=experiment==119 ? 5 : 4;
++    const bool direct=(experiment>=117 && experiment<=120) && w.q8_rows()!=nullptr && (rows<=group || experiment==120);
++    int lanes=threads()==2 && experiment>=69 && experiment!=88 && dim*cols>=32768 ? 2 : 1;
++    auto work=[&](int64_t part) {
++        std::vector<uint16_t> tmp(direct || !w.q8_rows() ? 0 : 4*dim);
++        for(int o=(cols/4*part/lanes)*4; o<(cols/4*(part+1)/lanes)*4; o+=4) {
++            const uint16_t *wr;
++#if defined(__APPLE__)
++            if(direct) {
++                for(int r=0;r<rows;r+=group)
++                    pair_group<true>(std::min(rows-r,group),nullptr,w.q8_rows()+o*dim/32,
++                                     x+r*dim,dim,bias+o,y+r*cols+o,cols);
++                continue;
++            }
++            if(!tmp.empty()) {
++                expand_half_rows(w.q8_rows()+o*dim/32,4*dim/32,tmp.data());
++                wr=tmp.data();
++            } else
++#endif
++                wr=static_cast<const uint16_t*>(w.values)+o*dim;
++            int r=0;
++#if defined(__APPLE__)
++            if(pairs) {
++                for(;r+group<=rows;r+=group) pair_group<false>(group,wr,nullptr,x+r*dim,dim,bias+o,y+r*cols+o,cols);
++                if(r+4==rows) {
++                    pair_group<false>(4,wr,nullptr,x+r*dim,dim,bias+o,y+r*cols+o,cols);
++                    continue;
++                }
++            }
++#endif
++            for(;r+3<=rows;r+=3) half_tile<3>(wr,x+r*dim,dim,bias+o,y+r*cols+o,cols);
++            if(rows-r==2) half_tile<2>(wr,x+r*dim,dim,bias+o,y+r*cols+o,cols);
++            if(rows-r==1) half_tile<1>(wr,x+r*dim,dim,bias+o,y+r*cols+o,cols);
++        }
++    };
++    if(lanes==2) parallel_for(2,work); else work(0);
++}
++
++static void half_linear(const float *x,int rows,const Packed &w,const float *bias,float *y) {
++    const int dim=int(w.in),cols=int(w.out);
++    se2_profile::Timer time(se2_profile::FloatDot,double(rows)*cols*dim);
++    if(mac8::enabled() && rows>=mac8::halfThreshold(threads()) && rows<=256 && dim>=128 && dim<=8192 &&
++       !(dim%32) && cols>=64 && cols<=8192 && !(cols%64) && threads()<=2) {
++        auto fast=[&](float *dst) {
++            if(threads()==2 && cols%128==0) {
++                parallel_for(2,[&](int64_t lane) {
++                    chained_half(x,rows,w,bias,dst,int(lane)*(cols/2),cols/2);
++                });
++            } else chained_half(x,rows,w,bias,dst,0,cols);
++        };
++        auto plain=[&](float *dst){half_reference(x,rows,w,bias,dst);};
++        return mac8::gated(1,{2,rows,cols,dim,threads(),int(w.q8_rows()!=nullptr)},
++                           y,size_t(rows)*cols,fast,plain);
++    }
++    half_reference(x,rows,w,bias,y);
++}
+diff --git a/src/kernels/se2-profile.h b/src/kernels/se2-profile.h
+new file mode 100644
+index 0000000..350808a
+--- /dev/null
++++ b/src/kernels/se2-profile.h
+@@ -0,0 +1,46 @@
++#pragma once
++#include <chrono>
++#include <cstdint>
++
++namespace irodori::se2_profile {
++enum Part { FloatDot, SmallDot, Wide, Attn, CodecBLAS, OtherBLAS, Swi, Sigmoid, HeadNorm, Modulate, Count };
++enum Group { Res96, Res192, Res384, Res768, Up192, Up384, Up768, Up1536, Out96, NumGroups };
++struct Record {
++    double wall[NumGroups]{}, operations[NumGroups]{};
++    Group current=Out96;
++    double secs[Count]{}, macs[Count]{};
++    int calls[Count]{};
++    bool running=false;
++};
++inline thread_local Record record;
++struct Scope {
++    using Clock=std::chrono::steady_clock;
++    Group last;
++    Clock::time_point start;
++    Scope(Group group):last(record.current),start(record.running ? Clock::now() : Clock::time_point{}) {
++        record.current=group;
++    }
++    ~Scope() {
++        if(record.running) record.wall[record.current]+=std::chrono::duration<double>(Clock::now()-start).count();
++        record.current=last;
++    }
++};
++struct Timer {
++    using Clock=std::chrono::steady_clock;
++    Part part;
++    Clock::time_point start;
++    Timer(Part p, double macs):part(p),start(record.running ? Clock::now() : Clock::time_point{}) {
++        if(record.running) {
++            record.macs[part]+=macs;
++            ++record.calls[part];
++        }
++    }
++    ~Timer() {
++        if(record.running) {
++            double dt=std::chrono::duration<double>(Clock::now()-start).count();
++            record.secs[part]+=dt;
++            if(part==CodecBLAS) record.operations[record.current]+=dt;
++        }
++    }
++};
++}
+diff --git a/src/kernels/se2-snake-trial.h b/src/kernels/se2-snake-trial.h
+new file mode 100644
+index 0000000..b824d51
+--- /dev/null
++++ b/src/kernels/se2-snake-trial.h
+@@ -0,0 +1,94 @@
++#pragma once
++
++// Experimental only. Adapt the AVX-512 sin^2 range reduction to NEON,
++// then revisit the maximum and near-ties with scalar sinf before quantizing.
++static inline float32x4_t estimate_sin2(float32x4_t x) {
++    auto q=vrndnq_f32(vmulq_n_f32(x,.63661977236758134f));
++    auto r=vfmsq_n_f32(x,q,1.5703125f);
++    r=vfmsq_n_f32(r,q,4.837512969970703125e-4f);
++    r=vfmsq_n_f32(r,q,7.54978995489188216e-8f);
++    auto r2=vmulq_f32(r,r);
++    auto p=vfmaq_n_f32(vdupq_n_f32(8.3321608736e-3f),r2,-1.9515295891e-4f);
++    p=vfmaq_f32(vdupq_n_f32(-1.6666654611e-1f),p,r2);
++    p=vfmaq_f32(r,vmulq_f32(p,r2),r);
++    auto z=vmulq_f32(p,p);
++    auto odd=vtstq_u32(vreinterpretq_u32_s32(vcvtq_s32_f32(q)),vdupq_n_u32(1));
++    return vbslq_f32(odd,vsubq_f32(vdupq_n_f32(1.f),z),z);
++}
++
++// Chebyshev fit for sinc^2(sqrt(t)), t <= 6.25. Revisit the whole row
++// if any argument is outside the fitted range.
++static inline float32x4_t small_sin2(float32x4_t x) {
++    auto t=vmulq_f32(x,x);
++    auto p=vfmaq_n_f32(vdupq_n_f32(-4.0412202388e-6f),t,6.5049632322e-8f);
++    p=vfmaq_f32(vdupq_n_f32(.00014012290181f),p,t);
++    p=vfmaq_f32(vdupq_n_f32(-.0031725132864f),p,t);
++    p=vfmaq_f32(vdupq_n_f32(.044442286927f),p,t);
++    p=vfmaq_f32(vdupq_n_f32(-.33333249435f),p,t);
++    p=vfmaq_f32(vdupq_n_f32(.99999994654f),p,t);
++    return vmulq_f32(p,t);
++}
++
++#include "reader-envelope.h"
++
++template<int Mode>
++static float guarded_impl(const float *x, int c, const Snake &s, float *tmp, int8_t *dst) {
++    auto scalar=[&](int i) {
++        const float a=std::sin(x[i]*s.alpha[i]);
++        return x[i]+a*a*s.inv_alpha[i];
++    };
++    auto largest=vdupq_n_f32(0), arg=largest;
++    constexpr int batch=Mode==0 ? 4 : 16;
++    for(int base=0;base<c;base+=batch) {
++        for(int j=0;j<batch;j+=4) {
++            int i=base+j;
++            auto v=vld1q_f32(x+i), z=vmulq_f32(v,vld1q_f32(s.alpha+i));
++            arg=vmaxq_f32(arg,vabsq_f32(z));
++            auto estimate=vfmaq_f32(v,Mode==0 ? estimate_sin2(z) : small_sin2(z),vld1q_f32(s.inv_alpha+i));
++            vst1q_f32(tmp+i,estimate);
++            largest=vmaxq_f32(largest,vabsq_f32(estimate));
++        }
++    }
++    if constexpr(Mode!=0) {
++        if(vmaxvq_f32(arg)>2.5f) return guarded_impl<0>(x,c,s,tmp,dst);
++    }
++    float upper=vmaxvq_f32(largest);
++    if(!(upper>1.e-25f && vmaxvq_f32(arg)<1024.f)) {
++        for(int i=0;i<c;++i) tmp[i]=scalar(i);
++        return quantize_neon(tmp,c,dst);
++    }
++    float cutoff=upper*.99995f,most=0;
++    constexpr int span=Mode==2 ? 16 : 4;
++    for(int i=0;i<c;i+=span) {
++        auto a=vabsq_f32(vld1q_f32(tmp+i));
++        for(int j=4;j<span;j+=4) a=vmaxq_f32(a,vabsq_f32(vld1q_f32(tmp+i+j)));
++        if(vmaxvq_f32(a)>=cutoff) {
++            for(int j=i;j<i+span;++j) if(std::fabs(tmp[j])>=cutoff)
++                most=std::max(most,std::fabs(tmp[j]=scalar(j)));
++        }
++    }
++    float inv=most>0 ? 127.f/most : 0.f;
++    for(int i=0;i<c;i+=16) {
++        auto near=vdupq_n_f32(0);
++        auto round=[&](int j) {
++            auto v=vmulq_n_f32(vld1q_f32(tmp+i+j),inv);
++            auto q=vrndnq_f32(v);
++            near=vmaxq_f32(near,vabdq_f32(v,q));
++            return vmovn_s32(vcvtq_s32_f32(q));
++        };
++        auto a=round(0),b=round(4),e=round(8),f=round(12);
++        vst1q_s8(dst+i,vcombine_s8(vmovn_s16(vcombine_s16(a,b)),vmovn_s16(vcombine_s16(e,f))));
++        if(vmaxvq_f32(near)>=.498f) {
++            for(int j=i;j<i+16;++j) if(std::abs(tmp[j]*inv-float(dst[j]))>=.498f)
++                dst[j]=static_cast<int8_t>(std::nearbyint(scalar(j)*inv));
++        }
++    }
++    return most/127.f;
++}
++
++static float guarded_row(const float *x, int c, const Snake &s, float *tmp, int8_t *dst) {
++    if(experiment>=76) return reader_row(x,c,s,tmp,dst);
++    if(c<=192 && (experiment==55 || experiment==58)) return guarded_impl<1>(x,c,s,tmp,dst);
++    if(c<=192 && experiment==56) return guarded_impl<2>(x,c,s,tmp,dst);
++    return guarded_impl<0>(x,c,s,tmp,dst);
++}
+diff --git a/src/kernels/se2-taps.h b/src/kernels/se2-taps.h
+new file mode 100644
+index 0000000..aff457d
+--- /dev/null
++++ b/src/kernels/se2-taps.h
+@@ -0,0 +1,83 @@
++#pragma once
++#include "mac8-gather.h"
++
++// A single product emits all taps of one input row. Preserve the previous
++// tile's overlapping rows and gather the seven contributions in tap order.
++template<class Finish,class Stage>
++static void joined_conv7(const int8_t *q, const float *scales, int t, const Packed &w,
++                         const float *bias, int d, int tile, Finish finish, Stage stage) {
++    const int c=int(w.in), pad=3*d, stride=7*c;
++    const bool trans=experiment>=101 || (experiment==81 && c==96) || (experiment==82 && c==192);
++    auto &tmp=residual_scratch;
++    tmp.resize(0,0,(tile+2*pad)*stride);
++    std::vector<float> y(tile*c);
++    std::unique_ptr<SE2FC> all;
++    const float *matrix=nullptr;
++    if(experiment==43 || experiment>=48) {
++        tmp.resize(0,(tile+2*pad)*c,0);
++        matrix=prepare_matrix(static_cast<const int8_t *>(w.values),tmp,stride,c,trans);
++    } else {
++        all=std::make_unique<SE2FC>(static_cast<const int8_t *>(w.values),c,stride);
++    }
++    int lastFrom=0,lastTo=0;
++    for(int base=0;base<t;base+=tile) {
++        const int end=std::min(base+tile,t),from=std::max(0,base-pad),to=std::min(end+pad,t);
++        if(!all && to>lastTo) stage(lastTo,to,tmp.x.data());
++        {
++            Profile time(NORMAL);
++            if (lastTo>from) {
++                std::memmove(tmp.sums.data(),tmp.sums.data()+(from-lastFrom)*stride,
++                             (lastTo-from)*stride*sizeof(float));
++            }
++            if(to>lastTo) {
++                float *dest=tmp.sums.data()+(lastTo-from)*stride;
++                if(all) {
++                    se2_profile::Timer op(se2_profile::CodecBLAS,double(to-lastTo)*c*stride);
++                    all->run(q+lastTo*c,to-lastTo,dest);
++                } else {
++                    reader_gemm(to-lastTo,stride,c,tmp.x.data(),matrix,dest,trans);
++                }
++            }
++            lastFrom=from;
++            lastTo=to;
++            for(int r=base;r<end;++r) {
++                if(mac8::enabled() && r==std::max(base,pad)) {
++                    r+=interior<4,4>(r,std::min(end,t-pad),from,tmp.sums.data(),w.scales.data(),
++                                       bias,scales,c,d,y.data()+(r-base)*c);
++                    if(r==end)break;
++                }
++                const int lo=std::max(0,3-r/d),hi=std::min(7,4+(t-1-r)/d);
++                const int src=r+(lo-3)*d;
++                const float *first=tmp.sums.data()+(src-from)*stride+lo*c;
++                if(experiment==64 && lo==0 && hi==7) {
++                    // Interior rows have no missing taps. Keep the reduction in the original order.
++                    for(int o=0;o<c;o+=16) {
++                        auto acc=vld1q_f32_x4(bias+o);
++                        #pragma clang loop unroll(full)
++                        for(int j=0;j<7;++j) {
++                            auto dot=vld1q_f32_x4(first+j*(stride*d+c)+o);
++                            auto ws=vld1q_f32_x4(w.scales.data()+j*c+o);
++                            float xs=scales[src+j*d];
++                            for(int h=0;h<4;++h)
++                                acc.val[h]=vfmaq_f32(acc.val[h],dot.val[h],vmulq_n_f32(ws.val[h],xs));
++                        }
++                        vst1q_f32_x4(y.data()+(r-base)*c+o,acc);
++                    }
++                    continue;
++                }
++                for(int o=0;o<c;o+=16) {
++                    auto acc=vld1q_f32_x4(bias+o);
++                    for(int j=lo;j<hi;++j) {
++                        auto sums=vld1q_f32_x4(first+(j-lo)*(stride*d+c)+o);
++                        auto ws=vld1q_f32_x4(w.scales.data()+j*c+o);
++                        float xs=scales[src+(j-lo)*d];
++                        for(int h=0;h<4;++h)
++                            acc.val[h]=vfmaq_f32(acc.val[h],sums.val[h],vmulq_n_f32(ws.val[h],xs));
++                    }
++                    vst1q_f32_x4(y.data()+(r-base)*c+o,acc);
++                }
++            }
++        }
++        finish(y.data(),base,end-base);
++    }
++}
+diff --git a/src/kernels.h b/src/kernels.h
+index 4e8435d..0c123ef 100644
+--- a/src/kernels.h
++++ b/src/kernels.h
+@@ -45,6 +45,11 @@ struct Packed {
+     std::unique_ptr<uint8_t[]> store;
+     std::vector<float> scales;    // int8: a scale per output channel and tap
+     std::vector<int32_t> sums;    // int8, AVX-512's layout: -128 times the sum of each such row's values
++    bool exact_sgemm = false;     // 128 * sum(abs(q)) fits in 24 bits for every row
++    std::shared_ptr<const void> mapped;
++    const Q8Block *borrowed=nullptr;
++    const Q8Block *q8_rows() const { return borrowed?borrowed:(half_source.empty()?nullptr:half_source.data()); }
++    std::vector<Q8Block> half_source; // SE 2 experiment: expand to the original F16 in four-row tiles
+ };
+ 
+ /** The snake activation, x + sin^2(alpha x) inv_alpha, alpha and inv_alpha per channel. */
+diff --git a/src/linear.cpp b/src/linear.cpp
+index 5837fc9..3294ae6 100644
+--- a/src/linear.cpp
++++ b/src/linear.cpp
+@@ -14,6 +14,8 @@ std::vector<float> to_f32(const Tensor & t) {
+     } else if (t.type == DType::F16) {
+         const uint16_t * p = t.f16();
+         for (size_t i = 0; i < out.size(); i++) out[i] = f16_to_f32(p[i]);
++    } else if (t.type==DType::Q4_K) {
++        q4k_read(t.data,0,t.elements(),out.data());
+     } else {
+         const Q8Block * b = t.q8_0();
+         for (size_t i = 0; i < out.size(); i++) out[i] = f16_to_f32(b[i / kQ8Block].d) * b[i / kQ8Block].q[i % kQ8Block];
+@@ -47,6 +49,7 @@ std::vector<float> Linears::apply(const std::string & weight, const std::vector<
+ void Linears::apply_into(const std::string & weight, const std::vector<float> & x, int64_t rows, std::vector<float> & y) const {
+     const Layer & l = get(weight);
+     if ((int64_t) x.size() != rows * l.in) throw std::logic_error(weight + " was given input of another width");
++    if (&x == &y) throw std::logic_error("aliased output");
+     y.resize((size_t) (rows * l.out));
+     count_macs((double) rows * l.in * l.out);
+     k_.conv1d(x.data(), rows, l.w, l.bias.data(), 1, y.data());
+@@ -61,6 +64,7 @@ void Linears::apply_group(const std::vector<float> & x, int64_t rows,
+     for (const auto & [weight, y] : targets) {
+         const Layer & l = get(weight);
+         if ((int64_t) x.size() != rows * l.in) throw std::logic_error(weight + " was given input of another width");
++        if (!y || y == &x) throw std::logic_error("invalid output");
+         y->resize((size_t) (rows * l.out));
+         count_macs((double) rows * l.in * l.out);
+         outs.push_back({&l.w, l.bias.data(), y->data()});
+diff --git a/src/parallel.cpp b/src/parallel.cpp
+index aacf34f..a33b6c3 100644
+--- a/src/parallel.cpp
++++ b/src/parallel.cpp
+@@ -5,12 +5,19 @@
+ #include <mutex>
+ #include <thread>
+ #include <vector>
++#if defined(__APPLE__)
++#include <Accelerate/Accelerate.h>
++#include <time.h>
++#endif
+ 
+ namespace irodori {
+ 
+ namespace {
+ 
+ thread_local bool t_in_parallel = false;
++#if defined(__APPLE__)
++std::atomic<uint64_t> worker_ns{0}, worker_jobs{0};
++#endif
+ 
+ /**
+  * Threads kept for every parallel_for: starting and joining them on each call, hundreds of times a sentence, took 3 to
+@@ -53,6 +60,12 @@ public:
+ 
+ private:
+     void loop(int id) {
++#if defined(__APPLE__)
++        if (__builtin_available(iOS 18.0, macOS 15.0, *)) {
++            if(BLASSetThreading(BLAS_THREADING_SINGLE_THREADED)!=0 ||
++               BLASGetThreading()!=BLAS_THREADING_SINGLE_THREADED) std::terminate();
++        }
++#endif
+         t_in_parallel = true;
+         uint64_t seen = 0;
+         std::unique_lock<std::mutex> lock(m_);
+@@ -65,7 +78,14 @@ private:
+             void * ctx = ctx_;
+             const int64_t n = n_;
+             lock.unlock();
++#if defined(__APPLE__)
++            uint64_t begin=clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
++#endif
+             for (int64_t i; (i = next_.fetch_add(1, std::memory_order_relaxed)) < n;) call(ctx, i);
++#if defined(__APPLE__)
++            worker_ns.fetch_add(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)-begin,std::memory_order_relaxed);
++            worker_jobs.fetch_add(1,std::memory_order_relaxed);
++#endif
+             lock.lock();
+             if (active_.fetch_sub(1, std::memory_order_acq_rel) == 1) done_.notify_one();
+         }
+@@ -91,6 +111,11 @@ Pool & pool() {
+ 
+ }  // namespace
+ 
++#if defined(__APPLE__)
++double reader_worker_time() { return worker_ns.load()*1.e-9; }
++uint64_t reader_worker_jobs() { return worker_jobs.load(); }
++#endif
++
+ bool in_parallel() { return t_in_parallel; }
+ 
+ void run_parallel(int64_t n, int workers, void (*call)(void * ctx, int64_t i), void * ctx) { pool().run(n, workers, call, ctx); }
+diff --git a/src/synthesizer.cpp b/src/synthesizer.cpp
+index 6004f2a..c885c97 100644
+--- a/src/synthesizer.cpp
++++ b/src/synthesizer.cpp
+@@ -1,4 +1,5 @@
+ #include "synthesizer.h"
++#include "kernels/reader-progress.h"
+ 
+ #include <chrono>
+ #include <cmath>
+@@ -9,6 +10,8 @@
+ 
+ namespace irodori {
+ 
++int bench_trial_mode();
++
+ namespace {
+ 
+ double seconds_since(std::chrono::steady_clock::time_point t0) {
+@@ -36,7 +39,8 @@ int flattening_point(const TailCut & cut, const std::vector<float> & x, int fram
+ }  // namespace
+ 
+ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
+-    : m_(model), text_(model, kernels), speaker_(model, kernels), duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
++    : m_(model), text_(model, kernels), kernels_(kernels), speaker_(std::in_place,model,kernels),
++      duration_(model, kernels), dit_(model, kernels), sampler_(dit_, model),
+       codec_(model, kernels) {
+     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
+     tail_.window = (int) m_.u64("irodori-tts.tail.window");
+@@ -56,8 +60,9 @@ Synthesizer::Synthesizer(const Gguf & model, const Kernels & kernels)
+ 
+ Voice Synthesizer::voice_from_latent(const std::vector<float> & latent) const {
+     Voice v;
+-    v.speaker = speaker_.encode(latent);
+-    v.tokens = (int64_t) v.speaker.size() / speaker_.dim();
++    if(!speaker_) speaker_.emplace(m_,kernels_);
++    v.speaker = speaker_->encode(latent);
++    v.tokens = (int64_t) v.speaker.size() / speaker_->dim();
+     return v;
+ }
+ 
+@@ -68,7 +73,7 @@ Voice Synthesizer::load_voice(const std::string & path) const {
+     }
+     if (file.str("irodori-tts-voice.source") == "embedding") {
+         const Tensor & t = file.tensor("speaker");
+-        if (t.ne[0] != speaker_.dim()) throw std::runtime_error(path + "'s speaker condition does not fit the model");
++        if (t.ne[0] != (int64_t) m_.u64("irodori-tts.speaker.dim")) throw std::runtime_error(path + "'s speaker condition does not fit the model");
+         Voice v;
+         v.speaker.assign(t.f32(), t.f32() + t.elements());
+         v.tokens = t.ne[1];
+@@ -80,6 +85,14 @@ Voice Synthesizer::load_voice(const std::string & path) const {
+ }
+ 
+ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voice) {
++    return render_request(prepare_request(r, voice));
++}
++
++Synthesizer::PreparedRequest Synthesizer::prepare_request(const Request & r, const Voice & voice) {
++    return prepare_with_text(r,voice,nullptr,0);
++}
++
++Synthesizer::PreparedRequest Synthesizer::prepare_with_text(const Request &r,const Voice &voice,const float *features,int64_t tokens) {
+     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
+     const bool reference = voice.tokens > 0;
+     if (r.guidance && meanflow()) throw std::logic_error("a MeanFlow model takes no guidance");
+@@ -115,7 +128,10 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
+     const std::vector<int32_t> ids = text_.ids(normalized, text_.max_tokens(), "the text");
+     out.tokens = (int64_t) ids.size();
+     Conditions c;
+-    c.text = text_.encode(ids);
++    if(features) {
++        if(tokens!=out.tokens) throw std::logic_error("text length changed");
++        c.text.assign(features,features+tokens*text_.dim());
++    } else c.text = text_.encode(ids);
+     c.text_tokens = out.tokens;
+     if (untagged && Sampler::tags_guided(guidance)) {
+         // The text without its tags, for the branch of the guidance that leaves them out.
+@@ -144,9 +160,22 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
+     }
+     const Length length = duration_.length(r.length, predicted);
+     out.frames = length.frames;
++    scope.reset();
++    out.text_seconds = seconds_since(t0);
++    return {r, std::move(c), tail, guidance, steps, length, std::move(out)};
++}
+ 
+-    scope.emplace(out.stages, Stage::Prepare);
+-    const size_t n = (size_t) length.frames * latent_dim_, m = guidance.speaker_noise ? voice.speaker.size() : 0;
++Synthesizer::Result Synthesizer::render_request(PreparedRequest request) {
++    auto &c = request.conditions;
++    const auto &r = request.request;
++    const auto &tail = request.tail;
++    const auto &guidance = request.guidance;
++    const auto length = request.length;
++    const auto steps = request.steps;
++    Result out = std::move(request.partial);
++    auto t0 = std::chrono::steady_clock::now();
++    std::optional<StageScope> scope(std::in_place, out.stages, Stage::Prepare);
++    const size_t n = (size_t) length.frames * latent_dim_, m = guidance.speaker_noise ? c.speaker.size() : 0;
+     std::vector<float> x = r.noise, draw = r.speaker_draw;
+     if (x.empty()) {
+         // The runtime draws the speaker's noise after the latent's from the same generator.
+@@ -155,29 +184,119 @@ Synthesizer::Result Synthesizer::synthesize(const Request & r, const Voice & voi
+         x.resize(n);
+     }
+     if (x.size() != n || draw.size() != m) throw std::runtime_error("the noise given does not have the length's frames, or its speaker noise the voice's size");
+-    if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, voice.speaker);
++    if (guidance.speaker_noise) c.speaker_noise = speaker_noise(draw, c.speaker);
++    reader::checkpoint("prepare");
+     const Dit::Prepared prepared = dit_.prepare(c);
+-    out.text_seconds = seconds_since(t0);
++    out.text_seconds += seconds_since(t0);
+ 
+     t0 = std::chrono::steady_clock::now();
+     scope.emplace(out.stages, Stage::Sampling);
+     x = sampler_.sample(prepared, std::move(x), length.frames, steps, guidance, c.untagged_tokens > 0);
+     out.sampling_seconds = seconds_since(t0);
+ 
++    scope.reset();
++    finish_samples(out,std::move(x),length,tail);
++    return out;
++}
++
++void Synthesizer::finish_samples(Result &out,std::vector<float> x,const Length &length,const TailCut &tail) {
++    std::optional<StageScope> scope(std::in_place,out.stages,Stage::Sampling);
+     int64_t samples = length.samples;
+     if (!tail.keep) {
+         const int flat = flattening_point(tail, x, length.frames, latent_dim_);
+         if (flat > 0) samples = std::min(samples, (int64_t) flat * codec_.hop());
+     }
+-    t0 = std::chrono::steady_clock::now();
++    auto t0=std::chrono::steady_clock::now();
+     scope.emplace(out.stages, Stage::Codec);
+     // The samples before the cut depend on no frame beyond the codec's reach past it, so the rest is not decoded.
+     const int decoded = std::min(length.frames, (int) ((samples + codec_.hop() - 1) / codec_.hop()) + codec_.reach());
+     x.resize((size_t) decoded * latent_dim_);
+-    out.samples = codec_.decode(x);
++    const int bench = bench_trial_mode();
++    if (bench == 13 || bench == 14 || bench >= 17) {
++        // Neighbouring latent frames supply the codec's natural receptive field.
++        // Decode centre plus halo; only keep each centre. At actual sentence boundaries
++        // there is no artificial context, so the original zero-padding still applies.
++        const int block = (bench == 157 || (bench >= 162 && bench <= 167)) ? 512 : bench == 14 ? 64 : (bench == 21 || bench >= 31 ? 256 : 128), reach = codec_.reach();
++        const int hop=codec_.hop();
++        out.samples.reserve(size_t(decoded)*hop);
++        std::vector<float> section;
++        for(int from=0;from<decoded;from+=block) {
++            const int to=std::min(decoded,from+block);
++            const int a=std::max(0,from-reach), b=std::min(decoded,to+reach);
++            section.assign(x.begin()+size_t(a)*latent_dim_,x.begin()+size_t(b)*latent_dim_);
++            auto wave=codec_.decode(section);
++            out.samples.insert(out.samples.end(),wave.begin()+size_t(from-a)*hop,
++                                                wave.begin()+size_t(to-a)*hop);
++        }
++    } else {
++        out.samples = codec_.decode(x);
++    }
+     out.samples.resize((size_t) samples);
++    reader::checkpoint("wave");
+     out.codec_seconds = seconds_since(t0);
+-    scope.reset();
++}
++
++Synthesizer::Group Synthesizer::read_group(const std::vector<Request> &requests,const Voice &voice,bool group_text) {
++    if(!meanflow() || requests.empty() || requests.size()>8) throw std::logic_error("MeanFlow group size");
++    Group out;
++    std::vector<Dit::Prepared> conditions;
++    conditions.reserve(requests.size());
++    std::vector<Dit::Span> spans;
++    std::vector<Length> lengths;
++    std::vector<TailCut> tails;
++    std::vector<float> x;
++    std::vector<int64_t> sizes;
++    std::vector<float> features;
++    if(group_text) {
++        StageScope scope(out.shared,Stage::Text);
++        std::vector<int32_t> ids;
++        for(const auto &r:requests) {
++            auto sentence=text_.tokens(r.text);
++            sizes.push_back(int64_t(sentence.size()));
++            ids.insert(ids.end(),sentence.begin(),sentence.end());
++        }
++        if(ids.size()>512) throw std::logic_error("too many grouped tokens");
++        features=text_.encode(ids,Condition::Text,nullptr,&sizes);
++    }
++    int64_t frames=0,start=0;
++    for(const Request &r:requests) {
++        if(r.steps!=4 || r.guidance || !r.noise.empty() || !r.speaker_draw.empty())
++            throw std::logic_error("only the four-step seeded reader plan is supported");
++        auto u=group_text ? prepare_with_text(r,voice,features.data()+start,sizes.at(spans.size())) : prepare_request(r,voice);
++        start+=u.partial.tokens*text_.dim();
++        if(u.steps!=4 || u.guidance.speaker_noise || u.guidance.truncation || u.guidance.rescale_k ||
++           u.guidance.speaker_kv_scale!=1 || u.length.frames<1 || u.length.frames>512-frames)
++            throw std::logic_error("unsupported reader conditions");
++        frames+=u.length.frames;
++        lengths.push_back(u.length);
++        tails.push_back(u.tail);
++        out.outputs.push_back(std::move(u.partial));
++        auto &result=out.outputs.back();
++        auto begin=std::chrono::steady_clock::now();
++        StageScope scope(result.stages,Stage::Prepare);
++        auto noise=gaussian_noise(r.seed,size_t(u.length.frames)*latent_dim_);
++        x.insert(x.end(),noise.begin(),noise.end());
++        conditions.push_back(dit_.prepare(u.conditions));
++        spans.push_back({u.length.frames,&conditions.back()});
++        result.text_seconds+=seconds_since(begin);
++    }
++    {
++        StageScope scope(out.shared,Stage::Sampling);
++        const auto times=sampler_.schedule(4);
++        const std::vector<Branch> branches(1);
++        for(int i=0;i<4;++i) {
++            float t=times[i],dt=times[i+1]-t;
++            auto v=dit_.velocity(x,frames,t,t-times[i+1],conditions[0],branches,{},nullptr,&spans);
++            for(size_t j=0;j<x.size();++j) x[j]=x[j]+v[j]*dt;
++        }
++    }
++    size_t offset=0;
++    for(size_t i=0;i<lengths.size();++i) {
++        size_t to=offset+size_t(lengths[i].frames)*latent_dim_;
++        std::vector<float> part(x.begin()+offset,x.begin()+to);
++        finish_samples(out.outputs[i],std::move(part),lengths[i],tails[i]);
++        offset=to;
++    }
+     return out;
+ }
+ 
+diff --git a/src/synthesizer.h b/src/synthesizer.h
+index 3cc7fd1..f563dd4 100644
+--- a/src/synthesizer.h
++++ b/src/synthesizer.h
+@@ -61,6 +61,8 @@ public:
+     /** The voice of a voice file as `speech voice` writes it: a reference's latent, or a speaker condition itself. */
+     Voice load_voice(const std::string & path) const;
+     Voice voice_from_latent(const std::vector<float> & latent) const;
++    /** The encoded voice remains usable. Rebuild the encoder only if another latent is supplied. */
++    void release_voice_encoder() { speaker_.reset(); }
+ 
+     struct Result {
+         std::vector<float> samples;
+@@ -73,6 +75,23 @@ public:
+     /** The speech of `r` in `voice`; a request the runtime would refuse throws RequestError naming the option. */
+     Result synthesize(const Request & r, const Voice & voice);
+ 
++    struct PreparedRequest {
++        Request request;
++        Conditions conditions;
++        TailCut tail;
++        Guidance guidance;
++        int steps;
++        Length length;
++        Result partial;
++    };
++    PreparedRequest prepare_request(const Request & r, const Voice & voice);
++    Result render_request(PreparedRequest prepared);
++
++    // Narrow API for a look-ahead queue. Each sentence has its own text,
++    // speaker attention, seed, length, tail decision and waveform.
++    struct Group { std::vector<Result> outputs; StageCounts shared; };
++    Group read_group(const std::vector<Request> &requests,const Voice &voice,bool group_text=true);
++
+     int sample_rate() const { return codec_.sample_rate(); }
+     bool meanflow() const { return dit_.meanflow(); }
+     bool has_caption() const { return text_.has(Condition::Caption); }
+@@ -83,9 +102,12 @@ public:
+     int default_steps() const { return sampler_.default_steps(); }
+ 
+ private:
++    PreparedRequest prepare_with_text(const Request &r,const Voice &voice,const float *features,int64_t tokens);
++    void finish_samples(Result &out,std::vector<float> x,const Length &length,const TailCut &tail);
+     const Gguf & m_;
+     TextEncoder text_;
+-    SpeakerEncoder speaker_;
++    const Kernels & kernels_;
++    mutable std::optional<SpeakerEncoder> speaker_;
+     Duration duration_;
+     Dit dit_;
+     Sampler sampler_;
+diff --git a/src/text-encoder.cpp b/src/text-encoder.cpp
+index 72605dc..7a3a829 100644
+--- a/src/text-encoder.cpp
++++ b/src/text-encoder.cpp
+@@ -38,7 +38,7 @@ void rope_table(int64_t n, int64_t head_dim, float theta, std::vector<float> & c
+     }
+ }
+ 
+-void rope(std::vector<float> & x, int64_t n, int64_t heads, int64_t head_dim, const std::vector<float> & cos_t,
++void rope(float *x, int64_t n, int64_t heads, int64_t head_dim, const std::vector<float> & cos_t,
+           const std::vector<float> & sin_t) {
+     const int64_t half = head_dim / 2;
+     for (int64_t p = 0; p < n; p++) {
+@@ -55,8 +55,8 @@ void rope(std::vector<float> & x, int64_t n, int64_t heads, int64_t head_dim, co
+ }
+ 
+ /** y[n, heads * head_dim] = softmax(scale q k^T) v per head, each query seeing the keys at most `window` away. */
+-void attention(const std::vector<float> & q, const std::vector<float> & k, const std::vector<float> & v, int64_t n,
+-               int64_t heads, int64_t head_dim, int64_t window, std::vector<float> & y) {
++void attention(const float *q,const float *k,const float *v,int64_t n,
++               int64_t heads, int64_t head_dim, int64_t window,float *y) {
+     const int64_t width = heads * head_dim;
+     const float scale = 1.0f / std::sqrt((float) head_dim);
+     double keys = 0;
+@@ -118,8 +118,8 @@ TextEncoder::TextEncoder(const Gguf & model, const Kernels & kernels)
+         if (!has_[c]) continue;
+         const std::string backbone = c == (int) Condition::Text ? "text." : "caption.", p = projector((Condition) c);
+         const Tensor & embd = m_.tensor(backbone + "embd");
+-        if ((embd.type != DType::F16 && embd.type != DType::Q8_0) || embd.ne.size() != 2 || embd.ne[0] != hidden_) {
+-            throw std::runtime_error(backbone + "embd is not F16 or Q8_0 [hidden, vocabulary]");
++        if ((embd.type != DType::F16 && embd.type != DType::Q8_0 && embd.type != DType::Q4_K) || embd.ne.size() != 2 || embd.ne[0] != hidden_) {
++            throw std::runtime_error(backbone + "embd is not F16, Q8_0 or Q4_K [hidden, vocabulary]");
+         }
+         m_.read_rows_only(embd);
+         const Tensor & proj = m_.tensor(p + "proj.weight");
+@@ -196,10 +196,18 @@ void TextEncoder::rms_scaled(std::vector<float> & x, int64_t rows, const std::st
+     for (int64_t i = 0; i < rows * n; i++) x[(size_t) i] *= w[i % n];
+ }
+ 
+-std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Condition condition, const Hidden & hidden) const {
++std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Condition condition, const Hidden & hidden,const std::vector<int64_t> *segments) const {
+     if (!has_[(int) condition]) throw std::logic_error("the model has no encoder of this condition");
+     const int64_t n = (int64_t) ids.size(), head_dim = hidden_ / heads_;
+     if (n == 0) throw std::logic_error("the text encoder takes at least one id");
++    if(segments) {
++        int64_t total=0;
++        for(auto length:*segments) {
++            if(length<1 || length>n-total) throw std::logic_error("invalid text segment");
++            total+=length;
++        }
++        if(total!=n) throw std::logic_error("incorrect text segment lengths");
++    }
+     const std::string backbone = condition == Condition::Text ? "text." : "caption.", p = projector(condition);
+     const Linears & layers = linears(condition);
+     const Tensor & embd = m_.tensor(backbone + "embd");
+@@ -213,7 +221,9 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
+     for (int64_t t = 0; t < n; t++) {
+         const int64_t at = (int64_t) ids[(size_t) t] * hidden_;
+         float * xt = &x[(size_t) (t * hidden_)];
+-        if (embd.type == DType::Q8_0) {
++        if (embd.type == DType::Q4_K) {
++            q4k_read(embd.data,at,hidden_,xt);
++        } else if (embd.type == DType::Q8_0) {
+             const Q8Block * row = embd.q8_0() + at / kQ8Block;
+             for (int64_t i = 0; i < hidden_; i++) xt[i] = f16_to_f32(row[i / kQ8Block].d) * row[i / kQ8Block].q[i % kQ8Block];
+         } else {
+@@ -235,9 +245,17 @@ std::vector<float> TextEncoder::encode(const std::vector<int32_t> & ids, Conditi
+         if (l > 0) layer_norm(h, n, b + "attn_norm");
+         std::vector<float> q = layers.apply(b + "attn_q", h, n), k = layers.apply(b + "attn_k", h, n);
+         const std::vector<float> v = layers.apply(b + "attn_v", h, n);
+-        rope(q, n, heads_, head_dim, global ? cos_global : cos_local, global ? sin_global : sin_local);
+-        rope(k, n, heads_, head_dim, global ? cos_global : cos_local, global ? sin_global : sin_local);
+-        attention(q, k, v, n, heads_, head_dim, global ? n : window_, y);
++        // Row-wise products share the same weights, but RoPE and attention
++        // see only the positions within this particular sentence.
++        auto visit=[&](int64_t offset,int64_t length) {
++            rope(q.data()+offset,length,heads_,head_dim,global?cos_global:cos_local,global?sin_global:sin_local);
++            rope(k.data()+offset,length,heads_,head_dim,global?cos_global:cos_local,global?sin_global:sin_local);
++            attention(q.data()+offset,k.data()+offset,v.data()+offset,length,heads_,head_dim,global?length:window_,y.data()+offset);
++        };
++        if(segments) {
++            int64_t offset=0;
++            for(auto length:*segments) { visit(offset,length); offset+=length*hidden_; }
++        } else visit(0,n);
+         const std::vector<float> o = layers.apply(b + "attn_out", y, n);
+         for (size_t i = 0; i < x.size(); i++) x[i] += o[i];
+ 
+diff --git a/src/text-encoder.h b/src/text-encoder.h
+index 0c225ef..d90e5e8 100644
+--- a/src/text-encoder.h
++++ b/src/text-encoder.h
+@@ -36,7 +36,8 @@ public:
+     using Hidden = std::function<void(int index, const std::vector<float> & x)>;
+ 
+     /** The condition [T, dim()] of `ids`. */
+-    std::vector<float> encode(const std::vector<int32_t> & ids, Condition condition = Condition::Text, const Hidden & hidden = nullptr) const;
++    std::vector<float> encode(const std::vector<int32_t> & ids, Condition condition = Condition::Text, const Hidden & hidden = nullptr,
++                              const std::vector<int64_t> *segments = nullptr) const;
+ 
+     /** Whether the model holds the encoder of `condition`. */
+     bool has(Condition condition) const { return has_[(int) condition]; }

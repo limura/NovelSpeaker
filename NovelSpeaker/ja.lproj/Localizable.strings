@@ -2926,7 +2926,7 @@ Version 2.6.3
 "IrodoriSettings_Entry" = "Irodori-TTSの設定";
 "IrodoriSettings_Model" = "主モデル";
 
-"IrodoriSettings_ModelHelp" = "A14・M1以降のGPUに対応しています。端末や温度によって生成が再生に追いつかない場合があります。事前生成音声をご利用ください。";
+"IrodoriSettings_ModelHelp" = "iOS 18以降が必要です。A13ではCPU、A14・M1以降ではGPUで読み上げます。端末や温度によって生成が再生に追いつかない場合があります。事前生成音声をご利用ください。";
 
 "IrodoriSettings_NoModel" = "モデル未設定";
 
@@ -2943,6 +2943,7 @@ Version 2.6.3
 "IrodoriSettings_LegacyHelp" = "このスイッチは個別の代替音声を指定していない旧形式の声だけに適用されます。登録済みの声には適用されません。代替は標準の発話設定を一度試し、使えなければシステム音声を使います。";
 
 "Credits_IrodoriHeading" = "------- Irodori-TTSによる音声合成 -------";
+"Credits_IrodoriCPU" = "CPU版の実行エンジン: irodori-cpu (Sakasegawa、iOS向けに変更)";
 "Credits_IrodoriModelTerms" = "モデルごとの利用条件はモデルの取得画面と配布元で確認してください。";
 
 
@@ -3921,7 +3922,7 @@ Version 2.6.3
 "IrodoriL10n_Small_MF_MIT_codec_foundation_Apache_2_0" = "Small-MF：MIT / codec基盤 Apache-2.0";
 "IrodoriL10n_The_model_and_codec_use_MIT_the_codec_foundation_uses_Apache_2_0_Fol" = "モデルとcodecはMIT、codecの基盤はApache-2.0です。著作権表示・ライセンス文・必要なNOTICEの保持等、各ライセンスの条件に従ってください。モデル配布元は、本人の明示的な許可なく実在する人物の声を複製したり、その人物になりすましたりすることを禁止しています。また、聞き手を誤認させる偽情報の生成も禁止しています。説明だけで生成した声が偶然実在人物に似る場合があること、利用者が用途について責任を持つことも示しています。下記の固定revisionのモデルカードとLICENSE-MIT / LICENSE-APACHE-2.0で全文を確認してください。LargeのGemma利用条件への同意を兼ねるものではありません。";
 "IrodoriL10n_Irodori_background_transition" = "Irodori のバックグラウンド移行";
-"IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later" = "Irodori-TTSはApple GPU Family 7以上（A14・M1以降）で利用できます。";
+"IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later" = "Irodori-TTSはiOS 18以降で、A13搭載端末またはApple GPU Family 7以上の端末で利用できます。";
 "IrodoriL10n_Import_an_Irodori_TTS_model_in_settings" = "Irodori-TTSのモデルを設定画面から取り込んでください。";
 "IrodoriL10n_Irodori_TTS_synthesis_stopped_because_the_app_entered_the_background" = "Irodori-TTS: バックグラウンドへの移行により合成を停止しました。";
 "IrodoriL10n_Irodori_TTS_synthesis_2f_s_audio_2f_s_thermal_state_d" = "Irodori-TTS: 合成 %.2f秒 / 音声 %.2f秒 / 温度状態 %d";
@@ -4703,3 +4704,30 @@ Version 2.6.3
 "SpeakerSettings_BulkDelete" = "選択した発話設定を削除";
 "SpeakerSettings_BulkDeleteConfirm" = "発話設定を%d件削除しますか？";
 "SpeakerSettings_BulkDeleteHelp" = "標準の発話設定と登録済みの声は削除されません。削除した発話設定を使っていた箇所では、設定の選び直しが必要になる場合があります。";
+
+"IrodoriV5MF_PlaybackSteps" = "高速読み上げモデル（4ステップ固定）";
+"IrodoriV5MF_VoiceDesignUnavailable" = "v5 Small-MF では「説明から声を作る」は利用できません。使うには「モデルを取得」から通常の v5 Small をダウンロードして選択してください。すでに取得済みなら、モデル一覧で切り替えるだけです。参照音声から声を登録する機能はそのまま使えます。";
+
+"IrodoriUI_LegacyModelNotOffered" = "このモデルは取得済みなら引き続き使えます。削除すると、アプリのモデル一覧からは取得し直せません。";
+
+"IrodoriCPUUnsupportedModel" = "このモデルは、この端末でバックグラウンド合成に対応していません。";
+"IrodoriCPUUnavailableBudget" = "CPU使用量の上限内でバックグラウンド合成を続けられませんでした。";
+"IrodoriCPUFailure" = "Irodori-TTS のバックグラウンド合成に失敗しました（%@、コード %d）。";
+
+"IrodoriCPUBackgroundHelp" = "バックグラウンドでは同じ話者とモデルで読み上げを続けます。音声の準備に時間がかかるときは、用意でき次第、同じ位置から再開します。";
+
+"IrodoriSE2ForegroundProbeHelp" = "この端末の本文読み上げには MF モデルと CPU 1スレッドを使います。ロック中は CPU の使用を抑えるため、音声ができるまで読み上げが途切れることがあります。";
+
+"IrodoriSE2CPUVoiceError" = "CPUでの声の生成または変換に失敗しました（コード %d）。";
+"IrodoriSE2VoiceDesignOnly" = "「説明から声を作る」専用です。本文の読み上げには利用できません。";
+"IrodoriSE2NeedsVoiceDesignModel" = "説明から声を作るには、通常の v5 Small Q4_K（約1.11 GB）を追加してください。本文の読み上げは引き続き MF モデルを使います。";
+"IrodoriSE2PlaybackRequiresMF" = "この端末で試聴や本文読み上げをするには、Irodori-TTS v5 Small-MF Q8_0 を選択してください。";
+"IrodoriCPUForegroundFailure" = "Irodori-TTS の CPU 合成に失敗しました（%@、コード %d）。";
+"IrodoriSE2GPUUnavailable" = "この操作は、この端末の CPU モードでは利用できません。";
+"IrodoriSE2ModelRequirements" = "日本語 / iOS %d以降・CPUで合成";
+"IrodoriVoice_EncodingTitle" = "声データに変換中…";
+"IrodoriVoice_EncodingHelp" = "試聴した音声を、読み上げに使える声データに変換しています。この画面のままお待ちください。";
+"IrodoriVoice_DeferredEncodingHelp" = "登録するか「この声で読み上げを確認」を押すと、読み上げ用の声データに変換します。";
+"IrodoriV5StandardModelPurpose" = "品質重視。自然な読み上げを優先。「説明から声を作る」にも対応。";
+"IrodoriV5MFModelPurpose" = "速度重視。通常版より速く音声を生成します。";
+"IrodoriV5SharedPronunciationNote" = "どちらのモデルでも、文末などの読み方が不自然になることがあります。";

@@ -65,6 +65,20 @@ final class VoicevoxCacheAutoGeneration {
             return
         }
         #if !targetEnvironment(macCatalyst)
+        let route = IrodoriRuntime.shared.playbackRoute
+        if !route.foreground, route.usesCPU, StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
+            guard VoicevoxCacheLead.keepGeneratingBelowMinutes > 0 else {
+                VoicevoxCacheGenerator.shared.stopLockedIrodoriFill()
+                return
+            }
+            guard let context = VoicevoxCore.shared.diskCacheContext, StorySpeaker.shared.isPlayng,
+                  let session = StorySpeaker.shared.speaker.speaker.voicevoxSynthesisSession,
+                  session.playbackID != nil,
+                  VoicevoxCore.shared.isSynthesisSessionCurrent(session) else { return }
+            VoicevoxCacheGenerator.shared.startLockedIrodoriFill(.init(novelID: context.novelID,
+                chapterNumber: context.chapterNumber, session: session, revision: route.revision))
+            return
+        }
         if !IrodoriRuntime.shared.canGenerate,
            StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
             VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: NSLocalizedString("AfterAI_AudioForegroundOnly", comment: ""))
@@ -126,7 +140,7 @@ final class VoicevoxCacheAutoGeneration {
                     "[VOICEVOX音声生成] この先の貯金が \(VoicevoxCacheGenerationProgress.durationText(seconds: lead))"
                     + "(下限\(VoicevoxCacheLead.keepGeneratingBelowMinutes)分)なので、読み上げの裏で作り足します",
                     isForDebug: true)
-                VoicevoxCacheGenerator.shared.start(novelID: context.novelID, mode: .followingPlayback)
+                VoicevoxCacheGenerator.shared.startFollowingPlayback(novelID: context.novelID, session: session)
             }
         } else {
             if VoicevoxCacheGenerator.shared.runningNovelID != nil,
@@ -201,7 +215,7 @@ final class VoicevoxCacheAutoGeneration {
                     continue
                 }
                 let styleId = block.type == "IRODORI" ? IrodoriConfiguration.styleID : VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
-                let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier)
+                let key = VoicevoxDiskCacheStore.foregroundKey(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier)
                 durations.append(store.durationSeconds(novelID: context.novelID, chapterNumber: context.chapterNumber, key: key))
             }
         }

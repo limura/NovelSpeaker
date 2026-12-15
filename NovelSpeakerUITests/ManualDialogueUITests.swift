@@ -1208,17 +1208,19 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         let deleted = app.staticTexts["IrodoriModelStatus"]; reveal(deleted, in: app)
         XCTAssertTrue(deleted.label.hasPrefix("取得済みモデルと再開用一時ファイルを削除しました"))
         let available = app.buttons["IrodoriModelChoose-" + unusedID]
-        reveal(available, in: app, upward: false); XCTAssertTrue(available.label.contains("ダウンロード"))
-        screenshot("model-returned-to-available")
+        XCTAssertTrue(available.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["IrodoriModelChoose-" + currentID].exists)
+        screenshot("legacy-model-stays-hidden-after-deletion")
     }
     func testVerifiedModelCatalogShowsTermsWithoutStartingDownload() {
         let app = launch(); openModelList(app)
-        for id in ["q4_k", "q5_k", "q6_k", "q8_0", "f16"] {
-            let row = app.buttons["IrodoriModelChoose-irodori-small-mf-v4.1-" + id]
-            reveal(row, in: app); XCTAssertTrue(row.exists)
-        }
-        screenshot("five-models-simple-rows")
-        let row = app.buttons["IrodoriModelChoose-irodori-small-mf-v4.1-q4_k"]; reveal(row, in: app, upward: false); row.tap()
+        let v5 = app.buttons["IrodoriModelChoose-irodori-small-v5-q4_k"]
+        let mf = app.buttons["IrodoriModelChoose-irodori-small-mf-v5-q8_0"]
+        reveal(v5, in: app); XCTAssertTrue(v5.exists)
+        reveal(mf, in: app); XCTAssertTrue(mf.exists)
+        XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriModelChoose-irodori-small-mf-v4.1-")).firstMatch.exists)
+        screenshot("v5-and-v5-mf-only")
+        reveal(v5, in: app, upward: false); v5.tap()
         XCTAssertTrue(app.navigationBars["モデルの利用条件"].waitForExistence(timeout: 5))
         screenshot("model-terms-before-download")
         let cancel = app.buttons["取り消す"]; reveal(cancel, in: app); cancel.tap()
@@ -1418,9 +1420,9 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         XCTAssertTrue(notice.isHittable)
         let link = app.buttons["IrodoriModelSetupLink"]; reveal(link, in: app, upward: false); link.tap()
         let models = app.buttons["IrodoriModelsEntry"]; XCTAssertTrue(models.waitForExistence(timeout: 5)); models.tap()
-        let q4 = app.buttons["IrodoriModelChoose-irodori-small-mf-v4.1-q4_k"]; reveal(q4, in: app); q4.tap()
+        let q4 = app.buttons["IrodoriModelChoose-irodori-small-v5-q4_k"]; reveal(q4, in: app); q4.tap()
         let agree = app.buttons["IrodoriModelAgreeDownload"]; reveal(agree, in: app); agree.tap()
-        let selected = app.buttons.matching(identifier: "IrodoriModelChoose-irodori-small-mf-v4.1-q4_k").matching(NSPredicate(format: "label CONTAINS %@", "使用中")).firstMatch
+        let selected = app.buttons.matching(identifier: "IrodoriModelChoose-irodori-small-v5-q4_k").matching(NSPredicate(format: "label CONTAINS %@", "使用中")).firstMatch
         XCTAssertTrue(selected.waitForExistence(timeout: 15))
         app.navigationBars.buttons.element(boundBy: 0).tap()
         app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -1469,14 +1471,14 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
     }
     func testModelDownloadAndAdoptionAreSeparateWithFakeTransport() {
         let app = launch(modelFlow: true); openModelList(app)
-        let q4 = app.buttons["IrodoriModelChoose-irodori-small-mf-v4.1-q4_k"]
+        let q4 = app.buttons["IrodoriModelChoose-irodori-small-v5-q4_k"]
         reveal(q4, in: app); q4.tap()
         let agree = app.buttons["IrodoriModelAgreeDownload"]; reveal(agree, in: app); agree.tap()
-        let downloaded = app.buttons.matching(identifier: "IrodoriModelChoose-irodori-small-mf-v4.1-q4_k").matching(NSPredicate(format: "label CONTAINS %@", "取得済み")).firstMatch
+        let downloaded = app.buttons.matching(identifier: "IrodoriModelChoose-irodori-small-v5-q4_k").matching(NSPredicate(format: "label CONTAINS %@", "取得済み")).firstMatch
         XCTAssertTrue(downloaded.waitForExistence(timeout: 15))
         XCTAssertFalse(downloaded.label.contains("使用中")); screenshot("model-downloaded-not-selected")
         downloaded.tap()
-        let selected = app.buttons.matching(identifier: "IrodoriModelChoose-irodori-small-mf-v4.1-q4_k").matching(NSPredicate(format: "label CONTAINS %@", "使用中")).firstMatch
+        let selected = app.buttons.matching(identifier: "IrodoriModelChoose-irodori-small-v5-q4_k").matching(NSPredicate(format: "label CONTAINS %@", "使用中")).firstMatch
         XCTAssertTrue(selected.waitForExistence(timeout: 10)); screenshot("model-explicitly-selected")
     }
     func testAdvancedManualImportCanBeCancelled() {
@@ -1493,9 +1495,9 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
         app.launch()
         let entry = app.buttons["IrodoriModelsEntry"]; reveal(entry, in: app); entry.tap()
         XCTAssertTrue(app.navigationBars["Download and select a voice model"].waitForExistence(timeout: 5))
-        let q4 = app.buttons["IrodoriModelChoose-irodori-small-mf-v4.1-q4_k"]; reveal(q4, in: app)
+        let q4 = app.buttons["IrodoriModelChoose-irodori-small-v5-q4_k"]; reveal(q4, in: app)
         screenshot("model-list-English-AX")
-        let info = app.buttons["IrodoriModelInfo-irodori-small-mf-v4.1-q4_k"]; reveal(info, in: app); info.tap()
+        let info = app.buttons["IrodoriModelInfo-irodori-small-v5-q4_k"]; reveal(info, in: app); info.tap()
         XCTAssertTrue(app.navigationBars["Model information"].waitForExistence(timeout: 5)); screenshot("model-info-English-AX")
     }
 
@@ -4361,9 +4363,17 @@ final class TabSafeProductNavigationUITests:XCTestCase {
     private func checkRightsNotation(english: Bool) {
         let app = launch(english ? ["-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"] : [], english: english)
         app.buttons[english ? "Settings" : "設定"].firstMatch.tap()
-        let rights = app.staticTexts[english ? "Copyrights" : "権利表記"].firstMatch
-        for _ in 0..<25 {if rights.isHittable {break};app.swipeUp()}
-        XCTAssertTrue(rights.isHittable)
+        let settings = app.tables.firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 8), "Settings form did not open")
+        let rights = settings.staticTexts[english ? "Copyrights" : "権利表記"].firstMatch
+        for _ in 0..<30 {
+            if rights.isHittable { break }
+            // Start inside the form; a screen-wide gesture can start on the floating tab bar.
+            let start = settings.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.74))
+            let end = settings.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.18))
+            start.press(forDuration: 0.01, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        }
+        XCTAssertTrue(rights.isHittable, "Copyrights row was not reached")
         rights.tap()
         let text = app.textViews["RightsNotationText"]
         XCTAssertTrue(text.waitForExistence(timeout: 8))
@@ -4373,6 +4383,13 @@ final class TabSafeProductNavigationUITests:XCTestCase {
         XCTAssertTrue(contents.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix(iconHeading))
         XCTAssertFalse(contents.contains("[[IRODORI_CREDITS]]"))
         for expected in [irodoriHeading, "Irodori-TTS (Aratako)", "https://github.com/nyosegawa/speech.cpp", "------- ggml -------", "The ggml authors", "SZTextView"] {
+            XCTAssertTrue(contents.contains(expected), expected)
+        }
+        let cpuCredit = english ? "CPU runtime: irodori-cpu (Sakasegawa, modified for iOS)"
+                                : "CPU版の実行エンジン: irodori-cpu (Sakasegawa、iOS向けに変更)"
+        for expected in [cpuCredit, "https://github.com/nyosegawa/irodori-cpu", "------- irodori-cpu -------",
+                         "Apache License", "Copyright 2026 Sakasegawa", "------- Unicode-15.0.0 -------",
+                         "1991-2022 Unicode, Inc."] {
             XCTAssertTrue(contents.contains(expected), expected)
         }
         if english {

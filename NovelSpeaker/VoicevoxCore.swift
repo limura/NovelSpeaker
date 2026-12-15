@@ -95,6 +95,57 @@ struct VoicevoxStyle {
 /// 生産者の世代。切り替え前から残った読み上げ・生成バッチを再開後も拒否する。
 struct VoicevoxSynthesisSession: Equatable, Sendable {
     let generation: UInt64
+    let playbackID: UUID?
+    init(generation: UInt64, playbackID: UUID? = nil) {
+        self.generation = generation
+        self.playbackID = playbackID
+    }
+}
+
+/// An uninterrupted foreground return may use completed CPU audio on a GPU
+/// miss. Manual playback or a seek gets a new ID; automatic chapter advance
+/// keeps the same ID.
+final class IrodoriForegroundAudioHandoff: @unchecked Sendable {
+    private let lock = NSLock()
+    private var precedingBackground: (id: UUID, revision: UInt64)?
+    func noteBackgroundAudio(session: VoicevoxSynthesisSession, revision: UInt64) {
+        guard let id = session.playbackID else { return }
+        lock.lock(); defer { lock.unlock() }
+        precedingBackground = (id, revision)
+    }
+    func allowsReuse(session: VoicevoxSynthesisSession, revision: UInt64) -> Bool {
+        guard let id = session.playbackID else { return false }
+        lock.lock(); defer { lock.unlock() }
+        guard let precedingBackground, precedingBackground.id == id,
+              precedingBackground.revision &+ 1 == revision else { return false }
+        return true
+    }
+}
+
+/// Only a particular uninterrupted playback in a particular lock interval
+/// may use this low-priority CPU fill. No user data is written by a stale job.
+final class LockedIrodoriPlaybackFill: @unchecked Sendable, Equatable {
+    let novelID: String
+    let chapterNumber: Int
+    let session: VoicevoxSynthesisSession
+    let revision: UInt64
+    private let lock = NSLock()
+    private var cancelled = false
+
+    init(novelID: String, chapterNumber: Int, session: VoicevoxSynthesisSession, revision: UInt64) {
+        self.novelID = novelID
+        self.chapterNumber = chapterNumber
+        self.session = session
+        self.revision = revision
+    }
+    static func == (lhs: LockedIrodoriPlaybackFill, rhs: LockedIrodoriPlaybackFill) -> Bool { lhs === rhs }
+    var isCancelled: Bool { lock.lock(); defer { lock.unlock() }; return cancelled }
+    func cancel() { lock.lock(); defer { lock.unlock() }; cancelled = true }
+
+    func matches(session: VoicevoxSynthesisSession?, chapterNumber: Int, revision: UInt64, usesCPU: Bool) -> Bool {
+        !isCancelled && usesCPU && self.session.playbackID != nil && self.session == session
+            && self.chapterNumber == chapterNumber && self.revision == revision
+    }
 }
 
 enum VoicevoxEngineSwitchError: Error {
@@ -243,7 +294,11 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     }
 
     nonisolated var isAcceptingSynthesisRequests: Bool { scheduler.isAcceptingRequests }
-    nonisolated func newSynthesisSession() -> VoicevoxSynthesisSession { scheduler.newSession() }
+    private nonisolated let foregroundAudioHandoff = IrodoriForegroundAudioHandoff()
+    nonisolated func newSynthesisSession(forPlayback: Bool = false) -> VoicevoxSynthesisSession {
+        let session = scheduler.newSession()
+        return forPlayback ? .init(generation: session.generation, playbackID: UUID()) : session
+    }
     nonisolated func isSynthesisSessionCurrent(_ session: VoicevoxSynthesisSession) -> Bool {
         scheduler.isSessionCurrent(session)
     }
@@ -321,7 +376,8 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     /// 指定テキストが先行合成済みなら、その WAV のバイト数を返す(未合成なら nil)。
     /// 「未再生の貯金が何秒あるか」を数えるために使う。actorへ入らず参照できる。
     nonisolated func cachedWavByteCount(text: String, styleId: UInt32, voiceIdentifier: String? = nil) -> Int? {
-        return audioProvider.memoryByteCount(key: Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier))
+        let cpu = styleId == IrodoriConfiguration.styleID && IrodoriRuntime.shared.usesCPUForPlayback
+        return audioProvider.memoryByteCount(key: VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu))
     }
 
     nonisolated private func clearCache() {
@@ -350,7 +406,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
 
     /// 既にディスクに作ってあるか(音声そのものは読まない)。
     nonisolated func isStoredOnDisk(text: String, styleId: UInt32, voiceIdentifier: String? = nil) -> Bool {
-        return audioProvider.isStoredOnDisk(key: Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier))
+        return audioProvider.isStoredOnDisk(key: VoicevoxDiskCacheStore.foregroundKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier))
     }
 
     /// 合成できた音声をディスクにも積む。行列のワーカーが、合成の完了直後に呼ぶ。
@@ -368,6 +424,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
                                                wav: Data,
                                                destination: VoicevoxSynthesisScheduler.FillDestination?) {
         guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+        if let fill = request.lockedIrodoriFill, !lockedFillRouteIsCurrent(fill) { return }
         let novelID: String
         let chapterNumber: Int
         let area: VoicevoxDiskCacheStore.Area
@@ -402,6 +459,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         do {
             let encoded = try VoicevoxAudioCompressor.encode(wav: wav)
             guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+            if let fill = request.lockedIrodoriFill, !lockedFillRouteIsCurrent(fill) { return }
             try VoicevoxDiskCacheStore.shared.store(
                 novelID: novelID,
                 chapterNumber: chapterNumber,
@@ -1078,19 +1136,53 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         try StorefrontFeaturePolicy.requireOptionalFeatures()
         let session = session ?? newSynthesisSession()
         try scheduler.checkSession(session)
-        let key = Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
-        // メモリに無くても、事前に作ってディスクに貯めてあれば、そこから即座に返せる。
-        // 背面バッテリーでは実時間合成が原理的に不可能(必要CPU率128〜226%に対し使えるのは80%)
-        // なので、背面での無音を無くせるのは実質ディスクの経路だけ。
-        if let hit = audioProvider.audio(key: key) {
+        // Demand follows lifecycle changes, but each queued item and cache entry
+        // belongs to the backend captured for that attempt.
+        let isIrodori = styleId == IrodoriConfiguration.styleID
+        for _ in 0..<4 {
+            let route = isIrodori ? IrodoriRuntime.shared.playbackRoute : (usesCPU: false, revision: UInt64(0), foreground: true)
+            let allowCPUHandoff = isIrodori && !route.usesCPU
+                && foregroundAudioHandoff.allowsReuse(session: session, revision: route.revision)
+            do {
+                let data = try await playbackAudio(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier,
+                                                   session: session, cpu: route.usesCPU, allowCPUHandoff: allowCPUHandoff)
+                try scheduler.checkSession(session)
+                if !isIrodori || route.revision == IrodoriRuntime.shared.playbackRoute.revision {
+                    if route.usesCPU && !IrodoriRuntime.isCPUOnlyPlaybackDevice {
+                        foregroundAudioHandoff.noteBackgroundAudio(session: session, revision: route.revision)
+                    }
+                    return data
+                }
+            } catch {
+                try Task.checkCancellation()
+                try scheduler.checkSession(session)
+                if !isIrodori || route.revision == IrodoriRuntime.shared.playbackRoute.revision { throw error }
+            }
+        }
+        throw CancellationError()
+    }
+
+    private nonisolated func playbackAudio(text: String, styleId: UInt32, voiceIdentifier: String?, session: VoicevoxSynthesisSession, cpu: Bool, allowCPUHandoff: Bool) async throws -> Data {
+        let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
+        // Cache keys keep both backends separate. If permitted, try the other
+        // backend only on a cache miss, and never schedule work on it here.
+        let alternateKey: String? = cpu
+            ? (IrodoriRuntime.isCPUOnlyPlaybackDevice ? nil : Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier))
+            : (allowCPUHandoff ? VoicevoxDiskCacheStore.cpuKey(fromGPUKey: key) : nil)
+        let cached = audioProvider.audio(key: key).map { (key, $0) }
+            ?? alternateKey.flatMap { candidate in audioProvider.audio(key: candidate).map { (candidate, $0) } }
+        if let (hitKey, hit) = cached {
+            if allowCPUHandoff && hitKey != key {
+                IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "foreground_cpu_handoff"])
+            }
             #if DEBUG
-            if styleId == IrodoriConfiguration.styleID { IrodoriTrace.log("cache_reuse", key: key, voice: voiceIdentifier, detail: "source=\(hit.source)") }
+            if styleId == IrodoriConfiguration.styleID { IrodoriTrace.log("cache_reuse", key: hitKey, voice: voiceIdentifier, detail: "source=\(hit.source)") }
             #endif
             if hit.source == .memory {
                 // 再生に使い終わった事を記録する。キャッシュが上限に達した時、
                 // これが付いている物から先に捨てる(付いていない=まだ再生していない物を
                 // 捨てると、用意できていたのに再生直前で消える事になる)。
-                audioProvider.markPlayed(key: key)
+                audioProvider.markPlayed(key: hitKey)
             }
             try StorefrontFeaturePolicy.requireOptionalFeatures()
             return hit.data
@@ -1103,13 +1195,24 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         // どちらなのかで対処が全く変わるため、ここで記録しておく。
         let wasQueued = scheduler.status(key: key) != .notQueued
         VoicevoxSilenceReporter.shared.noteCacheMiss(wasQueuedForPrefetch: wasQueued)
+        #if DEBUG
+        if styleId == IrodoriConfiguration.styleID && !cpu, let context = diskCacheContext {
+            let cpuKey = VoicevoxDiskCacheStore.cpuKey(fromGPUKey: key)
+            let cpuReady = audioProvider.memoryByteCount(key: cpuKey) != nil
+                || VoicevoxDiskCacheStore.shared.contains(novelID: context.novelID,
+                    chapterNumber: context.chapterNumber, key: cpuKey)
+            IrodoriPlaybackMetrics.record(style: styleId, values: ["event": "foreground_gpu_cache_miss",
+                "block_index": StorySpeaker.shared.speaker.currentSpeechBlockIndex,
+                "queued": wasQueued, "cpu_audio_ready": cpuReady, "cpu_handoff_allowed": allowCPUHandoff])
+        }
+        #endif
 
         // あとは行列に任せる。再生が今必要としている物は行列の中で常に先頭に来るし、
         // 同じ鍵が既に(先行合成や作り足しとして)積まれて・作られていれば
         // それに相乗りして同じ結果を受け取る。完成品はワーカーがディスクへも積むので、
         // 次に同じ所を聴く時には出来ている。
         let data = try await scheduler.resultForPlayback(
-            request: VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session, voiceIdentifier: voiceIdentifier))
+            request: VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu))
         try StorefrontFeaturePolicy.requireOptionalFeatures()
         return data
     }
@@ -1141,11 +1244,12 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     @discardableResult
     nonisolated func schedulePrefetch(blockIndex: Int, text: String, styleId: UInt32, voiceIdentifier: String? = nil, session: VoicevoxSynthesisSession? = nil) -> Bool {
         let session = session ?? newSynthesisSession()
-        let key = Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
+        let cpu = styleId == IrodoriConfiguration.styleID && IrodoriRuntime.shared.usesCPUForPlayback
+        let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
         // 既に出来ている物は積まない。ここを見ないと、事前生成しておいたのに
         // 再生の度に先行合成が走り、ディスクキャッシュがあってもCPUを使ってしまう。
         if audioProvider.isAvailable(key: key) { return false }
-        var request = VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session, voiceIdentifier: voiceIdentifier)
+        var request = VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
         if let context = diskCacheContext {
             request.playbackContext = .init(novelID: context.novelID, chapterNumber: context.chapterNumber, blockIndex: blockIndex)
         }
@@ -1231,12 +1335,13 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
                             // Unknown readiness is a barrier, never a reason to skip this block.
                             return "unprepared-irodori:\(index)"
                         }
-                        return VoicevoxDiskCacheStore.key(text: block.speechText, preparedIrodoriSignature: signature)
+                        let gpuKey = VoicevoxDiskCacheStore.key(text: block.speechText, preparedIrodoriSignature: signature)
+                        return request.irodoriCPU ? VoicevoxDiskCacheStore.cpuKey(fromGPUKey: gpuKey) : gpuKey
                     }
                     return Self.cacheKey(text: block.speechText, styleId: Self.styleId(fromVoiceIdentifier: block.voiceIdentifier))
                 }, isAvailable: { self.audioProvider.isAvailable(key: $0) })
             }
-            let state = BufferedPlaybackFrontierState(foreground: IrodoriRuntime.shared.canGenerate,
+            let state = BufferedPlaybackFrontierState(foreground: IrodoriRuntime.shared.canGenerate || (request.irodoriCPU && IrodoriRuntime.shared.usesCPUForPlayback),
                 playing: book.isPlayng && speaker.isSpeaking,
                 currentRequest: self.scheduler.isCurrentRecoveryRequest(request) && !Task.isCancelled,
                 sessionMatches: speaker.speaker.voicevoxSynthesisSession == request.session,
@@ -1261,7 +1366,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
                 book.speaker.speaker.voicevoxSynthesisSession == request.session)
         }
         // Foreground/generation may have changed during the main-actor hop.
-        let state = IrodoriPlaybackRecoveryState(foreground: IrodoriRuntime.shared.canGenerate,
+        let state = IrodoriPlaybackRecoveryState(foreground: IrodoriRuntime.shared.canGenerate || (request.irodoriCPU && IrodoriRuntime.shared.usesCPUForPlayback),
             playing: playingMatches.0, currentIrodori: playingMatches.1,
             currentRequest: scheduler.isCurrentRecoveryRequest(request), playbackSessionMatches: playingMatches.2)
         let allowed = state.permitsRecovery && !Task.isCancelled
@@ -1273,6 +1378,23 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         return allowed
     }
 
+    private nonisolated func lockedFillRouteIsCurrent(_ fill: LockedIrodoriPlaybackFill) -> Bool {
+        let route = IrodoriRuntime.shared.playbackRoute
+        return !route.foreground && route.usesCPU && route.revision == fill.revision && !fill.isCancelled
+            && scheduler.isSessionCurrent(fill.session) && diskCacheContext?.novelID == fill.novelID
+            && diskCacheContext?.chapterNumber == fill.chapterNumber
+    }
+
+    @MainActor func lockedFillPlaybackIndex(_ fill: LockedIrodoriPlaybackFill) -> Int? {
+        guard lockedFillRouteIsCurrent(fill) else { return nil }
+        let book = StorySpeaker.shared
+        let route = IrodoriRuntime.shared.playbackRoute
+        guard book.isPlayng, book.storyID == RealmStoryBulk.CreateUniqueID(novelID: fill.novelID, chapterNumber: fill.chapterNumber),
+              fill.matches(session: book.speaker.speaker.voicevoxSynthesisSession, chapterNumber: fill.chapterNumber,
+                           revision: route.revision, usesCPU: route.usesCPU) else { return nil }
+        return book.speaker.currentSpeechBlockIndex
+    }
+
     private func synthesizeWithOwnedModel(request: VoicevoxSynthesisScheduler.Request) async throws -> Data {
         try Task.checkCancellation()
         try StorefrontFeaturePolicy.requireOptionalFeatures()
@@ -1282,7 +1404,25 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         let session = request.session ?? newSynthesisSession()
         try scheduler.checkSession(session)
         if request.styleId == IrodoriConfiguration.styleID {
-            let data = try await IrodoriRuntime.shared.synthesizeWithOwnedModel(text:request.text,voiceIdentifier:request.voiceIdentifier)
+            let data: Data
+            if request.irodoriCPU {
+                if let fill = request.lockedIrodoriFill {
+                    guard await lockedFillPlaybackIndex(fill) != nil else { throw BufferedSpeculationDeferred() }
+                    do {
+                        data = try await IrodoriRuntime.shared.synthesizeCPUWithOwnedModel(text: request.text,
+                            voiceIdentifier: request.voiceIdentifier, keepWorking: {
+                                self.lockedFillRouteIsCurrent(fill)
+                            })
+                    } catch is CancellationError {
+                        throw BufferedSpeculationDeferred()
+                    }
+                    guard lockedFillRouteIsCurrent(fill) else { throw BufferedSpeculationDeferred() }
+                } else {
+                    data = try await IrodoriRuntime.shared.synthesizeCPUWithOwnedModel(text: request.text, voiceIdentifier: request.voiceIdentifier)
+                }
+            } else {
+                data = try await IrodoriRuntime.shared.synthesizeWithOwnedModel(text: request.text, voiceIdentifier: request.voiceIdentifier)
+            }
             try scheduler.checkSession(session)
             return data
         }
@@ -1384,8 +1524,10 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
         try StorefrontFeaturePolicy.requireOptionalFeatures()
         let session = session ?? newSynthesisSession()
         try scheduler.checkSession(session)
-        let key = Self.cacheKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
-        var request = VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session, voiceIdentifier: voiceIdentifier)
+        let cpu = styleId == IrodoriConfiguration.styleID && VoicevoxDiskCacheStore.usesIrodoriCPUInForeground
+        let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
+        var request = VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: styleId, session: session,
+                                                          voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
         if !isPermanent, let blockIndex,
            diskCacheContext?.novelID == novelID, diskCacheContext?.chapterNumber == chapterNumber {
             request.playbackContext = .init(novelID: novelID, chapterNumber: chapterNumber, blockIndex: blockIndex)
@@ -1394,6 +1536,39 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
             request: request,
             destination: VoicevoxSynthesisScheduler.FillDestination(
                 novelID: novelID, chapterNumber: chapterNumber, isPermanent: isPermanent), requiresCommit:requiresDiskCommit)
+    }
+
+    nonisolated func lockedFillCachedDuration(key: String, irodori: Bool, novelID: String, chapter: Int,
+                                               includeMemory: Bool) -> Double? {
+        // The cache block source already uses the CPU key on SE 2.
+        let candidates = irodori && !IrodoriRuntime.isCPUOnlyPlaybackDevice
+            ? [VoicevoxDiskCacheStore.cpuKey(fromGPUKey: key), key] : [key]
+        for candidate in candidates {
+            if includeMemory, let bytes = audioProvider.memoryByteCount(key: candidate), bytes > 44 {
+                return Double(bytes - 44) / 48_000
+            }
+            if let duration = VoicevoxDiskCacheStore.shared.durationSeconds(novelID: novelID,
+                chapterNumber: chapter, key: candidate) { return duration }
+        }
+        return nil
+    }
+
+    nonisolated func synthesizeLockedIrodoriFill(text: String, voiceIdentifier: String?,
+                                                chapterNumber: Int, fill: LockedIrodoriPlaybackFill) async throws -> Double {
+        guard lockedFillRouteIsCurrent(fill), chapterNumber >= fill.chapterNumber else { throw CancellationError() }
+        let style = IrodoriConfiguration.styleID
+        let key = VoicevoxDiskCacheStore.key(text: text, styleId: style, voiceIdentifier: voiceIdentifier, irodoriCPU: true)
+        var request = VoicevoxSynthesisScheduler.Request(key: key, text: text, styleId: style,
+            session: fill.session, voiceIdentifier: voiceIdentifier, irodoriCPU: true)
+        request.lockedIrodoriFill = fill
+        let destination = VoicevoxSynthesisScheduler.FillDestination(novelID: fill.novelID,
+            chapterNumber: chapterNumber, isPermanent: false)
+        let data = try await scheduler.resultForBackgroundFill(request: request, destination: destination, requiresCommit: true)
+        try Task.checkCancellation()
+        guard lockedFillRouteIsCurrent(fill) else { throw CancellationError() }
+        IrodoriPlaybackMetrics.record(style: style, values: ["event": "locked_cpu_fill_ready",
+            "page_offset": chapterNumber - fill.chapterNumber])
+        return VoicevoxAudioCompressor.durationSeconds(wav: data)
     }
 
     /// 待機中の先行合成を全て破棄する。
@@ -1466,7 +1641,7 @@ final class VoicevoxCore {
     var isSetUp: Bool { return false }
     var isAcceptingSynthesisRequests: Bool { false }
     func availableAudioKeys(_ keys: Set<String>, novelID: String, chapterNumber: Int) -> Set<String> { [] }
-    func newSynthesisSession() -> VoicevoxSynthesisSession { .init(generation: 0) }
+    func newSynthesisSession(forPlayback: Bool = false) -> VoicevoxSynthesisSession { .init(generation: 0) }
     // この環境ではモデル切り替えを行わない。システム音声へのフォールバックは止めない。
     func isSynthesisSessionCurrent(_ session: VoicevoxSynthesisSession) -> Bool { true }
     func suspendForEngineSwitch() async throws {}

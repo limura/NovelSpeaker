@@ -1,0 +1,38 @@
+diff --git a/src/dit.h b/src/dit.h
+index 13371a2..353425e 100644
+--- a/src/dit.h
++++ b/src/dit.h
+@@ -89,6 +89,12 @@ public:
+ 
+     int64_t dim() const { return dim_; }
+ 
++    // Keep buffers across steps, but avoid carrying the previous utterance into playback.
++    void release_step_buffers() noexcept {
++        for (auto *v : {&buf_y_, &buf_h_, &buf_q_, &buf_k_, &buf_v_, &buf_g_, &buf_a_, &buf_u_})
++            std::vector<float>().swap(*v);
++    }
++
+ private:
+     /** Per block, at one time: the attention's and the FFN's shift, scale and tanh'd gate, [dim] each. */
+     struct Modulation {
+@@ -110,7 +116,7 @@ private:
+     std::map<std::pair<float, float>, std::vector<Modulation>> modulations_;
+     int64_t rope_frames_ = 0;
+     std::vector<float> rope_;  // cached interleaved [cos, sin] pairs for [rope_frames_, head_dim]
+-    // Step work buffers kept between steps and sentences to avoid faulting ~15 MB of pages per step.
++    // Step work buffers kept between steps to avoid faulting ~15 MB of pages per step.
+     std::vector<float> buf_y_, buf_h_, buf_q_, buf_k_, buf_v_, buf_g_, buf_a_, buf_u_;
+ };
+ 
+diff --git a/src/synthesizer.cpp b/src/synthesizer.cpp
+index c885c97..ed7af3e 100644
+--- a/src/synthesizer.cpp
++++ b/src/synthesizer.cpp
+@@ -201,6 +201,7 @@ Synthesizer::Result Synthesizer::render_request(PreparedRequest request) {
+ 
+ void Synthesizer::finish_samples(Result &out,std::vector<float> x,const Length &length,const TailCut &tail) {
+     std::optional<StageScope> scope(std::in_place,out.stages,Stage::Sampling);
++    dit_.release_step_buffers();
+     int64_t samples = length.samples;
+     if (!tail.keep) {
+         const int flat = flattening_point(tail, x, length.frames, latent_dim_);

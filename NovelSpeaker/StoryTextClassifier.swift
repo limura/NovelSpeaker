@@ -262,6 +262,12 @@ enum SpeechEngineType: Int, CaseIterable {
 
 /// Extend descriptors when another engine is implemented; unavailable engines are never advertised.
 enum SpeechLanguageEngineCatalog {
+    static func offersGeneratedAudioSettings(voicevox: Bool = VoicevoxCore.isAvailableOnThisOS,
+                                            irodori: Bool = IrodoriConfiguration.supported,
+                                            allowsOptionalFeatures: Bool = StorefrontFeaturePolicy.allowsOptionalFeatures) -> Bool {
+        allowsOptionalFeatures && (voicevox || irodori)
+    }
+
     struct Descriptor {
         let engine: SpeechEngineType
         let languages: Set<String> // ISO language prefixes; system uses installed locale inventory.

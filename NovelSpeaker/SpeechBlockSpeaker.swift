@@ -24,10 +24,16 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
     var currentSpeechBlockIndex:Int = 0
     var delegate:SpeakRangeDelegate? = nil
     private var voicevoxModelUse: VoicevoxModelUse?
+    private var nextChapterPlaybackSession: VoicevoxSynthesisSession?
     var m_IsSpeaking = false {
         didSet {
             if m_IsSpeaking && !oldValue {
-                speaker.voicevoxSynthesisSession = VoicevoxCore.shared.newSynthesisSession()
+                if let session = nextChapterPlaybackSession, VoicevoxCore.shared.isSynthesisSessionCurrent(session) {
+                    speaker.voicevoxSynthesisSession = session
+                } else {
+                    speaker.voicevoxSynthesisSession = VoicevoxCore.shared.newSynthesisSession(forPlayback: true)
+                }
+                nextChapterPlaybackSession = nil
             }
             updateVoicevoxModelUse()
         }
@@ -277,7 +283,7 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
         guard let session = speaker.voicevoxSynthesisSession,
               VoicevoxCore.shared.isSynthesisSessionCurrent(session) else { return }
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
-        if currentBlock?.type == "IRODORI", !IrodoriRuntime.shared.canGenerate { return }
+        if currentBlock?.type == "IRODORI", !IrodoriRuntime.shared.canGenerate, !IrodoriRuntime.shared.usesCPUForPlayback { return }
         #endif
         // バックグラウンド かつ バッテリー駆動の時は、iOS の「60秒平均 CPU 80%」上限で
         // プロセスが強制終了されるため、先読みを最小限に絞る(VoicevoxPrefetchThrottle 参照)。
@@ -629,7 +635,7 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
                 guard let self = self else { return }
                 guard self.m_IsSpeaking, self.speakGeneration == generation, self.currentSpeechBlockIndex == blockIndex else { return }
                 #if !os(watchOS) && !targetEnvironment(macCatalyst)
-                if self.speechBlockArray.indices.contains(blockIndex), Self.waitsForIrodoriForeground(type: self.speechBlockArray[blockIndex].type, canGenerate: IrodoriRuntime.shared.canGenerate) {
+                if self.speechBlockArray.indices.contains(blockIndex), Self.waitsForIrodoriForeground(type: self.speechBlockArray[blockIndex].type, canGenerate: IrodoriRuntime.shared.canGenerate || IrodoriRuntime.shared.usesCPUForPlayback) {
                     #if DEBUG
                     if !notedBackground { print("[IrodoriFlow] watchdog.background_wait block=\(blockIndex) generation=\(generation)") }
                     #endif
@@ -786,8 +792,9 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
     }
     #endif
     
-    func StartSpeech() {
+    func StartSpeech(continuingSession: VoicevoxSynthesisSession? = nil) {
         if m_IsSpeaking == true { return }
+        nextChapterPlaybackSession = continuingSession
         // 直前の停止(stopSpeaking(.immediate))が下層 synth 上でまだ完了していない状態で
         // ここで enqueue すると「発話中の synth に再度 speak」になり、AVAudioBuffer が壊れて
         // (mDataByteSize 0)synth が固着する恐れがある(コントロールセンターのシーク連打で
@@ -837,6 +844,7 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
         var generation = 0
         objc_sync_enter(self.stopSpeechHandlerLockObject)
         // idle 待ちの開始予約が残っていれば取り消す(停止が優先)。
+        nextChapterPlaybackSession = nil
         startWhenIdleWorkItem?.cancel()
         startWhenIdleWorkItem = nil
         // 世代を進めて、進行中の wedge watcher を失効させる

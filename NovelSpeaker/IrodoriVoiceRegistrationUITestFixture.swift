@@ -190,7 +190,7 @@ enum IrodoriVoiceRegistrationUITestFixture {
         var catalog = IrodoriModelCatalog.embedded
         var payloads: [String: Data] = [:]
         for index in catalog.models.indices {
-            let data = gguf(voice: false) + Data(repeating: UInt8(index + 1), count: 65536)
+            let data = gguf(voice: false, layout: UInt32(catalog.models[index].expectedLayout ?? 2)) + Data(repeating: UInt8(index + 1), count: 65536)
             catalog.models[index].bytes = UInt64(data.count)
             catalog.models[index].sha256 = IrodoriVoiceAssetStore.digest(data)
             catalog.models[index].url = "https://models.test.invalid/" + catalog.models[index].revision + "/" + catalog.models[index].filename

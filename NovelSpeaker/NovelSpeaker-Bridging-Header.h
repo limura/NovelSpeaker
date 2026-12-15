@@ -10,6 +10,7 @@
 
 #if !TARGET_OS_MACCATALYST && !TARGET_OS_WATCH
 #import "IrodoriSpeech.h"
+#import "../native_audio/irodori_cpu/Bridge.h"
 #endif
 
 #if !TARGET_OS_WATCH

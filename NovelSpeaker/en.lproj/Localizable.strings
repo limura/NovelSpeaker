@@ -2885,7 +2885,7 @@ First release.
 "IrodoriSettings_Entry" = "Irodori-TTS settings";
 "IrodoriSettings_Model" = "Main model";
 
-"IrodoriSettings_ModelHelp" = "Supports A14/M1 and newer GPUs. Generation may be slower than playback depending on the device and temperature. Prepare speech in advance.";
+"IrodoriSettings_ModelHelp" = "Requires iOS 18 or later. Playback uses the CPU on A13 and the GPU on A14/M1 or later. Generation may be slower than playback depending on the device and temperature. Prepare speech in advance.";
 
 "IrodoriSettings_NoModel" = "No model selected";
 
@@ -2902,6 +2902,7 @@ First release.
 "IrodoriSettings_LegacyHelp" = "This switch applies only to legacy voices without an individual fallback choice, not registered voices. Fallback tries the default setting once, then a system voice.";
 
 "Credits_IrodoriHeading" = "------- Speech synthesis with Irodori-TTS -------";
+"Credits_IrodoriCPU" = "CPU runtime: irodori-cpu (Sakasegawa, modified for iOS)";
 "Credits_IrodoriModelTerms" = "For each model’s terms, see the model download screen and the model publisher.";
 
 
@@ -3881,7 +3882,7 @@ First release.
 "IrodoriL10n_Small_MF_MIT_codec_foundation_Apache_2_0" = "Small-MF: MIT / codec foundation: Apache-2.0";
 "IrodoriL10n_The_model_and_codec_use_MIT_the_codec_foundation_uses_Apache_2_0_Fol" = "The model and codec use MIT; the codec foundation uses Apache-2.0. Follow each license, including retaining copyright notices, license text, and required NOTICE files. The model publisher prohibits cloning a real person's voice or using a voice to impersonate them without their explicit permission. It also prohibits generating misleading misinformation. The publisher notes that voices generated from descriptions may coincidentally resemble real people, and that users are responsible for their use. Read the full model card and LICENSE-MIT / LICENSE-APACHE-2.0 at the pinned revision below. This does not constitute acceptance of the Large model's Gemma terms.";
 "IrodoriL10n_Irodori_background_transition" = "Irodori background transition";
-"IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later" = "Irodori-TTS requires Apple GPU Family 7 or later (A14 or M1 and later).";
+"IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later" = "Irodori-TTS requires iOS 18 or later and an A13 device or an Apple GPU Family 7 or later device.";
 "IrodoriL10n_Import_an_Irodori_TTS_model_in_settings" = "Import an Irodori-TTS model in settings.";
 "IrodoriL10n_Irodori_TTS_synthesis_stopped_because_the_app_entered_the_background" = "Irodori-TTS: synthesis stopped because the app entered the background.";
 "IrodoriL10n_Irodori_TTS_synthesis_2f_s_audio_2f_s_thermal_state_d" = "Irodori-TTS: synthesis %.2f s / audio %.2f s / thermal state %d";
@@ -4646,3 +4647,30 @@ First release.
 "SpeakerSettings_BulkDelete" = "Delete selected speech settings";
 "SpeakerSettings_BulkDeleteConfirm" = "Delete %d speech settings?";
 "SpeakerSettings_BulkDeleteHelp" = "The default speech setting and registered voices are kept. You may need to choose another speech setting wherever a deleted one was used.";
+
+"IrodoriV5MF_PlaybackSteps" = "Fast reading model (fixed at 4 steps)";
+"IrodoriV5MF_VoiceDesignUnavailable" = "v5 Small-MF cannot create a voice from a description. In the model list, download and select the standard v5 Small model. If you already have it, just switch to it. You can still register voices from reference audio.";
+
+"IrodoriUI_LegacyModelNotOffered" = "You can keep using this model if it is already downloaded. If you delete it, you won’t be able to download it again from the app’s model list.";
+
+"IrodoriCPUUnsupportedModel" = "This Irodori-TTS model cannot be used for background synthesis on this device.";
+"IrodoriCPUUnavailableBudget" = "Background synthesis could not continue within the CPU budget.";
+"IrodoriCPUFailure" = "Irodori-TTS background synthesis failed (%@, code %d).";
+
+"IrodoriCPUBackgroundHelp" = "Background playback keeps the same speaker and model. If synthesis takes longer, playback resumes at the same position when the audio is ready.";
+
+"IrodoriSE2ForegroundProbeHelp" = "On this device, reading aloud uses the MF model and one CPU thread. While locked, CPU usage is limited and playback may pause until the next block is ready.";
+
+"IrodoriSE2CPUVoiceError" = "CPU voice generation or encoding failed (code %d).";
+"IrodoriSE2VoiceDesignOnly" = "For “Create voice from description” only. Cannot be used to read novels aloud.";
+"IrodoriSE2NeedsVoiceDesignModel" = "Download the regular v5 Small Q4_K model (about 1.11 GB) to create voices from descriptions. Novel playback will continue to use the MF model.";
+"IrodoriSE2PlaybackRequiresMF" = "Select the Irodori-TTS v5 Small-MF Q8_0 model to preview voices or read aloud on this device.";
+"IrodoriCPUForegroundFailure" = "Irodori-TTS CPU synthesis failed (%@, code %d).";
+"IrodoriSE2GPUUnavailable" = "This operation is not available in the CPU mode on this device.";
+"IrodoriSE2ModelRequirements" = "Japanese / iOS %d or later; uses CPU synthesis";
+"IrodoriVoice_EncodingTitle" = "Converting voice…";
+"IrodoriVoice_EncodingHelp" = "Keep this screen open while the preview audio is converted into a voice for reading aloud.";
+"IrodoriVoice_DeferredEncodingHelp" = "Registering or choosing “Check speech with this voice” converts the preview audio into a voice for reading aloud.";
+"IrodoriV5StandardModelPurpose" = "Quality first. Prioritizes natural speech and supports “Create voice from description.”";
+"IrodoriV5MFModelPurpose" = "Speed first. Generates speech faster than the standard model.";
+"IrodoriV5SharedPronunciationNote" = "Either model may occasionally sound unnatural, for example at the end of a sentence.";

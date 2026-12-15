@@ -63,6 +63,7 @@ final class VoicevoxCacheGenerator {
     // Serialize admission of the one-shot job with ordinary starts and stops.
     private let commandLock = NSRecursiveLock()
     private var boundedDialogueRevision: ManualDialogueRevision?
+    private var lockedIrodoriFill: LockedIrodoriPlaybackFill?
     struct ManualDialogueRevision: Equatable {
         let assignments:ManualDialoguePlaybackObservation.Inputs
         let detectionRule:DialogueDetectionRule
@@ -124,7 +125,12 @@ final class VoicevoxCacheGenerator {
     // MARK: - 開始と停止
 
     func start(novelID: String, mode: Mode = .manual) {
-        start(novelID:novelID,mode:mode,throughChapter:nil)
+        start(novelID: novelID, mode: mode, throughChapter: nil)
+    }
+
+    func startFollowingPlayback(novelID: String, session: VoicevoxSynthesisSession) {
+        guard VoicevoxCore.shared.isSynthesisSessionCurrent(session) else { return }
+        start(novelID: novelID, mode: .followingPlayback, throughChapter: nil, playbackSession: session)
     }
 
     /// One job only. Never interrupt another cache generation or opt the book
@@ -200,7 +206,29 @@ final class VoicevoxCacheGenerator {
         start(novelID:novelID,mode:.manual,throughChapter:throughChapter,report:report)
     }
 
-    private func start(novelID:String,mode:Mode,throughChapter:Int?,report:(@MainActor (AfterAIEvent)->Void)?=nil) {
+    func startLockedIrodoriFill(_ fill: LockedIrodoriPlaybackFill) {
+        start(novelID: fill.novelID, mode: .followingPlayback, throughChapter: nil, lockedFill: fill)
+    }
+
+    func stopLockedIrodoriFill() {
+        commandLock.lock(); defer { commandLock.unlock() }
+        guard lockedIrodoriFill != nil else { return }
+        stop(reason: .stoppedAutomatically(NSLocalizedString("IrodoriL10n_Irodori_background_transition", comment: "")))
+    }
+
+    static func sessionForGeneration(mode: Mode, playbackSession: VoicevoxSynthesisSession?,
+                                     lockedFill: LockedIrodoriPlaybackFill? = nil,
+                                     freshSession: @autoclosure () -> VoicevoxSynthesisSession) -> VoicevoxSynthesisSession {
+        if let lockedFill { return lockedFill.session }
+        // The playback frontier compares the complete session, not only its
+        // scheduler generation. Keep that check strict across seek/restart.
+        if mode == .followingPlayback, let playbackSession { return playbackSession }
+        return freshSession()
+    }
+
+    private func start(novelID:String,mode:Mode,throughChapter:Int?,report:(@MainActor (AfterAIEvent)->Void)?=nil,
+                       lockedFill: LockedIrodoriPlaybackFill? = nil,
+                       playbackSession: VoicevoxSynthesisSession? = nil) {
         commandLock.lock();defer{commandLock.unlock()}
         func reject(_ reason:String) {
             guard let report else{return}
@@ -234,8 +262,12 @@ final class VoicevoxCacheGenerator {
         guard VoicevoxCore.shared.isAcceptingSynthesisRequests else {
             return reject(NSLocalizedString("AfterAI_AudioUnavailable",value:"The audio engine is not accepting requests.",comment:""))
         }
-        let session = VoicevoxCore.shared.newSynthesisSession()
+        // Never replace a manual generation or repeatedly requeue a locked one.
+        if lockedFill != nil && isRunning { return }
+        let session = Self.sessionForGeneration(mode: mode, playbackSession: playbackSession, lockedFill: lockedFill,
+                                                freshSession: VoicevoxCore.shared.newSynthesisSession())
         stop()
+        lockedIrodoriFill = lockedFill
         boundedDialogueRevision=initialDialogueRevision
         // 前回の小説の物が残っていると、鍵が食い違って全部作り直しになる。
         pagePreparationLock.lock()
@@ -280,7 +312,13 @@ final class VoicevoxCacheGenerator {
         task = Task(priority: .utility) { [weak self] in
             guard let self = self else { return }
             var stats=AfterAIStats()
-            let reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter,stats:&stats,report:report)
+            let reason: StopReason
+            #if !targetEnvironment(macCatalyst)
+            if let lockedFill { reason = await self.runLockedIrodoriFill(lockedFill) }
+            else { reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter, stats: &stats, report: report) }
+            #else
+            reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter, stats: &stats, report: report)
+            #endif
             let effective=self.finish(reason: reason, serial: serial,reportInLegacyLog:report==nil)
             if let report {
                 let result=stats.outcome(effective)
@@ -300,6 +338,8 @@ final class VoicevoxCacheGenerator {
         print("[IrodoriFlow] autogen.cancel t=\(Date().timeIntervalSince1970) serial=\(runSerialUnsafe) reason=\(String(describing: reason)) foreground=\(IrodoriRuntime.shared.canGenerate)")
         #endif
         lock.unlock()
+        lockedIrodoriFill?.cancel()
+        lockedIrodoriFill = nil
         task?.cancel()
         task = nil
         boundedDialogueRevision=nil
@@ -352,6 +392,8 @@ final class VoicevoxCacheGenerator {
         }
         requestedStopReasonUnsafe = nil
         runningNovelIDUnsafe = nil
+        lockedIrodoriFill?.cancel()
+        lockedIrodoriFill = nil
         boundedDialogueRevision=nil
         lastStopReasonUnsafe = reason
         #if DEBUG && !targetEnvironment(macCatalyst)
@@ -383,13 +425,77 @@ final class VoicevoxCacheGenerator {
         }
     }
 
+    // MARK: - ロック中の再生追従
+    struct LockedFillLead {
+        private var currentPage: [(index: Int, seconds: Double)] = []
+        private var laterPages = 0.0
+        var seconds: Double { currentPage.reduce(laterPages) { $0 + $1.seconds } }
+        mutating func dropThrough(_ index: Int) { currentPage.removeAll { $0.index <= index } }
+        mutating func add(_ duration: Double, block: Int, onCurrentPage: Bool) {
+            if onCurrentPage { currentPage.append((block, duration)) } else { laterPages += duration }
+        }
+    }
+
+    #if !targetEnvironment(macCatalyst)
+    private func runLockedIrodoriFill(_ fill: LockedIrodoriPlaybackFill) async -> StopReason {
+        let core = VoicevoxCore.shared
+        let modelUse = core.beginModelUse()
+        defer { withExtendedLifetime(modelUse) {} }
+        guard let end = Self.lastChapterNumber(novelID: fill.novelID), fill.chapterNumber <= end else { return .finished }
+        var lead = LockedFillLead()
+        for chapter in fill.chapterNumber...end {
+            guard !Task.isCancelled, await core.lockedFillPlaybackIndex(fill) != nil else { return .stoppedByUser }
+            let onCurrentPage = chapter == fill.chapterNumber
+            // A missing page is a real hole; don't spend CPU past it.
+            guard let prepared = preparedPage(novelID: fill.novelID, chapterNumber: chapter) else { return .finished }
+            let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared: prepared)
+            for target in targets {
+                guard !Task.isCancelled, let position = await core.lockedFillPlaybackIndex(fill) else { return .stoppedByUser }
+                lead.dropThrough(position)
+                if VoicevoxCacheLead.keepGeneratingBelowSeconds <= lead.seconds { return .finished }
+                if onCurrentPage && target.blockIndex <= position { continue }
+                let isIrodori = target.styleId == IrodoriConfiguration.styleID
+                if let duration = core.lockedFillCachedDuration(key: target.key, irodori: isIrodori,
+                        novelID: fill.novelID, chapter: chapter, includeMemory: onCurrentPage) {
+                    lead.add(duration, block: target.blockIndex, onCurrentPage: onCurrentPage)
+                    continue
+                }
+                // Don't switch models for a different engine in a speculative CPU job,
+                // and don't count future audio as continuous across an unfilled hole.
+                guard isIrodori else { return .finished }
+                if let cause = Self.currentStopCause() { return .limitReached(cause) }
+                await waitWhilePaused(novelID: fill.novelID, story: prepared.story,
+                                      generatedCount: target.blockIndex, totalCount: targets.count)
+                guard !Task.isCancelled, let live = await core.lockedFillPlaybackIndex(fill) else { return .stoppedByUser }
+                if onCurrentPage && target.blockIndex <= live { continue }
+                do {
+                    // Await one result including the disk write. The same queue gives
+                    // demand and current-page prefetch priority over this one fill.
+                    let duration = try await core.synthesizeLockedIrodoriFill(text: target.text,
+                        voiceIdentifier: target.voiceIdentifier, chapterNumber: chapter, fill: fill)
+                    lead.add(duration, block: target.blockIndex, onCurrentPage: onCurrentPage)
+                } catch is CancellationError { return .stoppedByUser }
+                catch is BufferedSpeculationDeferred { return .stoppedByUser }
+                catch { return .failed(error.localizedDescription) }
+            }
+        }
+        return .finished
+    }
+    #endif
+
     // MARK: - 本体
 
     private func run(novelID: String, session: VoicevoxSynthesisSession, throughChapter:Int?,stats:inout AfterAIStats,report:(@MainActor (AfterAIEvent)->Void)?) async -> StopReason {
         // 文章間・章間・一時待機も同じ生成バッチ。stop要求後も実処理が抜けるまで返却しない。
         let modelUse = VoicevoxCore.shared.beginModelUse()
         defer { withExtendedLifetime(modelUse) {} }
-        guard let start = startPosition(novelID: novelID,throughChapter:throughChapter) else {
+        // Only a live automatic fill has a playback ID. Manual generation
+        // continues to start from the saved reading position.
+        let followsLivePlayback = session.playbackID != nil
+        let liveStart = followsLivePlayback ? await liveFillPosition(novelID: novelID, session: session) : nil
+        if followsLivePlayback && liveStart == nil { return .stoppedByUser }
+        guard let start = Self.fillStartPosition(saved: startPosition(novelID: novelID, throughChapter: throughChapter),
+                                                 live: liveStart) else {
             return .failed("読み込む話が見つかりません")
         }
         guard let bookLastChapter = Self.lastChapterNumber(novelID: novelID) else {
@@ -434,10 +540,26 @@ final class VoicevoxCacheGenerator {
             let failuresBeforePage=stats.failed
             let eligibleTargets=targets.filter {$0.blockIndex>=blockIndex}
             var processed=0
+            #if DEBUG
+            let trackGPUFill = throughChapter == nil && runningMode == .followingPlayback
+                && !VoicevoxDiskCacheStore.usesIrodoriCPUInForeground
+                && eligibleTargets.contains { $0.styleId == IrodoriConfiguration.styleID }
+            func traceGPUFill(_ outcome: String, block: Int) {
+                guard trackGPUFill else { return }
+                IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: [
+                    "event": "foreground_gpu_fill", "outcome": outcome, "block_index": block,
+                    "page_offset": currentChapter - start.chapterNumber])
+            }
+            traceGPUFill("page_entered", block: blockIndex)
+            #endif
             for target in eligibleTargets {
                 if Task.isCancelled { return .stoppedByUser }
                 await waitWhilePaused(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
                 if Task.isCancelled { return .stoppedByUser }
+                if followsLivePlayback {
+                    guard let live = await liveFillPosition(novelID: novelID, session: session) else { return .stoppedByUser }
+                    if Self.fillTargetAlreadyReached(chapter: chapterNumber, block: target.blockIndex, live: live) { continue }
+                }
 
                 if VoicevoxDiskCacheStore.shared.contains(novelID: novelID, chapterNumber: chapterNumber, key: target.key) {
                     // 既にある物を合成し直しはしないが、それが一時分だった場合は
@@ -469,8 +591,25 @@ final class VoicevoxCacheGenerator {
                         requiresDiskCommit:throughChapter != nil)
                     stats.created += 1
                 } catch is BufferedSpeculationDeferred {
+                    if followsLivePlayback {
+                        guard let live = await liveFillPosition(novelID: novelID, session: session) else { return .stoppedByUser }
+                        // Playback can overtake this request while it waits for
+                        // the model. Skip past it instead of ending the fill.
+                        if Self.fillTargetAlreadyReached(chapter: chapterNumber, block: target.blockIndex, live: live) {
+                            #if DEBUG
+                            traceGPUFill("playback_overtook_target", block: target.blockIndex)
+                            #endif
+                            continue
+                        }
+                    }
+                    #if DEBUG
+                    traceGPUFill("yielded_to_playback", block: target.blockIndex)
+                    #endif
                     return .stoppedAutomatically(NSLocalizedString("AfterAI_AudioPlaybackPriority", comment: ""))
                 } catch is CancellationError {
+                    #if DEBUG
+                    traceGPUFill("cancelled", block: target.blockIndex)
+                    #endif
                     return .stoppedByUser
                 } catch {
                     // 1ブロックの失敗で全体を止めない(記号だけのブロック等で形態素解析に
@@ -596,10 +735,34 @@ final class VoicevoxCacheGenerator {
     /// 作成済みの範囲を通り抜けるコストはページの分割処理だけで済む。
     /// これで「読んでいる所から先を埋める」という一貫した意味になり、
     /// 「どこから作ったか」を覚えておく必要も無くなる。
-    private struct StartPosition {
+    struct StartPosition: Equatable, Sendable {
         let chapterNumber:Int
         let blockIndex:Int
         var displayOffset:Int=0
+    }
+
+    static func fillStartPosition(saved: @autoclosure () -> StartPosition?, live: StartPosition?) -> StartPosition? {
+        live ?? saved()
+    }
+
+    static func fillTargetAlreadyReached(chapter: Int, block: Int, live: StartPosition?) -> Bool {
+        guard let live else { return false }
+        return chapter < live.chapterNumber || (chapter == live.chapterNumber && block <= live.blockIndex)
+    }
+
+    @MainActor
+    private func liveFillPosition(novelID: String, session: VoicevoxSynthesisSession) -> StartPosition? {
+        let core = VoicevoxCore.shared
+        let book = StorySpeaker.shared
+        let speaker = book.speaker
+        let block = speaker.currentSpeechBlockIndex
+        guard !Task.isCancelled, book.isPlayng,
+              speaker.speaker.voicevoxSynthesisSession == session,
+              core.isSynthesisSessionCurrent(session),
+              let context = core.diskCacheContext, context.novelID == novelID,
+              book.storyID == RealmStoryBulk.CreateUniqueID(novelID: novelID, chapterNumber: context.chapterNumber),
+              block >= 0 else { return nil }
+        return .init(chapterNumber: context.chapterNumber, blockIndex: block)
     }
     private func startPosition(novelID: String, throughChapter:Int?) -> StartPosition? {
         return RealmUtil.RealmBlock { (realm) -> StartPosition? in

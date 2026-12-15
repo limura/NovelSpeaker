@@ -434,6 +434,100 @@ class VoicevoxSynthesisSchedulerTest: XCTestCase {
                      "停止/シークを跨いだ完成品は新しい本文には場所塞ぎでしかない")
     }
 
+    func testPlaybackAdmissionKeepsIdentityForPrefetchAndDemand() async throws {
+        actor SessionProbe: VoicevoxSynthesisEngine {
+            var sessions: [VoicevoxSynthesisSession?] = []
+            func synthesizeBlock(text: String, styleId: UInt32) async throws -> Data { Data([1]) }
+            func synthesizeBlock(request: VoicevoxSynthesisScheduler.Request) async throws -> Data {
+                sessions.append(request.session)
+                return Data([1])
+            }
+        }
+        let probe = SessionProbe()
+        let stores = SchedulerFakeStores()
+        let queue = VoicevoxSynthesisScheduler(engine: probe, storage: stores.storage)
+        let session = VoicevoxSynthesisSession(generation: queue.newSession().generation, playbackID: UUID())
+        let prefetch = VoicevoxSynthesisScheduler.Request(key: "prefetch-identity", text: "prefetch", styleId: 1,
+            session: session, playbackContext: .init(novelID: "fixture", chapterNumber: 1, blockIndex: 2))
+        XCTAssertTrue(queue.enqueuePrefetch(blockIndex: 2, request: prefetch))
+        await queue.waitUntilDrained()
+        XCTAssertNotNil(stores.memory[prefetch.key])
+        let demand = VoicevoxSynthesisScheduler.Request(key: "demand-identity", text: "demand", styleId: 1, session: session)
+        _ = try await queue.resultForPlayback(request: demand)
+        await queue.waitUntilDrained()
+        let sessions = await probe.sessions
+        XCTAssertEqual(sessions, [session, session])
+    }
+
+    func testLockedNextPageFillFollowsCurrentPrefetchAndCommitsCPUAudioToNextPage() async throws {
+        let guardText = "now"
+        engine.gate(text: guardText)
+        let playing = VoicevoxSynthesisSession(generation: scheduler.newSession().generation, playbackID: UUID())
+        let fill = LockedIrodoriPlaybackFill(novelID: "novel", chapterNumber: 1, session: playing, revision: 3)
+        let active = Task { try await scheduler.resultForPlayback(request: request(guardText)) }
+        await waitUntil { self.engine.synthesizedTexts == [guardText] }
+        let style = IrodoriConfiguration.styleID
+        let later = "次ページ"
+        let cpuKey = VoicevoxDiskCacheStore.key(text: later, styleId: style, voiceIdentifier: nil, irodoriCPU: true)
+        let gpuKey = VoicevoxDiskCacheStore.key(text: later, styleId: style)
+        let nextPage = VoicevoxSynthesisScheduler.FillDestination(novelID: "novel", chapterNumber: 2, isPermanent: false)
+        let queued = VoicevoxSynthesisScheduler.Request(key: cpuKey, text: later, styleId: style, session: playing,
+                                                         irodoriCPU: true, lockedIrodoriFill: fill)
+        let result = Task { try await scheduler.resultForBackgroundFill(request: queued, destination: nextPage, requiresCommit: true) }
+        await waitUntil { self.scheduler.status(key: cpuKey) == .pending }
+        XCTAssertTrue(scheduler.enqueuePrefetch(blockIndex: 2, request: request("current-page-tail")))
+        engine.openGate(text: guardText)
+        _ = try await active.value
+        _ = try await result.value
+        await scheduler.waitUntilDrained()
+        XCTAssertEqual(engine.synthesizedTexts, [guardText, "current-page-tail", later])
+        XCTAssertEqual(stores.diskDestination(key: cpuKey), nextPage)
+        XCTAssertNil(stores.disk[gpuKey])
+        _ = try await scheduler.resultForPlayback(request: queued)
+        XCTAssertEqual(engine.synthesizedTexts, [guardText, "current-page-tail", later])
+    }
+
+    func testCPUPlaybackDoesNotReuseGPUResultOrReplaceGPUAudio() async throws {
+        let style = IrodoriConfiguration.styleID
+        let text = "同じ本文"
+        let gpuKey = VoicevoxDiskCacheStore.key(text: text, styleId: style)
+        let cpuKey = VoicevoxDiskCacheStore.key(text: text, styleId: style, voiceIdentifier: nil, irodoriCPU: true)
+        XCTAssertNotEqual(cpuKey, gpuKey)
+        let gpuAudio = Data([1])
+        stores.putMemory(key: gpuKey, data: gpuAudio)
+        let cpuAudio = try await scheduler.resultForPlayback(request: .init(key: cpuKey, text: text, styleId: style, irodoriCPU: true))
+        XCTAssertEqual(cpuAudio, Data("wav:同じ本文".utf8))
+        await scheduler.waitUntilDrained()
+        XCTAssertEqual(stores.memory[gpuKey], gpuAudio)
+        XCTAssertEqual(engine.synthesizedTexts, [text])
+    }
+
+    func testLateCPUResultCannotSatisfyRestartAtSameText() async throws {
+        let text = "同じ位置から再開"
+        let style = IrodoriConfiguration.styleID
+        let key = VoicevoxDiskCacheStore.key(text: text, styleId: style, voiceIdentifier: nil, irodoriCPU: true)
+        engine.gate(text: text)
+        let prior = scheduler.newSession()
+        let oldTask = Task { try await scheduler.resultForPlayback(request: .init(key: key, text: text, styleId: style, session: prior, irodoriCPU: true)) }
+        await waitUntil { self.engine.synthesizedTexts == [text] }
+        let stopped = scheduler.suspendRequests()
+        // The mock deliberately finishes successfully after the old waiter is rejected.
+        engine.openGate(text: text)
+        do {
+            _ = try await oldTask.value
+            XCTFail("A stopped playback session received audio")
+        } catch is CancellationError {}
+        await scheduler.waitUntilDrained()
+        XCTAssertNil(stores.memory[key])
+        scheduler.completeSuspension(stopped)
+        XCTAssertTrue(scheduler.resumeRequests())
+        let fresh = scheduler.newSession()
+        XCTAssertNotEqual(prior, fresh)
+        let result = try await scheduler.resultForPlayback(request: .init(key: key, text: text, styleId: style, session: fresh, irodoriCPU: true))
+        XCTAssertEqual(result, Data("wav:同じ位置から再開".utf8))
+        XCTAssertEqual(engine.synthesizedTexts, [text, text])
+    }
+
     // MARK: - 失敗と状態
 
     /// 合成の失敗は、待っている全員へエラーとして届く。

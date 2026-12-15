@@ -39,7 +39,9 @@ struct ReaderAudioColorSegment {
         return nil
         #endif
     }
-    static func resolvingPreparedKeys(_ segments: [Self]) -> [Self] {
+    static func resolvingPreparedKeys(_ segments: [Self],
+                                      usesForegroundCPU: Bool = VoicevoxDiskCacheStore.usesIrodoriCPUInForeground,
+                                      signatureForVoice: (String) -> String? = preparedSignature) -> [Self] {
         var signatures: [String: String] = [:]
         var attempted: Set<String> = []
         return segments.map { original in
@@ -50,13 +52,15 @@ struct ReaderAudioColorSegment {
                 let signature: String?
                 if let cached = signatures[value.voice] { signature = cached }
                 else if attempted.insert(value.voice).inserted {
-                    signature = preparedSignature(voice: value.voice)
+                    signature = signatureForVoice(value.voice)
                     if let signature { signatures[value.voice] = signature }
                 } else { signature = nil }
                 if let signature {
-                    if value.identity == signature { return value }
-                    value.identity = signature
-                    value.key = VoicevoxDiskCacheStore.key(text: value.speech, preparedIrodoriSignature: signature)
+                    let identity = usesForegroundCPU ? "cpu:" + signature : signature
+                    if value.identity == identity { return value }
+                    value.identity = identity
+                    value.key = VoicevoxDiskCacheStore.key(text: value.speech, preparedIrodoriSignature: signature,
+                                                          irodoriCPU: usesForegroundCPU)
                 } else { value.key = nil; value.identity = nil }
             } else {
                 value.key = VoicevoxDiskCacheStore.key(text: value.speech, styleId: VoicevoxCore.styleId(fromVoiceIdentifier: value.voice))

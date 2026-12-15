@@ -115,6 +115,29 @@ class VoicevoxCacheChurnTest: XCTestCase {
         XCTAssertEqual(lead, 10, accuracy: 0.01)
     }
 
+    // Fixture for the lock-to-unlock incident. Simulate two chapters using test
+    // cache entries, without models, timing, or touching the real audio cache.
+    func testCPUOnlyNextChapterCountsAsLeadButIsNotAGPUCacheHitAfterHandoff() throws {
+        let gpuKey = VoicevoxDiskCacheStore.key(text: "次の話の最初のセリフ",
+            preparedIrodoriSignature: "fixture-voice")
+        let cpuKey = VoicevoxDiskCacheStore.cpuKey(fromGPUKey: gpuKey)
+        try store.store(novelID: novelID, chapterNumber: 2, key: cpuKey,
+            data: Data(repeating: 0xAB, count: 1024), durationSeconds: 115, area: .temporary)
+
+        let lead = VoicevoxCacheLead.contiguousLeadSeconds(store: store, novelID: novelID,
+            chapterNumber: 1, upcomingDurations: [2])
+        XCTAssertEqual(lead, 117, accuracy: 0.01)
+        XCTAssertTrue(VoicevoxCacheLead.shouldKeepGenerating(contiguousLeadSeconds: lead, thresholdSeconds: 900 * VoicevoxCacheLead.resumeGeneratingRatio))
+        XCTAssertTrue(store.contains(novelID: novelID, chapterNumber: 2, key: cpuKey))
+        XCTAssertFalse(store.contains(novelID: novelID, chapterNumber: 2, key: gpuKey))
+
+        let session = VoicevoxSynthesisSession(generation: 1, playbackID: UUID())
+        let handoff = IrodoriForegroundAudioHandoff()
+        handoff.noteBackgroundAudio(session: session, revision: 1)
+        XCTAssertTrue(handoff.allowsReuse(session: session, revision: 2), "解除直後にGPU版がなければCPU版を採用できる")
+        XCTAssertTrue(handoff.allowsReuse(session: session, revision: 2), "次の話も同じ連続再生ならCPU版を採用できる")
+    }
+
     // MARK: - 起動と停止の往復
 
     // ★止める線と始める線をずらしてある事。

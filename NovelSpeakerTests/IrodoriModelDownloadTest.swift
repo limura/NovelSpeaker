@@ -38,7 +38,7 @@ final class IrodoriModelDownloadTest: XCTestCase {
     private var root:URL!
     private var bytes:Data!
     private var entry:IrodoriModelCatalog.Entry!
-    private let context=IrodoriModelCatalog.Context(runtime:"0.15.0",commit:IrodoriModelCatalog.speechCommit,iosMajor:18,gpuFamily:7)
+    private let context=IrodoriModelCatalog.Context(runtime:"0.18.0",commit:IrodoriModelCatalog.speechCommit,iosMajor:18,gpuFamily:7)
     override func setUpWithError() throws {
         root=FileManager.default.temporaryDirectory.appendingPathComponent("download-test-"+UUID().uuidString);try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
         bytes=IrodoriVoiceRegistrationUITestFixture.gguf(voice:false)+Data(repeating:7,count:65536)
@@ -57,11 +57,11 @@ final class IrodoriModelDownloadTest: XCTestCase {
     private func catalog()->IrodoriModelCatalog {.init(version:IrodoriModelCatalog.catalogVersion,requirements:IrodoriModelCatalog.embedded.requirements,models:[entry])}
     func testOldRuntimeOrCommitCannotUseUpgradedCatalog() throws {
         let catalog = IrodoriModelCatalog.embedded
-        XCTAssertEqual(IrodoriVoiceAssetStore.runtimeVersion, "0.15.0")
+        XCTAssertEqual(IrodoriVoiceAssetStore.runtimeVersion, "0.18.0")
         XCTAssertEqual(catalog.requirements.runtime, IrodoriVoiceAssetStore.runtimeVersion)
-        XCTAssertEqual(catalog.requirements.speechCommit, "13bb86b506776965308efc64808303d2fdc37cb7")
+        XCTAssertEqual(catalog.requirements.speechCommit, "88790e3c3e4b7879bbc090d9d524b5a499ddf9a3")
         try catalog.validate(context: context)
-        let oldRuntime = IrodoriModelCatalog.Context(runtime:"0.11.0",commit:context.commit,iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
+        let oldRuntime = IrodoriModelCatalog.Context(runtime:"0.15.0",commit:context.commit,iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
         XCTAssertThrowsError(try catalog.validate(context: oldRuntime))
         let oldCommit = IrodoriModelCatalog.Context(runtime:context.runtime,commit:"a72f1bbedd50e293d5b3f4c2bf0fb44ec003227d",iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
         XCTAssertThrowsError(try catalog.validate(context: oldCommit))
@@ -105,6 +105,8 @@ final class IrodoriModelDownloadTest: XCTestCase {
         XCTAssertEqual(catalog.models.filter { $0.expectedLayout == 2 }.count, 5)
         XCTAssertTrue(catalog.models.filter { $0.expectedLayout == 2 }.allSatisfy { $0.name.hasPrefix("Irodori-TTS v4.1 Small-MF ") })
         XCTAssertEqual(IrodoriConfiguration.playbackSteps(modelLayout: 2, v5Steps: 40), 4)
+        XCTAssertEqual(IrodoriConfiguration.playbackSteps(modelLayout: 5, v5Steps: 40), 4)
+        XCTAssertEqual(catalog.models.first(where: { $0.family == "irodori-small-mf-v5" })?.expectedLayout, 5)
         XCTAssertEqual(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: IrodoriConfiguration.defaultV5Steps), 10)
         XCTAssertEqual(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: -1), 8)
         XCTAssertEqual(IrodoriConfiguration.playbackSteps(modelLayout: 4, v5Steps: 100), 40)
@@ -231,6 +233,13 @@ final class IrodoriModelDownloadTest: XCTestCase {
     }
     @available(iOS 16, *)
     @MainActor func testModelListStateChangesRequireExplicitAdoptionAndProtectSelection() async throws {
+        var v5 = try XCTUnwrap(IrodoriModelCatalog.embedded.models.first { $0.expectedLayout == 4 })
+        bytes = IrodoriVoiceRegistrationUITestFixture.gguf(voice: false, layout: 4) + Data(repeating: 7, count: 65536)
+        v5.url = "https://models.test.invalid/\(v5.revision)/model.gguf"
+        v5.sha256 = IrodoriVoiceAssetStore.digest(bytes)
+        v5.bytes = UInt64(bytes.count)
+        entry = v5
+        Transport.configure(.init(data: bytes))
         let previous = UserDefaults.standard.object(forKey: "IrodoriConfiguration")
         defer { if let previous { UserDefaults.standard.set(previous, forKey: "IrodoriConfiguration") } else { UserDefaults.standard.removeObject(forKey: "IrodoriConfiguration") } }
         var configuration = IrodoriConfiguration.current; configuration.model = "other-unit-model.gguf"; configuration.save()
@@ -320,8 +329,8 @@ final class IrodoriModelDownloadTest: XCTestCase {
     }
     func testEmbeddedQuantizationsAndExactRemoteAllowlist() throws {
         let catalog = IrodoriModelCatalog.embedded
-        XCTAssertEqual(catalog.models.map(\.id), ["irodori-small-mf-v4.1-q4_k", "irodori-small-mf-v4.1-q5_k", "irodori-small-mf-v4.1-q6_k", "irodori-small-mf-v4.1-q8_0", "irodori-small-mf-v4.1-f16", "irodori-small-v5-q4_k"])
-        XCTAssertEqual(catalog.models.map(\.bytes), [863926048, 949728032, 1040893024, 1207133984, 1920321792, 1114537056])
+        XCTAssertEqual(catalog.models.map(\.id), ["irodori-small-mf-v4.1-q4_k", "irodori-small-mf-v4.1-q5_k", "irodori-small-mf-v4.1-q6_k", "irodori-small-mf-v4.1-q8_0", "irodori-small-mf-v4.1-f16", "irodori-small-v5-q4_k", "irodori-small-mf-v5-q8_0"])
+        XCTAssertEqual(catalog.models.map(\.bytes), [863926048, 949728032, 1040893024, 1207133984, 1920321792, 1114537056, 1647491296])
         try catalog.validate(context: context)
         for index in catalog.models.indices {
             var mirror = catalog; mirror.models[index].url = "https://mirror.example.org/\(mirror.models[index].sha256)/model.gguf"
@@ -336,15 +345,41 @@ final class IrodoriModelDownloadTest: XCTestCase {
             XCTAssertThrowsError(try changed.validate(context: context))
         }
     }
+    @MainActor func testOnlyV5IsOfferedForNewDownloadButInstalledV41IsRetained() throws {
+        guard #available(iOS 16, *) else { throw XCTSkip("The model list requires iOS 16") }
+        let model = IrodoriModelCatalogViewModel()
+        model.entries = IrodoriModelCatalog.embedded.models
+        let legacy = try XCTUnwrap(model.entries.first { $0.expectedLayout == 2 })
+        let v5 = ["irodori-small-v5-q4_k", "irodori-small-mf-v5-q8_0"]
+        XCTAssertEqual(model.availableEntries.map(\.id), v5)
+        XCTAssertTrue(model.downloadedEntries.isEmpty)
+        model.downloaded.insert(legacy.id)
+        XCTAssertEqual(model.downloadedEntries.map(\.id), [legacy.id])
+        XCTAssertEqual(model.availableEntries.map(\.id), v5)
+        model.downloaded.remove(legacy.id)
+        XCTAssertFalse((model.availableEntries + model.downloadedEntries).contains(legacy))
+    }
     func testOldCatalogCannotHideNewBundledQuantizations() async throws {
         let directory = root.appendingPathComponent("old-catalog")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         var old = IrodoriModelCatalog.embedded; old.version = 1; old.models = [old.models[0]]
         try JSONEncoder().encode(old).write(to: directory.appendingPathComponent("valid-catalog.json"))
         let store = IrodoriModelCatalogStore(root: directory, context: context)
-        let value = await store.catalog(); XCTAssertEqual(value.models.count, 6)
+        let value = await store.catalog(); XCTAssertEqual(value.models.map(\.id), IrodoriModelCatalog.embedded.models.map(\.id))
         let accepted = await store.accept(try JSONEncoder().encode(old)); XCTAssertFalse(accepted)
-        let retained = await store.catalog(); XCTAssertEqual(retained.models.count, 6)
+        let retained = await store.catalog(); XCTAssertEqual(retained.models.map(\.id), IrodoriModelCatalog.embedded.models.map(\.id))
+    }
+    func testExistingV5MFNativeModelCapabilities() throws {
+        let file = URL(fileURLWithPath: "/tmp/Task2IrodoriV5MF.gguf")
+        guard FileManager.default.fileExists(atPath: file.path) else { throw XCTSkip("Dedicated local v5 Small-MF fixture required") }
+        let model = try XCTUnwrap(IrodoriModelCatalog.embedded.models.first { $0.expectedLayout == 5 })
+        XCTAssertEqual(try IrodoriVoiceAssetStore.streamHash(file, maximum: model.bytes), model.sha256)
+        try IrodoriModelInstaller.validateNativeFile(file)
+        let capabilities = try IrodoriVoiceCapabilities.inspect(model: file)
+        XCTAssertEqual(capabilities.defaultSteps, 4)
+        XCTAssertTrue(capabilities.requiresDifferentModelForVoiceDesign)
+        XCTAssertFalse(capabilities.caption)
+        XCTAssertFalse(capabilities.withoutReference)
     }
     func testExistingExpandedModelsPinnedHashAndNativeMetadataWithoutLoadingWeights() async throws {
         let root = URL(fileURLWithPath: "/tmp/Task2IrodoriCatalogModels")

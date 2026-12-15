@@ -50,6 +50,12 @@ struct SpeakerSettingsSummary: Equatable {
         accessibilityTitle=setting.markedDisplayTitle(standardID: standardID, forAccessibility: true)
         searchKey=Self.fold(([name,engine,voice]+people).joined(separator:" "))
     }
+    static func engineDisplayName(forStoredType type: String) -> String {
+        // Unknown legacy types are read by the OS voice. Never expose a
+        // persisted engine implementation name in the speaker subtitle.
+        (SpeechEngineType(typeString: type) ?? .avSpeechSynthesizer).localizedName
+    }
+
     static func restrictedSystemVoice(_ setting: RealmSpeakerSetting, allowsOptionalFeatures: Bool) -> AVSpeechSynthesisVoice? {
         guard !allowsOptionalFeatures, IrodoriConfiguration.isBufferedEngine(setting.type) else { return nil }
         return SystemVoiceSelection.voice(language: setting.locale) ?? SystemVoiceSelection.osFallback(language: setting.locale)
@@ -303,7 +309,7 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
                     next[id] = .init(setting:setting,standardID:standardSpeakerID,engine:SpeechEngineType.avSpeechSynthesizer.localizedName,voice:fallback.name,people:people[id] ?? [])
                     continue
                 }
-                let engine=SpeechEngineType(typeString:setting.type)?.localizedName ?? setting.type
+                let engine=SpeakerSettingsSummary.engineDisplayName(forStoredType: setting.type)
                 var voice=NSLocalizedString("IrodoriL10n_Not_set", value: "Not set", comment: "Irodori and AI interface")
                 switch setting.type {
                 case "VOICEVOX":
@@ -994,8 +1000,8 @@ class SpeakerSettingsViewController: FormViewController, RealmObserverResetDeleg
             selector.message = NSLocalizedString("SpeakSettingsViewController_EngineTypeDialogMessage", comment: "「システムの音声」は、OSが用意している読み上げ機能(AVSpeechSynthesizer)です。")
         })
         #endif
-        engineTypeRow.hidden = Condition.function(["TitleLabelRow-\(targetID)"], { (form) -> Bool in
-            return self.hideCache[targetID] ?? false
+        engineTypeRow.hidden = Condition.function(["TitleLabelRow-\(targetID)"], { _ in
+            !SpeechLanguageEngineCatalog.offersGeneratedAudioSettings() || (self.hideCache[targetID] ?? false)
         })
         engineTypeRow.onChange({ (row) in
             guard !self.refreshingSettingRows else { return }
@@ -1643,7 +1649,7 @@ final class SpeakerSelectionViewController: UITableViewController, UISearchResul
                         voice = fallback.name
                         engine = SpeechEngineType.avSpeechSynthesizer.localizedName
                     } else {
-                        engine = SpeechEngineType(typeString: setting.type)?.localizedName ?? setting.type
+                        engine = SpeakerSettingsSummary.engineDisplayName(forStoredType: setting.type)
                         if setting.type == "IRODORI" { voice = realm.object(ofType: RealmIrodoriVoiceAsset.self, forPrimaryKey: setting.voiceIdentifier)?.displayName ?? NSLocalizedString("SpeakerPicker_GlobalVoice", comment: "") }
                         else if setting.type == "VOICEVOX" { voice = styles[setting.voiceIdentifier] ?? setting.voiceIdentifier }
                         else { voice = names[setting.voiceIdentifier] ?? setting.voiceIdentifier }

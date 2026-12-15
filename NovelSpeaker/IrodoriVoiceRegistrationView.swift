@@ -282,6 +282,8 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     @Published var status = ""
     @Published var busy = false
     @Published var adopting = false
+    @Published private(set) var convertingVoice = false
+    @Published private(set) var cancellingVoiceConversion = false
     @Published var playing = false
     @Published private(set) var auditioningVoiceID: String?
     @Published var capabilities: IrodoriVoiceCapabilities?
@@ -429,7 +431,12 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     private static func removePreviousProcessDrafts() { _ = cleanupPreviousDrafts }
     var canGenerate: Bool {
         guard !busy, let caps = capabilities, caps.withoutReference, caps.seed, caps.steps, let seed = Int64(seed), !caps.caption || !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        return (try? IrodoriVoiceGenerationParameters(caption: caps.caption ? caption : "", text: sampleText, seed: seed, steps: Int64(steps), speed: caps.speed == nil ? nil : 1, captionWeight: caps.captionWeight == nil ? nil : captionWeight).validate()) != nil
+        let parameters = IrodoriVoiceGenerationParameters(caption: caps.caption ? caption : "", text: sampleText, seed: seed,
+            steps: Int64(steps), speed: caps.speed == nil ? nil : 1, captionWeight: caps.captionWeight == nil ? nil : captionWeight)
+        if IrodoriRuntime.isCPUOnlyPlaybackDevice {
+            return (try? IrodoriRuntime.validateSE2CaptionParameters(parameters)) != nil
+        }
+        return (try? parameters.validate()) != nil
     }
     var canRegister: Bool { !busy && candidate != nil && !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
     var canConfirm: Bool { !busy && !confirmationText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && confirmationText.count <= 80 }
@@ -451,7 +458,10 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         return model
     }
     func pauseDraft() {
-        guard !adopting else { stopAudio(); return }
+        if adopting {
+            if convertingVoice { cancelVoiceConversion() }
+            stopAudio(); return
+        }
         preparationSerial &+= 1
         preserveMediaOnCancellation = true
         loading?.cancel()
@@ -488,13 +498,20 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
                 if first {
                     resetGenerationDefaults()
                     if restoringGenerationInputs, let saved = Self.lastGenerationInputs {
-                        if value.steps, let steps = saved.steps { self.steps = steps }
+                        if value.steps, let steps = saved.steps {
+                            self.steps = IrodoriRuntime.isCPUOnlyPlaybackDevice ? min(40, max(8, steps)) : steps
+                        }
                         if let option = value.captionWeight, let weight = saved.captionWeight {
                             captionWeight = min(option.maximum, max(option.minimum, weight))
                         }
                     }
                 }
-                capabilityMessage = value.withoutReference ? "" : NSLocalizedString("IrodoriL10n_This_model_does_not_support_generation_without_reference_audio_Regis", value: "This model does not support generation without reference audio. Register from a file.", comment: "Irodori and AI interface")
+                if value.requiresDifferentModelForVoiceDesign {
+                    capabilityMessage = NSLocalizedString(IrodoriRuntime.isCPUOnlyPlaybackDevice
+                        ? "IrodoriSE2NeedsVoiceDesignModel" : "IrodoriV5MF_VoiceDesignUnavailable", comment: "")
+                } else {
+                    capabilityMessage = value.withoutReference ? "" : NSLocalizedString("IrodoriL10n_This_model_does_not_support_generation_without_reference_audio_Regis", value: "This model does not support generation without reference audio. Register from a file.", comment: "Irodori and AI interface")
+                }
             } catch { if !Task.isCancelled, !closed { capabilityMessage = error.localizedDescription; capabilities = nil; needsModelSetup = true } }
         }
     }
@@ -679,6 +696,27 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         }
         status = NSLocalizedString("IrodoriL10n_Previewing", value: "Previewing", comment: "Irodori and AI interface")
     }
+    private func encodedCandidate(_ draft: IrodoriPreparedVoice) async throws -> IrodoriPreparedVoice {
+        guard draft.needsVoiceEncoding else { return draft }
+        convertingVoice = true
+        status = NSLocalizedString("IrodoriVoice_EncodingTitle", comment: "")
+        defer { convertingVoice = false; cancellingVoiceConversion = false }
+        let result = try await backend.finishVoiceEncoding(draft)
+        try Task.checkCancellation()
+        guard !closed, candidate?.directory == draft.directory else { throw CancellationError() }
+        guard !result.needsVoiceEncoding else { throw IrodoriAssetFailure(code: "format") }
+        candidate = result
+        return result
+    }
+
+    func cancelVoiceConversion() {
+        guard convertingVoice, !cancellingVoiceConversion else { return }
+        cancellingVoiceConversion = true
+        status = NSLocalizedString("IrodoriL10n_Cancelling", value: "Cancelling…", comment: "Irodori and AI interface")
+        work?.cancel()
+        backend.cancel()
+    }
+
     func audition(row: IrodoriVoiceAssetRow? = nil) {
         guard StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         guard !closed, !busy else { return }
@@ -686,7 +724,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         if let row, row.state != .ready { libraryError = row.status; return }
         guard row != nil || candidate != nil else { return }
         stopAudio(); busy = true; status = NSLocalizedString("IrodoriL10n_Preparing_preview_audio", value: "Preparing preview audio…", comment: "Irodori and AI interface")
-        let voice = row == nil ? candidate?.voice : nil
+        let draft = row == nil ? candidate : nil
         let identifier = row?.id
         auditioningVoiceID = identifier
         let text = confirmationText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -701,6 +739,9 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
             defer { busy = false; work = nil; if closed { discard(); discardMedia() } }
             do {
                 auditionLease = try store.beginUse(identifier)
+                let voice: URL?
+                if let draft { voice = try await encodedCandidate(draft).voice } else { voice = nil }
+                status = NSLocalizedString("IrodoriL10n_Preparing_preview_audio", value: "Preparing preview audio…", comment: "Irodori and AI interface")
                 let data = try await backend.audition(voice: voice, identifier: identifier, text: text)
                 try Task.checkCancellation(); guard !closed else { return }
                 try play(data)
@@ -725,12 +766,17 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
                 guard let self else { return }
                 defer { busy = false; adopting = false; work = nil; if closed { discard(); discardMedia() } }
                 do {
+                    let ready = try await encodedCandidate(candidate)
+                    try Task.checkCancellation()
+                    status = NSLocalizedString("IrodoriL10n_Saving_voice", value: "Saving voice…", comment: "Irodori and AI interface")
                     let id = try await Task.detached(priority: .utility) {
                         try StorefrontFeaturePolicy.requireOptionalFeatures()
                         let realm = try Realm(configuration: configuration)
-                        return try store.create(realm: realm, displayName: displayName, voice: candidate.voice, originalPackage: candidate.originalPackage, generationRecipe: candidate.generationRecipe)
+                        return try store.create(realm: realm, displayName: displayName, voice: ready.voice, originalPackage: ready.originalPackage, generationRecipe: ready.generationRecipe)
                     }.value
                     lastRegisteredID = id; discard(); reload(); status = NSLocalizedString("IrodoriVoice_Registered", comment: "")
+                } catch is CancellationError {
+                    status = NSLocalizedString("IrodoriL10n_Cancelled", value: "Cancelled", comment: "Irodori and AI interface")
                 } catch { reportLibraryError(error) }
             }
         } catch { reportLibraryError(error) }
@@ -739,6 +785,7 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         preserveMediaOnCancellation = false
         preparationSerial &+= 1
         stopAudio()
+        if convertingVoice { cancelVoiceConversion(); return }
         guard !adopting else { return }
         if let work { work.cancel(); if !archiveWork { backend.cancel() }; status = NSLocalizedString("IrodoriL10n_Cancelling", value: "Cancelling…", comment: "Irodori and AI interface") }
         else { discard(); discardMedia(); status = NSLocalizedString("IrodoriL10n_Candidate_cancelled", value: "Candidate cancelled", comment: "Irodori and AI interface") }
@@ -894,7 +941,16 @@ private struct IrodoriVoiceCreationScreen: View {
                     Section { TabSafeNavigationLink(LocalizedStringKey("IrodoriVoice_CheckModel")) { IrodoriSettingsView() }.accessibilityIdentifier("IrodoriModelSetupLink") }
                 }
                 if mode == .generation {
-                    generationSection
+                    if model.capabilities?.requiresDifferentModelForVoiceDesign == true {
+                        Section {
+                            Text(model.capabilityMessage).fixedSize(horizontal: false, vertical: true)
+                            TabSafeNavigationLink { IrodoriModelCatalogView() } label: {
+                                Label("IrodoriUI_GetModels", systemImage: "arrow.down.circle")
+                            }
+                        }
+                    } else {
+                        generationSection
+                    }
                 } else {
                     Section("IrodoriVoice_FileMethod") {
                         Button("IrodoriVoice_ChooseImportFile") { dismissKeyboard(); model.stopAudio(); importing = true }
@@ -934,7 +990,30 @@ private struct IrodoriVoiceCreationScreen: View {
                 Button("IrodoriVoice_DismissKeyboard") { dismissKeyboard() }.accessibilityIdentifier("IrodoriKeyboardDone")
             }
         }
-        .navigationBarBackButtonHidden(model.adopting)
+        .navigationBarBackButtonHidden(model.adopting || model.convertingVoice)
+        .accessibilityHidden(model.convertingVoice)
+        .overlay {
+            if model.convertingVoice {
+                ZStack {
+                    Color.black.opacity(0.35).ignoresSafeArea()
+                    VStack(spacing: 16) {
+                        ProgressView()
+                        Text(model.status).font(.headline)
+                        Text("IrodoriVoice_EncodingHelp").font(.subheadline)
+                        Button(NSLocalizedString("IrodoriL10n_Cancel", value: "Cancel", comment: "Irodori and AI interface")) {
+                            model.cancelVoiceConversion()
+                        }.disabled(model.cancellingVoiceConversion)
+                        .accessibilityIdentifier("IrodoriCancelVoiceEncoding")
+                    }
+                    .multilineTextAlignment(.center)
+                    .padding(20)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+                    .padding(24)
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("IrodoriVoiceEncodingProgress")
+                }
+            }
+        }
         .onAppear { model.activate(restoringGenerationInputs: mode == .generation) }
         .onDisappear {
             dismissKeyboard()
@@ -980,6 +1059,9 @@ private struct IrodoriVoiceCreationScreen: View {
                 Text("IrodoriVoice_ConfirmationHelp").font(.caption)
             }
             Text("IrodoriVoice_CandidateHelp")
+            if model.candidate?.needsVoiceEncoding == true {
+                Text("IrodoriVoice_DeferredEncodingHelp").font(.caption)
+            }
             if model.candidate?.audition != nil {
                 Button(NSLocalizedString("IrodoriL10n_Preview_generated_or_imported_source_audio", value: "Preview generated or imported source audio", comment: "Irodori and AI interface")) { model.auditionSource() }.disabled(model.busy).accessibilityIdentifier("IrodoriAuditionSource")
                 Text(NSLocalizedString("IrodoriL10n_Plays_the_source_audio_as_is_Check_speech_with_this_voice_generates", value: "Plays the source audio as is. “Check speech with this voice” generates new speech from the voice you will save, using the preview text.", comment: "Irodori and AI interface")).font(.caption)
@@ -1056,7 +1138,7 @@ private struct IrodoriVoiceCreationScreen: View {
                 }
             }
             if model.capabilities?.steps == true {
-                Stepper(value: $model.steps, in: 1...128) {
+                Stepper(value: $model.steps, in: IrodoriRuntime.isCPUOnlyPlaybackDevice ? 8...40 : 1...128) {
                     generationValueLabel("steps", value: String(model.steps))
                 }
                 .accessibilityIdentifier("IrodoriStepsStepper")

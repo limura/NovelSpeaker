@@ -72,17 +72,17 @@
       ]
     },
     "speechcpp": {
-      "commit": "13bb86b506776965308efc64808303d2fdc37cb7",
+      "commit": "88790e3c3e4b7879bbc090d9d524b5a499ddf9a3",
       "url": "https://github.com/nyosegawa/speech.cpp.git",
       "states": [
         {
           "name": "upstream",
           "files": {
-            "CMakeLists.txt": "ce5e365bb5885d4421415cede35871b74ce36c60b00d85bef683bb32af4b5b20",
-            "VERSION": "f8405a7330c287028d470c3ee3506f878f1ad85ed79c1d1adc19df2ff7398915",
+            "CMakeLists.txt": "71e4652cfe9940ab02954f83d21609fd7d4ccdc53bf95b09a317d8078fb3035f",
+            "VERSION": "f5e9382967c9833066a55808829f3750fc8e1181b170cafd222c37048bb49a77",
             "include/speech.h": "9a3ab939c1d87e2db471bcb4e60a05e05331056ed231e655a6bd56059a28ae01",
             "src/common/graph.cpp": "8dd9e231ff9fa4b3b2a990e3623e93e3be8523379ba9348f3516fcea9cd67782",
-            "src/api/speech.cpp": "c856b72792456d1a85683d7e37f4f7f45e970c4350eea5eef804467386223bc0"
+            "src/api/speech.cpp": "dadeece3f4d0a63a5aea992f33a1fe8de30c1fe04cf9fd8dd412560909ade750"
           }
         }
       ],
@@ -130,5 +130,5 @@
     "archive_sha256": "010bdb42fefb4ca73429c0d8d3df2cb20a3b6ca0affebac3c05dc450b9fe338d",
     "library_sha256": "fa8ce86262bd54aa3f72f48c6090263dfc68fec002289fae999540b4be833a1a"
   },
-  "speechcpp_version": "0.15.0"
+  "speechcpp_version": "0.18.0"
 }

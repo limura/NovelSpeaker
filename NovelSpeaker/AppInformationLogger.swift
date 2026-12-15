@@ -387,6 +387,7 @@ class AppInformationLogger : NSObject {
 struct AppInformationLogListSwiftUIView: View {
     let isIncludeDebugLog:Bool
     let actionHandler:(AppInformationLogAction)->Void
+    let onLogsRead: () -> Void
     @State private var logs:[AppInformationLog] = []
     // 「今あるお知らせを全て消す」は、この画面を開くボタンとほぼ同じ位置に出るため、
     // 連打すると意図せずお知らせが全部消えてしまう。確認を挟んで事故を防ぐ。
@@ -413,7 +414,7 @@ struct AppInformationLogListSwiftUIView: View {
                     ) {
                         Button(NSLocalizedString("SettingsTableViewController_AppInformation_ClearConfirmButtonTitle", comment: "全て消す"), role: .destructive) {
                             AppInformationLogger.ClearLogs()
-                            reloadLogs()
+                            loadAndMarkRead()
                         }
                         Button(NSLocalizedString("Cancel_button", comment: "キャンセル"), role: .cancel) {}
                     }
@@ -453,10 +454,13 @@ struct AppInformationLogListSwiftUIView: View {
             }
         }
         .navigationTitle(NSLocalizedString("SettingsTableViewController_AppInformation", comment: "アプリ内エラーのお知らせ"))
-        .onAppear {
-            reloadLogs()
-            AppInformationLogger.CheckLogShowed()
-        }
+        .onAppear { loadAndMarkRead() }
+    }
+
+    private func loadAndMarkRead() {
+        reloadLogs()
+        AppInformationLogger.CheckLogShowed()
+        onLogsRead()
     }
 
     private func reloadLogs() {

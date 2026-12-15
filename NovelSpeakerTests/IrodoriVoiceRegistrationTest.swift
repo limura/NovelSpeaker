@@ -127,6 +127,22 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertNil(ReaderAudioColorSegment.make(blocks: [a, b], text: "different chapter"))
         XCTAssertEqual(ReaderAudioColorSegment.fillColor(speakerKey: values[0].speakerKey, system: false), ReaderAudioColorSegment.fillColor(speakerKey: values[0].speakerKey, system: false))
     }
+    func testSE2ReaderColorsUseCPUCacheRatherThanGPUCache() throws {
+        // Simulate the same prepared model and speaker with distinct CPU/GPU caches.
+        let source = colorSegment(NSRange(location: 0, length: 1), key: nil)
+        let signature = "test-model-and-voice"
+        let gpu = try XCTUnwrap(ReaderAudioColorSegment.resolvingPreparedKeys([source], usesForegroundCPU: false,
+            signatureForVoice: { _ in signature }).first)
+        let cpu = try XCTUnwrap(ReaderAudioColorSegment.resolvingPreparedKeys([gpu], usesForegroundCPU: true,
+            signatureForVoice: { _ in signature }).first)
+        XCTAssertEqual(cpu.key, VoicevoxDiskCacheStore.cpuKey(fromGPUKey: try XCTUnwrap(gpu.key)))
+        XCTAssertNil(cpu.availableFill(ready: [try XCTUnwrap(gpu.key)]))
+        XCTAssertNotNil(cpu.availableFill(ready: [try XCTUnwrap(cpu.key)]))
+        let gpuAgain = ReaderAudioColorSegment.resolvingPreparedKeys([cpu], usesForegroundCPU: false,
+            signatureForVoice: { _ in signature }).first
+        XCTAssertEqual(gpuAgain?.key, gpu.key)
+    }
+
     @MainActor func testReaderColorsGeneratedSystemAndFallbackRestoreOnlyBackground() async throws {
         let view = UITextView(frame: CGRect(x: 0, y: 0, width: 320, height: 120))
         view.attributedText = NSAttributedString(string: "abcdefghi", attributes: [.foregroundColor: UIColor.red, .font: UIFont.systemFont(ofSize: 18), .backgroundColor: UIColor.yellow])
@@ -747,6 +763,32 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         func count() -> Int { preparations }
         func generation() -> IrodoriVoiceGenerationParameters? { lastGeneration }
     }
+    private actor DeferredEncodingBackend: IrodoriVoicePreparing {
+        private let fixture = IrodoriVoiceRegistrationUITestFixture.Backend()
+        private(set) var conversionCount = 0
+        private(set) var auditionUsedEncodedVoice = false
+        func capabilities() async throws -> IrodoriVoiceCapabilities { try await fixture.capabilities() }
+        func prepare(source: URL?, generation: IrodoriVoiceGenerationParameters?, directory: URL) async throws -> IrodoriPreparedVoice {
+            var draft = try await fixture.prepare(source: source, generation: generation, directory: directory)
+            try FileManager.default.removeItem(at: draft.voice)
+            draft.needsVoiceEncoding = true
+            return draft
+        }
+        func finishVoiceEncoding(_ candidate: IrodoriPreparedVoice) async throws -> IrodoriPreparedVoice {
+            conversionCount += 1
+            try await Task.sleep(nanoseconds: 150_000_000)
+            try IrodoriVoiceRegistrationUITestFixture.gguf(voice: true).write(to: candidate.voice, options: .atomic)
+            var result = candidate
+            result.needsVoiceEncoding = false
+            return result
+        }
+        func audition(voice: URL?, identifier: String?, text: String) async throws -> Data {
+            auditionUsedEncodedVoice = voice.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+            return try await fixture.audition(voice: voice, identifier: identifier, text: text)
+        }
+        nonisolated func cancel() {}
+    }
+
     @MainActor private final class Fixture {
         let root: URL
         let model: URL
@@ -1656,6 +1698,51 @@ extension IrodoriVoiceRegistrationTest {
         XCTAssertNotEqual(model.candidate?.directory, first.directory)
         XCTAssertFalse(FileManager.default.fileExists(atPath: first.directory.path))
     }
+    @MainActor func testDeferredSE2VoicePreviewsBeforeEncodingAndCancellationKeepsCandidate() async throws {
+        let backend = DeferredEncodingBackend(), fixture = try Fixture(backend: backend, isForeground: { true })
+        defer { fixture.cleanup() }
+        let model = fixture.viewModel
+        model.activate(); try await wait { model.capabilities != nil }
+        model.prepare(); try await wait { !model.busy }
+        let draft = try XCTUnwrap(model.candidate)
+        XCTAssertTrue(draft.needsVoiceEncoding)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draft.voice.path))
+        XCTAssertEqual(model.lastPlaybackSHA256, IrodoriVoiceAssetStore.digest(try Data(contentsOf: XCTUnwrap(draft.audition))))
+        let conversionsAfterPreview = await backend.conversionCount
+        XCTAssertEqual(conversionsAfterPreview, 0)
+
+        model.name = "Deferred voice"
+        model.adopt(); try await wait { model.convertingVoice }
+        XCTAssertTrue(model.adopting)
+        fixture.realm.refresh()
+        XCTAssertTrue(fixture.realm.objects(RealmIrodoriVoiceAsset.self).isEmpty)
+        model.cancelVoiceConversion(); try await wait { !model.busy }
+        XCTAssertEqual(model.candidate?.directory, draft.directory)
+        XCTAssertEqual(model.candidate?.needsVoiceEncoding, true)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: draft.voice.path))
+        model.adopt(); try await wait { model.convertingVoice }; try await wait { !model.busy }
+        XCTAssertNotNil(model.lastRegisteredID)
+        XCTAssertNil(model.candidate)
+        fixture.realm.refresh()
+        XCTAssertEqual(fixture.realm.objects(RealmIrodoriVoiceAsset.self).count, 1)
+    }
+
+    @MainActor func testDeferredSE2VoiceConversionFromConfirmationIsReusedOnRegister() async throws {
+        let backend = DeferredEncodingBackend(), fixture = try Fixture(backend: backend, isForeground: { true })
+        defer { fixture.cleanup() }
+        let model = fixture.viewModel
+        model.activate(); try await wait { model.capabilities != nil }
+        model.prepare(); try await wait { !model.busy }
+        model.audition(); try await wait { model.convertingVoice }; try await wait { !model.busy }
+        let usedVoice = await backend.auditionUsedEncodedVoice
+        XCTAssertTrue(usedVoice)
+        XCTAssertEqual(model.candidate?.needsVoiceEncoding, false)
+        model.name = "Verified voice"; model.adopt(); try await wait { !model.busy }
+        let conversions = await backend.conversionCount
+        XCTAssertEqual(conversions, 1)
+        XCTAssertNotNil(model.lastRegisteredID)
+    }
+
     @MainActor func testGeneratedSourceDoesNotAutomaticallyPreviewWhenNotActive() async throws {
         let backend = Backend(), fixture = try Fixture(backend: backend)
         defer { fixture.cleanup() }

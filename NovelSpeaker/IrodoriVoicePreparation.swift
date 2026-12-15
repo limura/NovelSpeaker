@@ -29,6 +29,7 @@ struct IrodoriVoiceCapabilities: Equatable, Sendable {
     var speed: NumberOption? = nil
     var captionWeight: NumberOption? = nil
     var defaultSteps: Int = 4
+    var requiresDifferentModelForVoiceDesign = false
     let caption: Bool
     let seed: Bool
     let steps: Bool
@@ -61,15 +62,18 @@ struct IrodoriVoiceCapabilities: Equatable, Sendable {
         }
         var steps: Int64 = 4
         _ = speech_model_info_option_default_int(info, SPEECH_OPT_STEPS, &steps)
-        let isV5 = try IrodoriGGUF.read(model).integers["speech.layout"] == 4
+        let layout = try IrodoriGGUF.read(model).integers["speech.layout"]
+        let isV5 = layout == 4 || layout == 5
+        let isV5MF = layout == 5
         let captionKey = isV5 ? SPEECH_OPT_VOICE_CAPTION : SPEECH_OPT_INSTRUCTIONS
         let captionWeightKey = isV5 ? SPEECH_OPT_CFG_SCALE_VOICE_CAPTION : SPEECH_OPT_CFG_SCALE_INSTRUCTIONS
         return Self(speed: option(SPEECH_OPT_SPEED, lower: 0.1, upper: 10),
                     captionWeight: option(captionWeightKey, lower: 0, upper: 100),
-                    defaultSteps: isV5 ? IrodoriConfiguration.defaultV5Steps : Int(min(128, max(1, steps))), caption: speech_model_info_takes(info, captionKey) != 0 && speech_model_info_option_steers(info, captionKey) != 0,
+                    defaultSteps: layout == 4 ? IrodoriConfiguration.defaultV5Steps : Int(min(128, max(1, steps))),
+                    requiresDifferentModelForVoiceDesign: isV5MF, caption: speech_model_info_takes(info, captionKey) != 0 && speech_model_info_option_steers(info, captionKey) != 0,
                     seed: speech_model_info_takes(info, SPEECH_OPT_SEED) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_SEED) != 0,
                     steps: speech_model_info_takes(info, SPEECH_OPT_STEPS) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_STEPS) != 0,
-                    withoutReference: voices.contains("none"))
+                    withoutReference: !isV5MF && voices.contains("none"))
     }
 }
 
@@ -79,13 +83,23 @@ struct IrodoriPreparedVoice: Sendable {
     let originalPackage: URL?
     let audition: URL?
     var generationRecipe: IrodoriVoiceGenerationRecipe? = nil
+    // When pending, voice is the destination, not a usable reference file.
+    var needsVoiceEncoding = false
 }
 
 protocol IrodoriVoicePreparing: Sendable {
     func capabilities() async throws -> IrodoriVoiceCapabilities
     func prepare(source: URL?, generation: IrodoriVoiceGenerationParameters?, directory: URL) async throws -> IrodoriPreparedVoice
     func audition(voice: URL?, identifier: String?, text: String) async throws -> Data
+    func finishVoiceEncoding(_ candidate: IrodoriPreparedVoice) async throws -> IrodoriPreparedVoice
     func cancel()
+}
+
+extension IrodoriVoicePreparing {
+    func finishVoiceEncoding(_ candidate: IrodoriPreparedVoice) async throws -> IrodoriPreparedVoice {
+        guard !candidate.needsVoiceEncoding else { throw IrodoriAssetFailure(code: "format") }
+        return candidate
+    }
 }
 
 final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendable {
@@ -98,6 +112,12 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
     func capabilities() async throws -> IrodoriVoiceCapabilities {
         let config = IrodoriConfiguration.current
         guard !config.model.isEmpty else { throw IrodoriAssetFailure(code: "model") }
+        if IrodoriRuntime.isCPUOnlyPlaybackDevice, let entry = IrodoriModelCatalog.pinnedVoiceDesignCPUEntry,
+           await IrodoriModelInstaller.shared.installed(entry) != nil {
+            // The CPU probe uses fixed native conditioning defaults and exposes no unsupported sliders.
+            return .init(defaultSteps: IrodoriConfiguration.defaultV5Steps, caption: true, seed: true,
+                         steps: true, withoutReference: true)
+        }
         return try await Task.detached(priority: .utility) {
             try IrodoriVoiceCapabilities.inspect(model: IrodoriConfiguration.directory.appendingPathComponent(config.model))
         }.value
@@ -136,7 +156,13 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
                 }
                 let wav = directory.appendingPathComponent("reference.wav")
                 var generationRecipe: IrodoriVoiceGenerationRecipe?
-                if let generation {
+                if let generation, IrodoriRuntime.isCPUOnlyPlaybackDevice {
+                    guard let entry = IrodoriModelCatalog.pinnedVoiceDesignCPUEntry else { throw IrodoriAssetFailure(code: "model") }
+                    let designModel = try await IrodoriModelInstaller.shared.verifyInstalled(entry)
+                    let audio = try await IrodoriRuntime.shared.generateSE2CaptionVoiceCPU(generation, modelURL: designModel)
+                    try Task.checkCancellation()
+                    try audio.write(to: wav, options: .atomic)
+                } else if let generation {
                     try generation.validate()
                     let caps = try IrodoriVoiceCapabilities.inspect(model: IrodoriConfiguration.directory.appendingPathComponent(model.model))
                     guard generation.speed == nil || caps.speed?.accepts(generation.speed!) == true,
@@ -150,7 +176,17 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
                 _ = try IrodoriReferenceAudioStore.importAudio(source: generation == nil ? source! : wav, destination: package)
                 let canonical = directory.appendingPathComponent("canonical.wav")
                 _ = try IrodoriReferenceAudioStore.materialize(package: package, destination: canonical)
-                try await IrodoriRuntime.shared.makeVoiceWithOwnedModel(reference: canonical, destination: voice)
+                if IrodoriRuntime.isCPUOnlyPlaybackDevice, generation != nil {
+                    try Task.checkCancellation()
+                    finished = true
+                    return IrodoriPreparedVoice(directory: directory, voice: voice, originalPackage: package,
+                                                audition: canonical, needsVoiceEncoding: true)
+                }
+                if IrodoriRuntime.isCPUOnlyPlaybackDevice {
+                    try await self.encodeSE2Reference(canonical, destination: voice, configuration: model)
+                } else {
+                    try await IrodoriRuntime.shared.makeVoiceWithOwnedModel(reference: canonical, destination: voice)
+                }
                 _ = try IrodoriGGUF.read(voice, voice: true)
                 try Task.checkCancellation()
                 finished = true
@@ -158,10 +194,40 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
             }
         }
     }
+    private func encodeSE2Reference(_ reference: URL, destination: URL, configuration: IrodoriConfiguration) async throws {
+        let input = try IrodoriVoiceAssetStore.shared.resolve(configuration: configuration, includeBundledDefault: false)
+        guard input.modelSHA256 == IrodoriRuntime.mfCPUModelSHA256 else { throw IrodoriAssetFailure(code: "model") }
+        try await IrodoriRuntime.shared.encodeSE2VoiceCPU(modelURL: input.model, reference: reference, destination: destination)
+    }
+
+    func finishVoiceEncoding(_ candidate: IrodoriPreparedVoice) async throws -> IrodoriPreparedVoice {
+        guard candidate.needsVoiceEncoding else { return candidate }
+        guard IrodoriRuntime.isCPUOnlyPlaybackDevice, let reference = candidate.audition else { throw IrodoriAssetFailure(code: "format") }
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
+        return try await VoicevoxCore.shared.withIrodoriVoicePreparation {
+            // Publish only after successful encoding and final foreground/cancellation checks.
+            let staged = candidate.directory.appendingPathComponent("pending-" + UUID().uuidString + ".gguf")
+            defer { try? FileManager.default.removeItem(at: staged) }
+            try await self.encodeSE2Reference(reference, destination: staged, configuration: .current)
+            try Task.checkCancellation()
+            try StorefrontFeaturePolicy.requireOptionalFeatures()
+            _ = try IrodoriGGUF.read(staged, voice: true)
+            if FileManager.default.fileExists(atPath: candidate.voice.path) {
+                _ = try FileManager.default.replaceItemAt(candidate.voice, withItemAt: staged)
+            } else {
+                try FileManager.default.moveItem(at: staged, to: candidate.voice)
+            }
+            var result = candidate
+            result.needsVoiceEncoding = false
+            return result
+        }
+    }
+
     func audition(voice: URL?, identifier: String?, text: String) async throws -> Data {
         return try await withBackend {
             try await VoicevoxCore.shared.withIrodoriVoicePreparation {
-                try await IrodoriRuntime.shared.synthesizeWithOwnedModel(text: text, voiceIdentifier: identifier, referenceOverride: voice)
+                try await IrodoriRuntime.shared.auditionWithOwnedModel(text: text, voiceIdentifier: identifier,
+                                                                       referenceOverride: voice)
             }
         }
     }

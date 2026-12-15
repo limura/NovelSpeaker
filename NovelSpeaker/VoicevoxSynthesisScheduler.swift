@@ -66,6 +66,8 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         var flowIdentifier: String? = nil
         #endif
         var voiceIdentifier: String? = nil
+        var irodoriCPU = false
+        var lockedIrodoriFill: LockedIrodoriPlaybackFill? = nil
         // Captured when queued, so deleting audio also rejects an older synthesis finishing later.
         var diskWriteGeneration = VoicevoxDiskCacheStore.shared.writeGeneration
     }
@@ -224,7 +226,9 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             return nil
         }
         var admitted = request
-        admitted.session = VoicevoxSynthesisSession(generation: sessionGeneration)
+        // Validation above checks the engine generation; keep the caller's
+        // playback identity for the playback-frontier/ownership checks.
+        if admitted.session == nil { admitted.session = VoicevoxSynthesisSession(generation: sessionGeneration) }
         return admitted
     }
 
@@ -581,7 +585,8 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         do {
             request.allowsEngineSwitch = allowsEngineSwitch(for: entry)
             let wav = try await engine.synthesizeBlock(request: request)
-            if request.styleId == IrodoriConfiguration.styleID && request.key != VoicevoxDiskCacheStore.key(text: request.text, styleId: request.styleId, voiceIdentifier: request.voiceIdentifier) {
+            if request.irodoriCPU, let session = request.session { try checkSession(session) }
+            if request.styleId == IrodoriConfiguration.styleID && request.key != VoicevoxDiskCacheStore.key(text: request.text, styleId: request.styleId, voiceIdentifier: request.voiceIdentifier, irodoriCPU: request.irodoriCPU) {
                 throw CancellationError()
             }
             // 待っている人(再生・作り足し)を先に起こす。置く作業で再生を待たせない。
@@ -594,7 +599,8 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
             print("[IrodoriFlow] scheduler.failure id=\(flowID) type=\(type(of: error)) cancelled=\(error is CancellationError) deferred=\(error is BufferedSpeculationDeferred)")
             #endif
             let flags = resolve(entry, with: .failure(error))
-            if flags.hadWaiters == false && !(error is CancellationError) && !(error is BufferedSpeculationDeferred) {
+            if flags.hadWaiters == false && (!request.irodoriCPU || isCurrentRecoveryRequest(request))
+                && !(error is CancellationError) && !(error is BufferedSpeculationDeferred) {
                 storage.onUnobservedError(request, error)
             }
         }

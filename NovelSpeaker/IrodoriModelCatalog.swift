@@ -3,8 +3,8 @@ import Foundation
 
 struct IrodoriModelCatalog: Codable, Equatable, Sendable {
     static let catalogVersion = 3
-    static let speechCommit = "13bb86b506776965308efc64808303d2fdc37cb7"
-    static let supportedRuntime = "0.15.0"
+    static let speechCommit = "88790e3c3e4b7879bbc090d9d524b5a499ddf9a3"
+    static let supportedRuntime = "0.18.0"
     static var bundledCommit:String {
         guard let url=Bundle.main.url(forResource:"IrodoriRuntimeBuild",withExtension:"json"),let data=try? Data(contentsOf:url),data.count <= 16384,
               let value=try? JSONSerialization.jsonObject(with:data) as? [String:Any],value["version"] as? String == IrodoriVoiceAssetStore.runtimeVersion,
@@ -15,7 +15,17 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
         let runtime: String
         let commit: String
         var iosMajor: Int = ProcessInfo.processInfo.operatingSystemVersion.majorVersion
-        var gpuFamily: Int = IrodoriConfiguration.supported ? 7 : 0
+        var gpuFamily: Int = IrodoriConfiguration.supported && !IrodoriRuntime.isCPUOnlyPlaybackDevice ? 7 : 0
+        var isMFCPUProbe: Bool = IrodoriRuntime.isCPUOnlyPlaybackDevice
+        func isVoiceDesignOnly(_ model: Entry) -> Bool {
+            isMFCPUProbe && model.sha256 == IrodoriRuntime.captionCPUModelSHA256
+        }
+        func canUse(_ model: Entry) -> Bool {
+            model.minimumIOS <= iosMajor && (isMFCPUProbe
+                ? model.sha256 == IrodoriRuntime.mfCPUModelSHA256 || isVoiceDesignOnly(model)
+                : model.gpuFamily <= gpuFamily)
+        }
+        func canSelectForPlayback(_ model: Entry) -> Bool { canUse(model) && !isVoiceDesignOnly(model) }
         static var current: Self { .init(runtime:IrodoriVoiceAssetStore.runtimeVersion,commit:IrodoriModelCatalog.bundledCommit) }
     }
     struct Requirements: Codable, Equatable, Sendable {
@@ -48,9 +58,11 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             switch (family, format) {
             case ("irodori-small-mf-v4.1", "gguf3-irodori-layout2"): return 2
             case ("irodori-small-v5", "gguf3-irodori-layout4"): return 4
+            case ("irodori-small-mf-v5", "gguf3-irodori-layout5"): return 5
             default: return nil
             }
         }
+        var isListedForNewDownload: Bool { expectedLayout == 4 || expectedLayout == 5 }
         var consentKey: String { IrodoriVoiceAssetStore.digest(Data((sha256 + "|" + license.digest).utf8)) }
         func sameArtifact(as other: Self) -> Bool {
             id == other.id && name == other.name && family == other.family && format == other.format && repository == other.repository && revision == other.revision && filename == other.filename && sha256 == other.sha256 && bytes == other.bytes && language == other.language && minimumIOS == other.minimumIOS && gpuFamily == other.gpuFamily
@@ -74,7 +86,7 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
               models.count <= 64,Set(models.map(\.id)).count == models.count else { throw Failure.invalidCatalog }
         for model in models {
             guard let known=approved.first(where:{$0.id == model.id}),model.sameArtifact(as:known),
-                  model.minimumIOS <= context.iosMajor,model.gpuFamily <= context.gpuFamily,
+                  model.minimumIOS <= context.iosMajor,context.isMFCPUProbe || model.gpuFamily <= context.gpuFamily,
                   model.expectedLayout != nil,model.bytes > 0,model.bytes <= 8*1024*1024*1024,
                   IrodoriVoiceCompatibility.validHash(model.sha256),model.revision.count == 40,model.revision.utf8.allSatisfy({(48...57).contains($0)||(97...102).contains($0)}),
                   let url=Self.publicHTTPS(model.url),url.pathComponents.contains(model.revision)||url.pathComponents.contains(model.sha256),url.pathExtension.lowercased() == "gguf",
@@ -97,6 +109,10 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             }
         }
     }
+    static var pinnedVoiceDesignCPUEntry: Entry? {
+        embedded.models.first { $0.sha256 == IrodoriRuntime.captionCPUModelSHA256 }
+    }
+
     static var embedded: Self {
         let revision="9db7da1bec3d1069ef8e29732e0497be60c7b047"
         let repository="sakasegawa/Irodori-TTS-v4.1-Small-MF-GGUF"
@@ -123,6 +139,16 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             url: "https://huggingface.co/\(v5Repository)/resolve/\(v5Revision)/\(v5File)",
             sha256: "aa211fe4f6da4f21fedf19099e4b468c06401aedf633d9c382dc88933c45e0f3", bytes: 1114537056,
             language: "ja", minimumIOS: 16, gpuFamily: 7, license: v5License))
+        let mfRepository = "sakasegawa/Irodori-TTS-v5-Small-MF-GGUF"
+        let mfRevision = "6b7f6db8ff613a2c176af66abca74abef3164246"
+        let mfFile = "Irodori-TTS-1.3B-MF-v5-Q8_0.gguf"
+        let mfLicense = License(kind: v5License.kind, title: v5License.title, text: v5License.text,
+            url: "https://huggingface.co/\(mfRepository)/blob/\(mfRevision)/README.md")
+        models.append(.init(id: "irodori-small-mf-v5-q8_0", name: "Irodori-TTS v5 Small-MF Q8_0", family: "irodori-small-mf-v5",
+            format: "gguf3-irodori-layout5", repository: mfRepository, revision: mfRevision, filename: mfFile,
+            url: "https://huggingface.co/\(mfRepository)/resolve/\(mfRevision)/\(mfFile)",
+            sha256: "4f490910588f6ca63165a397c822f7435d438830bbcbb68b36682c96b163d507", bytes: 1647491296,
+            language: "ja", minimumIOS: 16, gpuFamily: 7, license: mfLicense))
         return .init(version:catalogVersion,requirements:.init(runtime:supportedRuntime,speechCommit:speechCommit),models:models)
     }
 }

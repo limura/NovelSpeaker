@@ -103,7 +103,7 @@ enum VoicevoxCacheBlockSource {
         let text=block.GenerateSpeechTextFrom(displayLocation:displayOffset)
         guard !hasNoSpeakableCharacter(text) else{return nil}
         return (target.blockIndex,text,target.styleId,
-            VoicevoxDiskCacheStore.key(text:text,styleId:target.styleId,voiceIdentifier:target.voiceIdentifier),
+            VoicevoxDiskCacheStore.foregroundKey(text:text,styleId:target.styleId,voiceIdentifier:target.voiceIdentifier),
             target.voiceIdentifier)
     }
 
@@ -136,7 +136,7 @@ enum VoicevoxCacheBlockSource {
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             if hasNoSpeakableCharacter(text) { continue }
             let styleId = block.type == "IRODORI" ? IrodoriConfiguration.styleID : VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
-            result.append((index, text, styleId, VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier), block.voiceIdentifier))
+            result.append((index, text, styleId, VoicevoxDiskCacheStore.foregroundKey(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier), block.voiceIdentifier))
         }
         return result
     }

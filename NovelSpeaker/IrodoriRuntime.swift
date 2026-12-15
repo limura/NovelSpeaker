@@ -144,11 +144,11 @@ struct IrodoriConfiguration {
         #if os(watchOS) || targetEnvironment(macCatalyst)
         return false
         #else
-        if #available(iOS 16, *) { return gpuSupported }; return false
+        return IrodoriRuntime.devicePlaybackMode != .unsupported
         #endif
     }
     #if !os(watchOS) && !targetEnvironment(macCatalyst)
-    private static let gpuSupported: Bool = {
+    fileprivate static let gpuSupported: Bool = {
         let device = MTLCreateSystemDefaultDevice() // Existing capability check, not a diagnostic device allocation.
         IrodoriAllocationTrace.observe(device: device)
         return device?.supportsFamily(.apple7) ?? false
@@ -371,6 +371,115 @@ private final class IrodoriCancellation: @unchecked Sendable {
     func check() throws { if isCancelled { throw CancellationError() } }
 }
 
+struct IrodoriCPUPlaybackFailure: LocalizedError {
+    let reason: String
+    var errorDescription: String? { reason }
+}
+
+/// One rolling process CPU ledger for the serial Irodori backend. Keep GPU
+/// boundary samples when locking; the OS does not reset its history there.
+private final class IrodoriPlaybackCPUBudget: @unchecked Sendable {
+    private let lock = NSLock()
+    private var samples: [(wall: Double, cpu: Double)] = []
+
+    /// Foreground work isn't throttled, but its recent CPU time still counts at lock.
+    func observeForeground() {
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock()
+        let needsSample = samples.last.map { now - $0.wall >= 0.4 } ?? true
+        lock.unlock()
+        if needsSample { used() }
+    }
+
+    @discardableResult
+    func used() -> Double? {
+        guard let processCPU = ProcessCPUClock.totalCPUSeconds() else { return nil }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.lock(); defer { lock.unlock() }
+        if let first = samples.first, processCPU < first.cpu { samples.removeAll() }
+        if samples.last.map({ now - $0.wall >= 0.4 }) ?? true { samples.append((now, processCPU)) }
+        while samples.count > 2, samples[1].wall <= now - 60 { samples.removeFirst() }
+        return processCPU - (samples.first?.cpu ?? processCPU)
+    }
+}
+
+enum IrodoriPlaybackCPUAdmission {
+    static let windowCapacity = 44.0
+    static let checkpointHeadroom = 1.0
+    static func permits(used: Double, reserving: Double) -> Bool {
+        used + reserving <= windowCapacity
+    }
+}
+
+private final class IrodoriCPUWork {
+    let cancellation: IrodoriCancellation
+    let budget: IrodoriPlaybackCPUBudget
+    let deadline = ProcessInfo.processInfo.systemUptime + 180
+    var timedOut = false
+    private(set) var phase = "start"
+    private(set) var timings: [String: Double] = [:]
+    private(set) var waitCount = 0
+    private(set) var firstBlockedCPUSeconds: Double?
+    private(set) var firstBlockedReserveSeconds: Double?
+    private(set) var stopReason: String?
+    private let keepWorking: @Sendable () -> Bool
+    private let useBudget: Bool
+    init(_ cancellation: IrodoriCancellation, _ budget: IrodoriPlaybackCPUBudget, useBudget: Bool, keepWorking: @escaping @Sendable () -> Bool) {
+        self.cancellation = cancellation
+        self.budget = budget
+        self.keepWorking = keepWorking
+        self.useBudget = useBudget
+    }
+    // This object and the native checkpoint run on the same serial worker.
+    func measure<T>(_ stage: String, _ operation: () -> T) -> T {
+        phase = stage
+        let start = ProcessInfo.processInfo.systemUptime
+        let initialWait = timings["checkpoint_wait_seconds", default: 0]
+        defer {
+            let waiting = timings["checkpoint_wait_seconds", default: 0] - initialWait
+            timings[stage + "_seconds", default: 0] += max(0, ProcessInfo.processInfo.systemUptime - start - waiting)
+        }
+        return operation()
+    }
+    func wait(reserving: Double, before stage: String? = nil) -> Bool {
+        if let stage { phase = stage }
+        var blockedAt: Double?
+        defer {
+            if let blockedAt {
+                let key = stage == nil ? "checkpoint_wait_seconds" : "admission_wait_seconds"
+                timings[key, default: 0] += ProcessInfo.processInfo.systemUptime - blockedAt
+                timings[phase + "_budget_wait_seconds", default: 0] += ProcessInfo.processInfo.systemUptime - blockedAt
+            }
+        }
+        while !cancellation.isCancelled {
+            guard keepWorking() else { cancellation.cancel(); return false }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= deadline { stopReason = "deadline" }
+            else if ProcessInfo.processInfo.thermalState == .critical { stopReason = "thermal_critical" }
+            if stopReason == nil && !useBudget {
+                budget.observeForeground()
+                return true
+            }
+            guard stopReason == nil, let used = budget.used() else {
+                if stopReason == nil { stopReason = "cpu_clock_unavailable" }
+                timedOut = true
+                return false
+            }
+            if IrodoriPlaybackCPUAdmission.permits(used: used, reserving: reserving) { return true }
+            if blockedAt == nil {
+                blockedAt = now
+                waitCount += 1
+                if firstBlockedCPUSeconds == nil {
+                    firstBlockedCPUSeconds = used
+                    firstBlockedReserveSeconds = reserving
+                }
+            }
+            Thread.sleep(forTimeInterval: 0.20)
+        }
+        return false
+    }
+}
+
 private final class IrodoriPCMSink {
     var pcm: [Float] = []
     func receive(_ data: UnsafePointer<Float>, count: Int) { pcm.append(contentsOf: UnsafeBufferPointer(start: data, count: count)) }
@@ -385,6 +494,47 @@ final class IrodoriRuntime: @unchecked Sendable {
     private var request: OpaquePointer?
     private var model: OpaquePointer?
     private var loadedModel = ""
+    private var cpuModel: OpaquePointer?
+    private var loadedCPUModel = ""
+    private var cpuCancellation: IrodoriCancellation?
+    private let backgroundBudget = IrodoriPlaybackCPUBudget()
+    // Collect a physical device identifier; never infer capabilities from simulator host speed.
+    private static let cpuPlaybackDevice: String = {
+        #if targetEnvironment(simulator)
+        return ""
+        #else
+        guard #available(iOS 18, *) else { return "" }
+        var info = utsname()
+        guard uname(&info) == 0 else { return "" }
+        return withUnsafeBytes(of: &info.machine) { bytes in
+            String(decoding: bytes.prefix(while: { $0 != 0 }), as: UTF8.self)
+        }
+        #endif
+    }()
+    enum ProductPlaybackMode { case unsupported, cpuOnly, gpuWithBackgroundCPU }
+
+    static func productPlaybackMode(device: String, iosMajor: Int, gpuFamily7: Bool) -> ProductPlaybackMode {
+        // The accelerated CPU path needs iOS 18; simulator uname is never a device ID.
+        guard iosMajor >= 18, !device.isEmpty else { return .unsupported }
+        if gpuFamily7 { return .gpuWithBackgroundCPU }
+        switch device {
+        case "iPhone12,1", "iPhone12,3", "iPhone12,5", "iPhone12,8", "iPad12,1", "iPad12,2":
+            return .cpuOnly
+        default:
+            return .unsupported
+        }
+    }
+
+    static let devicePlaybackMode = productPlaybackMode(device: cpuPlaybackDevice,
+        iosMajor: ProcessInfo.processInfo.operatingSystemVersion.majorVersion, gpuFamily7: IrodoriConfiguration.gpuSupported)
+    static var supportsCPUPlaybackOnDevice: Bool { devicePlaybackMode == .gpuWithBackgroundCPU }
+    static var isCPUOnlyPlaybackDevice: Bool { devicePlaybackMode == .cpuOnly }
+    static let mfCPUModelSHA256 = "4f490910588f6ca63165a397c822f7435d438830bbcbb68b36682c96b163d507"
+    static let captionCPUModelSHA256 = "aa211fe4f6da4f21fedf19099e4b468c06401aedf633d9c382dc88933c45e0f3"
+    static func routesPlaybackToCPU(foreground: Bool, supportsBackgroundCPU: Bool, isSE2Probe: Bool) -> Bool {
+        isSE2Probe || (!foreground && supportsBackgroundCPU)
+    }
+    var usesCPUForPlayback: Bool { playbackRoute.usesCPU }
     private var voiceNames: [String: String] = [:]
     #if DEBUG && targetEnvironment(simulator)
     private var lastSuccessfulVoice: [String: String] = [:]
@@ -415,21 +565,42 @@ final class IrodoriRuntime: @unchecked Sendable {
             if StorefrontFeaturePolicy.isRestricted { self?.cancel() }
         })
     }
+    private var playbackLifecycleRevision: UInt64 = 0
+    var playbackRoute: (usesCPU: Bool, revision: UInt64, foreground: Bool) {
+        lock.lock(); defer { lock.unlock() }
+        return (Self.routesPlaybackToCPU(foreground: foreground, supportsBackgroundCPU: Self.supportsCPUPlaybackOnDevice,
+                                         isSE2Probe: Self.isCPUOnlyPlaybackDevice), playbackLifecycleRevision, foreground)
+    }
     private func setForeground(_ value: Bool) {
-        lock.lock(); foreground = value
+        backgroundBudget.used()
+        lock.lock()
+        let changed = foreground != value
+        if changed { playbackLifecycleRevision &+= 1 }
+        foreground = value
         if !value, let request { speech_request_cancel(request) }
+        // Demand is retried for the new lifecycle. Cancel the old CPU attempt
+        // even on SE 2, where the engine/key stays the same but its budget changes.
+        if changed { cpuCancellation?.cancel() }
         lock.unlock()
         #if DEBUG
         print("[IrodoriFlow] lifecycle t=\(Date().timeIntervalSince1970) foreground=\(value) native_active=\(hasActiveRequest)")
         #endif
-        if !value, StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
-            VoicevoxCore.shared.scheduleCancelPendingPrefetch()
-            VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: NSLocalizedString("IrodoriL10n_Irodori_background_transition", value: "Irodori background transition", comment: "Irodori and AI interface"))
+        if changed, StorySpeaker.shared.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" }) {
+            if !value {
+                VoicevoxCore.shared.scheduleCancelPendingPrefetch()
+                VoicevoxCacheGenerator.shared.stopIfFollowingPlayback(reason: NSLocalizedString("IrodoriL10n_Irodori_background_transition", value: "Irodori background transition", comment: "Irodori and AI interface"))
+            } else {
+                VoicevoxCacheGenerator.shared.stopLockedIrodoriFill()
+            }
         }
     }
-    func cancel() { lock.lock(); if let request { speech_request_cancel(request) }; lock.unlock() }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        if let request { speech_request_cancel(request) }
+        cpuCancellation?.cancel()
+    }
     var canGenerate: Bool { lock.lock(); defer { lock.unlock() }; return foreground }
-    var hasActiveRequest: Bool { lock.lock(); defer { lock.unlock() }; return request != nil }
+    var hasActiveRequest: Bool { lock.lock(); defer { lock.unlock() }; return request != nil || cpuCancellation != nil }
 
     /// Called only while VoicevoxCore holds the shared native-model lease.
     /// Called only after successful synthesis, with the exact resolved model and request values.
@@ -457,9 +628,206 @@ final class IrodoriRuntime: @unchecked Sendable {
     func synthesizeWithOwnedModel(text: String, voiceIdentifier: String? = nil, generation: IrodoriVoiceGenerationParameters? = nil, referenceOverride: URL? = nil) async throws -> Data {
         try await synthesizeResultWithOwnedModel(text: text, voiceIdentifier: voiceIdentifier, generation: generation, referenceOverride: referenceOverride).audio
     }
+    /// Audition in the foreground using the same engine as foreground playback.
+    /// Both registered rows and unsaved voice candidates must bypass Metal on SE 2.
+    func auditionWithOwnedModel(text: String, voiceIdentifier: String?, referenceOverride: URL?) async throws -> Data {
+        if Self.routesPlaybackToCPU(foreground: true, supportsBackgroundCPU: Self.supportsCPUPlaybackOnDevice,
+                                   isSE2Probe: Self.isCPUOnlyPlaybackDevice) {
+            return try await synthesizeCPUWithOwnedModel(text: text, voiceIdentifier: voiceIdentifier,
+                                                        referenceOverride: referenceOverride, requiresForeground: true)
+        }
+        return try await synthesizeWithOwnedModel(text: text, voiceIdentifier: voiceIdentifier,
+                                                  referenceOverride: referenceOverride)
+    }
+
     func generateVoiceSourceWithOwnedModel(_ generation: IrodoriVoiceGenerationParameters) async throws -> GeneratedAudio {
         try await synthesizeResultWithOwnedModel(text: generation.text, generation: generation)
     }
+    func synthesizeCPUWithOwnedModel(text: String, voiceIdentifier: String?, referenceOverride: URL? = nil,
+                                    requiresForeground: Bool = false, keepWorking: @escaping @Sendable () -> Bool = { true }) async throws -> Data {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
+        try Task.checkCancellation()
+        let route = playbackRoute
+        guard route.usesCPU, !requiresForeground || route.foreground else { throw CancellationError() }
+        let requestAt = ProcessInfo.processInfo.systemUptime
+        let isSE2 = Self.isCPUOnlyPlaybackDevice
+        var configuration = IrodoriConfiguration.current
+        if referenceOverride != nil { configuration.reference = "" }
+        let lease = try IrodoriVoiceAssetStore.shared.beginUse(voiceIdentifier)
+        defer { withExtendedLifetime(lease) {} }
+        let input: IrodoriVoiceAssetStore.Input
+        do {
+            input = try IrodoriVoiceAssetStore.shared.resolve(voiceIdentifier: voiceIdentifier, configuration: configuration,
+                                                                   includeBundledDefault: referenceOverride == nil)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            throw IrodoriCPUPlaybackFailure(reason: error.localizedDescription)
+        }
+        // This rollout admits only the exact in-app v5 artifacts. Unsupported
+        // imports and broken models stop instead of substituting a voice.
+        let supportedHashes = isSE2 ? [Self.mfCPUModelSHA256]
+            : [Self.captionCPUModelSHA256, Self.mfCPUModelSHA256]
+        guard supportedHashes.contains(input.modelSHA256) else {
+            let message = isSE2
+                ? NSLocalizedString("IrodoriSE2PlaybackRequiresMF", value: "Select the Irodori-TTS v5 Small-MF Q8_0 model to preview voices or read aloud on this device.", comment: "Irodori CPU playback")
+                : NSLocalizedString("IrodoriCPUUnsupportedModel", value: "This Irodori-TTS model cannot be used for background synthesis on this device.", comment: "Irodori CPU playback")
+            throw IrodoriCPUPlaybackFailure(reason: message)
+        }
+        let referenceURL = referenceOverride ?? input.voice
+        let referenceHash: String
+        if let referenceOverride {
+            let binding = try IrodoriVoiceCompatibility(metadata: IrodoriGGUF.read(referenceOverride, voice: true))
+            guard binding.accepts(model: try IrodoriGGUF.read(input.model), runtime: IrodoriVoiceAssetStore.runtimeVersion) else {
+                throw IrodoriAssetFailure(code: "incompatible")
+            }
+            referenceHash = try IrodoriVoiceAssetStore.streamHash(referenceOverride, maximum: IrodoriVoiceAssetStore.maximumVoiceBytes)
+        } else { referenceHash = input.voiceSHA256 }
+        let chunks = IrodoriTextChunker.nativeInputs(text: text, literalV5Brackets: true)
+        if chunks.isEmpty { return try Self.wav(Array(repeating: Float(0), count: 4800), rate: 48000) }
+        let token = IrodoriCancellation()
+        let enqueuedAt = ProcessInfo.processInfo.systemUptime
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    let startedAt = ProcessInfo.processInfo.systemUptime
+                    let startedCPU = ProcessCPUClock.totalCPUSeconds()
+                    self.lock.lock()
+                    self.cpuCancellation = token
+                    if self.playbackLifecycleRevision != route.revision { token.cancel() }
+                    self.lock.unlock()
+                    defer {
+                        self.lock.lock()
+                        self.cpuCancellation = nil
+                        self.lock.unlock()
+                    }
+                    let work = IrodoriCPUWork(token, self.backgroundBudget, useBudget: !route.foreground, keepWorking: keepWorking)
+                    let modelKind = input.modelSHA256 == Self.mfCPUModelSHA256 ? "v5_small_mf_q8_0" : "v5_small_q4_k"
+                    var metrics: [String: Any] = [
+                        "event": route.foreground ? "cpu_foreground_attempt" : "cpu_background_attempt",
+                        "model_kind": modelKind, "steps": input.playbackSteps,
+                        "chunks": chunks.count, "predicted_frames": 0,
+                        "reference_kind": referenceOverride == nil ? "playback_voice" : "draft",
+                        "input_seconds": enqueuedAt - requestAt, "queue_seconds": startedAt - enqueuedAt,
+                        "low_power_mode": ProcessInfo.processInfo.isLowPowerModeEnabled,
+                        "model_reloaded": false
+                    ]
+                    defer {
+                        metrics["wall_seconds"] = ProcessInfo.processInfo.systemUptime - startedAt
+                        metrics["budget_wait_count"] = work.waitCount
+                        metrics["admission_wait_seconds"] = 0.0
+                        metrics["checkpoint_wait_seconds"] = 0.0
+                        for (key, value) in work.timings { metrics[key] = value }
+                        if let used = work.firstBlockedCPUSeconds { metrics["first_blocked_cpu_60s"] = used }
+                        if let reserve = work.firstBlockedReserveSeconds { metrics["first_blocked_reserve_seconds"] = reserve }
+                        if let reason = work.stopReason { metrics["budget_stop_reason"] = reason }
+                        if let startedCPU, let finishedCPU = ProcessCPUClock.totalCPUSeconds() {
+                            metrics["process_cpu_seconds"] = max(0, finishedCPU - startedCPU)
+                        }
+                        self.record(metrics)
+                    }
+                    let context = Unmanaged.passUnretained(work).toOpaque()
+                    let checkpoint: NSIrodoriCPUCheckpoint = { raw in
+                        guard let raw else { return 1 }
+                        return Unmanaged<IrodoriCPUWork>.fromOpaque(raw).takeUnretainedValue().wait(reserving: IrodoriPlaybackCPUAdmission.checkpointHeadroom) ? 0 : 1
+                    }
+                    func check(_ status: NSIrodoriCPUStatus, _ stage: String) throws {
+                        try token.check()
+                        if status == NSIrodoriCPUOK { return }
+                        if work.timedOut {
+                            throw IrodoriCPUPlaybackFailure(reason: NSLocalizedString("IrodoriCPUUnavailableBudget", value: "Background synthesis could not continue within the CPU budget.", comment: "Irodori CPU playback"))
+                        }
+                        let format = route.foreground
+                            ? NSLocalizedString("IrodoriCPUForegroundFailure", value: "Irodori-TTS CPU synthesis failed (%@, code %d).", comment: "Irodori CPU playback")
+                            : NSLocalizedString("IrodoriCPUFailure", value: "Irodori-TTS background synthesis failed (%@, code %d).", comment: "Irodori CPU playback")
+                        let reason = String(format: format, stage, Int(status.rawValue))
+                        throw IrodoriCPUPlaybackFailure(reason: reason)
+                    }
+                    do {
+                        try token.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
+                        if self.loadedCPUModel != input.modelSHA256 {
+                            metrics["model_reloaded"] = true
+                            work.measure("unload") { self.freeModel() }
+                            guard work.wait(reserving: 5, before: "load") else { try check(NSIrodoriCPUFailed, "load"); throw CancellationError() }
+                            var model: OpaquePointer?
+                            var diagnostic: UnsafePointer<CChar>?
+                            let status = work.measure("load") {
+                                input.model.path.withCString { nsirodori_cpu_open_with_diagnostic($0, &model, &diagnostic) }
+                            }
+                            if let diagnostic { metrics["load_failure_category"] = String(cString: diagnostic) }
+                            do { try check(status, "load") } catch {
+                                nsirodori_cpu_close(model)
+                                throw error
+                            }
+                            self.cpuModel = model
+                            self.loadedCPUModel = input.modelSHA256
+                        }
+                        var pcm = [Float]()
+                        for chunk in chunks {
+                            try token.check()
+                            guard work.wait(reserving: 2, before: "prepare") else { try check(NSIrodoriCPUFailed, "prepare"); throw CancellationError() }
+                            var plan: OpaquePointer?
+                            var frames: Int32 = 0
+                            defer { nsirodori_cpu_discard(plan) }
+                            let voice = referenceURL?.path ?? ""
+                            let status = work.measure("prepare") {
+                                voice.withCString { ref in
+                                    chunk.text.withCString { message in
+                                        input.instructions.withCString { style in
+                                            referenceHash.withCString { voiceHash in
+                                                nsirodori_cpu_prepare(self.cpuModel, ref, voiceHash, message, style, 1, Int32(input.playbackSteps), checkpoint, context, &plan, &frames)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            try check(status, "prepare")
+                            metrics["predicted_frames"] = (metrics["predicted_frames"] as? Int ?? 0) + Int(frames)
+                            // Reserve only the headroom for the next native checkpoint, not the
+                            // full utterance. The same rolling ledger throttles checkpoints.
+                            guard work.wait(reserving: IrodoriPlaybackCPUAdmission.checkpointHeadroom, before: "render") else { try check(NSIrodoriCPUFailed, "render"); throw CancellationError() }
+                            var samples: UnsafeMutablePointer<Float>?
+                            var count = 0
+                            defer { nsirodori_cpu_free_pcm(samples) }
+                            try check(work.measure("render") {
+                                ActivityIndicatorManager.withSynthesis {
+                                    nsirodori_cpu_render(self.cpuModel, plan, checkpoint, context, &samples, &count)
+                                }
+                            }, "render")
+                            guard let samples, count > 0 else { try check(NSIrodoriCPUFailed, "audio"); throw CancellationError() }
+                            IrodoriSentencePause.append(Array(UnsafeBufferPointer(start: samples, count: count)), text: chunk.text, sampleRate: 48000, to: &pcm)
+                        }
+                        try token.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
+                        let current = IrodoriConfiguration.current
+                        guard self.playbackRoute.revision == route.revision, current.revision == configuration.revision else { throw CancellationError() }
+                        if let referenceOverride {
+                            // A draft does not use the configured or bundled default voice.
+                            // Revalidate the exact model and draft used for this audition.
+                            let currentInput = try IrodoriVoiceAssetStore.shared.resolve(voiceIdentifier: voiceIdentifier,
+                                configuration: configuration, cachedOnly: true, includeBundledDefault: false)
+                            guard currentInput.signature == input.signature,
+                                  try IrodoriVoiceAssetStore.streamHash(referenceOverride,
+                                    maximum: IrodoriVoiceAssetStore.maximumVoiceBytes) == referenceHash else { throw CancellationError() }
+                        } else {
+                            guard IrodoriVoiceIdentity.signature(voiceIdentifier: voiceIdentifier) == input.signature else { throw CancellationError() }
+                        }
+                        let wav = try Self.wav(pcm, rate: 48000)
+                        metrics["event"] = route.foreground ? "cpu_foreground_synthesis" : "cpu_background_synthesis"
+                        metrics["outcome"] = "ok"
+                        metrics["audio_seconds"] = Double(pcm.count) / 48000
+                        continuation.resume(returning: wav)
+                    } catch {
+                        metrics["outcome"] = error is CancellationError ? "cancelled" : "failed"
+                        metrics["last_phase"] = work.phase
+                        continuation.resume(throwing: error)
+                    }
+                }
+            }
+        }, onCancel: { token.cancel() })
+    }
+
     private func synthesizeResultWithOwnedModel(text: String, voiceIdentifier: String? = nil, generation: IrodoriVoiceGenerationParameters? = nil, referenceOverride: URL? = nil) async throws -> GeneratedAudio {
         try StorefrontFeaturePolicy.requireOptionalFeatures()
         try Task.checkCancellation()
@@ -507,10 +875,17 @@ final class IrodoriRuntime: @unchecked Sendable {
                     #endif
                     try cancellation.check()
                     try StorefrontFeaturePolicy.requireOptionalFeatures()
-                    guard IrodoriConfiguration.supported || self.testingCPU else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later", value: "Irodori-TTS requires Apple GPU Family 7 or later (A14 or M1 and later).", comment: "Irodori and AI interface")) }
+                    guard (IrodoriConfiguration.supported && !Self.isCPUOnlyPlaybackDevice) || self.testingCPU else {
+                        let message = Self.isCPUOnlyPlaybackDevice
+                            ? NSLocalizedString("IrodoriSE2GPUUnavailable", value: "This operation is not available in the CPU mode on this device.", comment: "Irodori CPU playback")
+                            : NSLocalizedString("IrodoriL10n_Irodori_TTS_requires_Apple_GPU_Family_7_or_later_A14_or_M1_and_later", value: "Irodori-TTS requires iOS 18 or later and an A13 device or an Apple GPU Family 7 or later device.", comment: "Irodori and AI interface")
+                        throw IrodoriFailure(message: message)
+                    }
                     guard self.canGenerate else { throw IrodoriBackgroundAudioExhausted() }
                     guard !capturedConfig.model.isEmpty else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_Import_an_Irodori_TTS_model_in_settings", value: "Import an Irodori-TTS model in settings.", comment: "Irodori and AI interface")) }
                     let start = ProcessInfo.processInfo.systemUptime
+                    self.backgroundBudget.used()
+                    defer { self.backgroundBudget.used() }
                     var loadSeconds = 0.0
                     self.beginMonitoring()
                     defer { self.monitor?.cancel(); self.monitor = nil }
@@ -643,6 +1018,119 @@ final class IrodoriRuntime: @unchecked Sendable {
         })
     }
 
+    private static let captionCPUCheckpoint: NSIrodoriCPUCheckpoint = { raw in
+        guard let raw else { return 1 }
+        return Unmanaged<IrodoriCancellation>.fromOpaque(raw).takeUnretainedValue().isCancelled ? 1 : 0
+    }
+
+    /// Runs only under the app's Irodori ownership lease, discarding resident playback
+    /// weights before loading Q4_K or the stand-alone encoder.
+    private func withSE2ForegroundVoiceCPU<T: Sendable>(
+        _ operation: @escaping @Sendable (IrodoriCancellation) throws -> T
+    ) async throws -> T {
+        try StorefrontFeaturePolicy.requireOptionalFeatures()
+        guard Self.isCPUOnlyPlaybackDevice else { throw IrodoriAssetFailure(code: "model") }
+        try Task.checkCancellation()
+        let cancellation = IrodoriCancellation()
+        let revision = IrodoriConfiguration.current.revision
+        return try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { continuation in
+                queue.async {
+                    self.lock.lock()
+                    self.cpuCancellation = cancellation
+                    if !self.foreground { cancellation.cancel() }
+                    self.lock.unlock()
+                    defer {
+                        self.lock.lock()
+                        self.cpuCancellation = nil
+                        self.lock.unlock()
+                    }
+                    do {
+                        try cancellation.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
+                        self.freeModel()
+                        let result = try operation(cancellation)
+                        try cancellation.check()
+                        try StorefrontFeaturePolicy.requireOptionalFeatures()
+                        guard self.canGenerate, IrodoriConfiguration.current.revision == revision else { throw CancellationError() }
+                        continuation.resume(returning: result)
+                    } catch { continuation.resume(throwing: error) }
+                }
+            }
+        }, onCancel: { cancellation.cancel() })
+    }
+
+    static func validateSE2CaptionParameters(_ generation: IrodoriVoiceGenerationParameters) throws {
+        try generation.validate()
+        guard !generation.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              (8...40).contains(generation.steps), generation.speed == nil, generation.captionWeight == nil else {
+            throw IrodoriFailure(message: NSLocalizedString("IrodoriVoice_CheckFields", comment: ""))
+        }
+    }
+
+    private static func checkVoiceCPU(_ status: NSIrodoriCPUStatus, cancellation: IrodoriCancellation) throws {
+        try cancellation.check()
+        if status == NSIrodoriCPUCancelled { throw CancellationError() }
+        guard status == NSIrodoriCPUOK else {
+            throw IrodoriFailure(message: String(format: NSLocalizedString("IrodoriSE2CPUVoiceError", comment: ""),
+                                                 Int(status.rawValue)))
+        }
+    }
+
+    func generateSE2CaptionVoiceCPU(_ generation: IrodoriVoiceGenerationParameters, modelURL: URL) async throws -> Data {
+        try Self.validateSE2CaptionParameters(generation)
+        return try await withSE2ForegroundVoiceCPU { cancellation in
+            let started = ProcessInfo.processInfo.systemUptime
+            let context = Unmanaged.passUnretained(cancellation).toOpaque()
+            var engine: OpaquePointer?
+            defer { nsirodori_cpu_close(engine) }
+            let load = modelURL.path.withCString { nsirodori_cpu_open($0, &engine) }
+            try Self.checkVoiceCPU(load, cancellation: cancellation)
+            var plan: OpaquePointer?
+            defer { nsirodori_cpu_discard(plan) }
+            let prepared = generation.caption.withCString { caption in
+                generation.text.withCString { text in
+                    nsirodori_cpu_prepare_caption(engine, caption, text, UInt64(generation.seed),
+                        Int32(generation.steps), Self.captionCPUCheckpoint, context, &plan)
+                }
+            }
+            try Self.checkVoiceCPU(prepared, cancellation: cancellation)
+            var samples: UnsafeMutablePointer<Float>?
+            var count = 0
+            defer { nsirodori_cpu_free_pcm(samples) }
+            let rendered = ActivityIndicatorManager.withSynthesis {
+                nsirodori_cpu_render(engine, plan, Self.captionCPUCheckpoint, context, &samples, &count)
+            }
+            try Self.checkVoiceCPU(rendered, cancellation: cancellation)
+            guard let samples, count > 0, count <= 30 * 48_000 else { throw IrodoriAssetFailure(code: "format") }
+            let wav = try Self.referenceWav(Array(UnsafeBufferPointer(start: samples, count: count)), rate: 48_000)
+            self.record(["event": "se2_caption_cpu_synthesis", "wall_seconds": ProcessInfo.processInfo.systemUptime - started,
+                         "audio_seconds": Double(count) / 48_000, "steps": generation.steps])
+            return wav
+        }
+    }
+
+    func encodeSE2VoiceCPU(modelURL: URL, reference: URL, destination: URL) async throws {
+        try await withSE2ForegroundVoiceCPU { cancellation in
+            let started = ProcessInfo.processInfo.systemUptime
+            guard !FileManager.default.fileExists(atPath: destination.path) else { throw IrodoriAssetFailure(code: "immutable") }
+            var completed = false
+            defer { if !completed { try? FileManager.default.removeItem(at: destination) } }
+            let context = Unmanaged.passUnretained(cancellation).toOpaque()
+            let result = modelURL.path.withCString { model in
+                reference.path.withCString { wav in
+                    destination.path.withCString { output in
+                        nsirodori_cpu_make_voice(model, wav, output, Self.captionCPUCheckpoint, context)
+                    }
+                }
+            }
+            try Self.checkVoiceCPU(result, cancellation: cancellation)
+            _ = try IrodoriVoiceCompatibility(metadata: IrodoriGGUF.read(destination, voice: true))
+            completed = true
+            self.record(["event": "se2_caption_cpu_encode", "wall_seconds": ProcessInfo.processInfo.systemUptime - started])
+        }
+    }
+
     /// Caller holds the same native-model lease as playback. The encoder call has no
     /// native cancellation API; cancellation discards its output when it returns.
     func makeVoiceWithOwnedModel(reference: URL, destination: URL) async throws {
@@ -729,6 +1217,8 @@ final class IrodoriRuntime: @unchecked Sendable {
     #endif
     #endif
     private func freeModel() {
+        if let cpuModel { nsirodori_cpu_close(cpuModel) }
+        cpuModel = nil; loadedCPUModel = ""
         if model != nil {
             // Drain temporary Objective-C/Metal objects before handing ownership on.
             autoreleasepool { speech_model_free(model) }
@@ -751,7 +1241,7 @@ final class IrodoriRuntime: @unchecked Sendable {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             queue.async {
                 do {
-                    guard self.loadedModel != sha256 else { throw IrodoriModelCatalog.Failure.busy }
+                    guard self.loadedModel != sha256, self.loadedCPUModel != sha256 else { throw IrodoriModelCatalog.Failure.busy }
                     let selected = IrodoriConfiguration.directory.appendingPathComponent(IrodoriConfiguration.current.model).resolvingSymlinksInPath()
                     guard selected != url.resolvingSymlinksInPath() else { throw IrodoriModelCatalog.Failure.busy }
                     try operation(); continuation.resume()

@@ -106,12 +106,13 @@ actor IrodoriModelInstaller {
     }
     static func validateNativeFile(_ url: URL) throws {
         let info=try IrodoriGGUF.read(url)
-        guard info.strings["general.architecture"] == "irodori-tts",[2, 4].contains(info.integers["speech.layout"] ?? 0) else {throw ModelFailure.format}
+        guard info.strings["general.architecture"] == "irodori-tts",[2, 4, 5].contains(info.integers["speech.layout"] ?? 0) else {throw ModelFailure.format}
         try IrodoriVoiceCapabilities.validateMainModel(url)
     }
     private func validate(_ entry: IrodoriModelCatalog.Entry) throws {
         let catalog=IrodoriModelCatalog(version:IrodoriModelCatalog.catalogVersion,requirements:IrodoriModelCatalog.embedded.requirements,models:[entry])
         try catalog.validate(context:context,approved:approved)
+        guard context.canUse(entry) else { throw ModelFailure.format }
     }
     private func prepareRoot() throws {
         try FileManager.default.createDirectory(at:root,withIntermediateDirectories:true)
@@ -165,6 +166,7 @@ actor IrodoriModelInstaller {
     }
     func adopt(_ entry: IrodoriModelCatalog.Entry) throws {
         guard !busy else { throw ModelFailure.busy }
+        guard context.canSelectForPlayback(entry) else { throw ModelFailure.format }
         let url = try verifyInstalled(entry)
         try Task.checkCancellation()
         var config = IrodoriConfiguration.current
@@ -206,7 +208,7 @@ actor IrodoriModelInstaller {
     func download(_ entry: IrodoriModelCatalog.Entry, selectIfUnconfigured: Bool = false, progress: @escaping @Sendable(UInt64)->Void = {_ in}) async throws -> URL {
         try StorefrontFeaturePolicy.requireOptionalFeatures()
         try validate(entry);guard hasConsent(entry) else {throw ModelFailure.consent};guard !busy else {throw ModelFailure.busy};busy=true;defer {busy=false}
-        let maySelectFirst = selectIfUnconfigured && IrodoriConfiguration.current.model.isEmpty
+        let maySelectFirst = selectIfUnconfigured && context.canSelectForPlayback(entry) && IrodoriConfiguration.current.model.isEmpty
         if installed(entry) != nil,let existing=try? verifyInstalled(entry) {
             try Task.checkCancellation()
             if maySelectFirst { _ = IrodoriConfiguration.selectFirstDownloadedModelIfUnselected(try relativePath(for: existing)) }
@@ -271,6 +273,8 @@ actor IrodoriModelInstaller {
 @MainActor final class IrodoriModelCatalogViewModel: ObservableObject {
     @Published var entries:[IrodoriModelCatalog.Entry]=[]
     @Published var downloaded:Set<String>=[]
+    var downloadedEntries: [IrodoriModelCatalog.Entry] { entries.filter { downloaded.contains($0.id) } }
+    var availableEntries: [IrodoriModelCatalog.Entry] { entries.filter { $0.isListedForNewDownload && !downloaded.contains($0.id) } }
     @Published var busy=false
     @Published var selectedID: String?
     @Published var downloadingID: String?
@@ -290,7 +294,13 @@ actor IrodoriModelInstaller {
     }
     private var work:Task<Void,Never>?
     private var operationID=UUID()
-    func load() {Task {let value=await store.catalog();do {try value.validate(context:context,approved:approved);entries=value.models;await updateInstalled()} catch {status="";failure=error.localizedDescription;entries=[]}}}
+    func load() {Task {let value=await store.catalog();do {try value.validate(context:context,approved:approved);entries=entriesPreservingLegacyModels(value.models);await updateInstalled()} catch {status="";failure=error.localizedDescription;entries=[]}}}
+    private func entriesPreservingLegacyModels(_ remote: [IrodoriModelCatalog.Entry]) -> [IrodoriModelCatalog.Entry] {
+        let listed = Set(remote.map(\.id))
+        // Retain the receipt/selection identities even if a remote catalog now lists only v5.
+        let all = remote + approved.filter { !$0.isListedForNewDownload && !listed.contains($0.id) }
+        return all.filter { context.canUse($0) }
+    }
     private func updateInstalled() async {
         #if DEBUG
         let started = ProcessInfo.processInfo.systemUptime
@@ -316,12 +326,12 @@ actor IrodoriModelInstaller {
             guard !Task.isCancelled else {return}
             let accepted=await store.accept(config.irodoriModelCatalogData)
             let value=await store.catalog()
-            do {try value.validate(context:context,approved:approved);entries=value.models;await updateInstalled()} catch {entries=[];status="";failure=error.localizedDescription;return}
+            do {try value.validate(context:context,approved:approved);entries=entriesPreservingLegacyModels(value.models);await updateInstalled()} catch {entries=[];status="";failure=error.localizedDescription;return}
             status=accepted ? NSLocalizedString("IrodoriUI_CatalogUpdated", comment: "") : NSLocalizedString("IrodoriUI_UsingKnownCatalog", comment: "")
         }
     }
     func download(_ entry:IrodoriModelCatalog.Entry,agree:Bool) {
-        guard !busy else {return};busy=true;canPause=true;downloadingID=entry.id;received=0;expected=entry.bytes;status=NSLocalizedString("IrodoriUI_Downloading", comment: "")
+        guard !busy, entry.isListedForNewDownload else {return};busy=true;canPause=true;downloadingID=entry.id;received=0;expected=entry.bytes;status=NSLocalizedString("IrodoriUI_Downloading", comment: "")
         let operation=UUID();operationID=operation
         work=Task {
             defer {busy=false;work=nil;downloadingID=nil}
@@ -332,8 +342,9 @@ actor IrodoriModelInstaller {
             } catch {if Task.isCancelled || error is CancellationError {status=NSLocalizedString("IrodoriUI_DownloadPaused", comment: "")} else {status="";failure=error.localizedDescription}}
         }
     }
+    func isVoiceDesignOnly(_ entry: IrodoriModelCatalog.Entry) -> Bool { context.isVoiceDesignOnly(entry) }
     func use(_ entry:IrodoriModelCatalog.Entry) {
-        guard !busy, selectedID != entry.id else {return};busy=true;canPause=false
+        guard !busy, selectedID != entry.id, context.canSelectForPlayback(entry) else {return};busy=true;canPause=false
         work=Task {
             defer {busy=false;work=nil}
             do {try await installer.adopt(entry);await updateInstalled();status=NSLocalizedString("IrodoriUI_Selected", comment: "")}
@@ -375,10 +386,13 @@ struct IrodoriModelCatalogView: View {
         let status = state(entry)
         return HStack(alignment: .center, spacing: 12) {
             Button {
-                if model.downloaded.contains(entry.id) { model.use(entry) } else { terms = entry }
+                if model.downloaded.contains(entry.id) {
+                    if model.isVoiceDesignOnly(entry) { details = entry } else { model.use(entry) }
+                } else { terms = entry }
             } label: {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(entry.name).font(.body).multilineTextAlignment(.leading)
+                    IrodoriModelPurposeNote(entry: entry, voiceDesignOnly: model.isVoiceDesignOnly(entry))
                     HStack(alignment: .top) {
                         Text(String(format: "%.1f MB", Double(entry.bytes) / 1000000))
                         Spacer(minLength: 8)
@@ -396,14 +410,20 @@ struct IrodoriModelCatalogView: View {
     }
     var body: some View {
         Form {
-            Section { Text("IrodoriUI_ModelListHelp"); Text("IrodoriUI_ModelVerificationHelp") }
+            Section {
+                Text("IrodoriUI_ModelListHelp")
+                Text("IrodoriUI_ModelVerificationHelp")
+                if model.entries.contains(where: { $0.isListedForNewDownload }) {
+                    Text("IrodoriV5SharedPronunciationNote").font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             Section("IrodoriUI_Downloaded") {
-                let entries = model.entries.filter { model.downloaded.contains($0.id) }
+                let entries = model.downloadedEntries
                 if entries.isEmpty { Text("IrodoriUI_NoDownloadedModels") }
                 ForEach(entries) { row($0) }
             }
             Section("IrodoriUI_AvailableModels") {
-                ForEach(model.entries.filter { !model.downloaded.contains($0.id) }) { row($0) }
+                ForEach(model.availableEntries) { row($0) }
             }
             Section {
                 Button("IrodoriUI_RefreshCatalog") { model.refresh() }.disabled(model.busy)
@@ -414,7 +434,9 @@ struct IrodoriModelCatalogView: View {
                 }
                 if !model.status.isEmpty { Text(model.status).accessibilityIdentifier("IrodoriModelStatus") }
             }
-            Section { IrodoriManualModelImportButton(onImported: { model.load() }).disabled(model.busy) }
+            if !IrodoriRuntime.isCPUOnlyPlaybackDevice {
+                Section { IrodoriManualModelImportButton(onImported: { model.load() }).disabled(model.busy) }
+            }
         }.navigationTitle("IrodoriUI_GetModels").onAppear { model.load() }
         .operationErrorAlert($model.failure)
         .onDisappear { if details == nil && terms == nil { model.pause() } }
@@ -450,6 +472,31 @@ private struct IrodoriModelTermsView: View {
 }
 
 @available(iOS 16, *)
+private struct IrodoriModelPurposeNote: View {
+    let entry: IrodoriModelCatalog.Entry
+    let voiceDesignOnly: Bool
+
+    var body: some View {
+        if voiceDesignOnly {
+            Text("IrodoriSE2VoiceDesignOnly")
+                .font(.footnote)
+                .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if entry.expectedLayout == 4 {
+            Text("IrodoriV5StandardModelPurpose")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if entry.expectedLayout == 5 {
+            Text("IrodoriV5MFModelPurpose")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+@available(iOS 16, *)
 private struct IrodoriModelDetailsView: View {
     let entry: IrodoriModelCatalog.Entry
     @ObservedObject var model: IrodoriModelCatalogViewModel
@@ -461,16 +508,28 @@ private struct IrodoriModelDetailsView: View {
             Form {
                 Section {
                     Text(entry.name).font(.headline)
+                    IrodoriModelPurposeNote(entry: entry, voiceDesignOnly: model.isVoiceDesignOnly(entry))
+                    if entry.isListedForNewDownload {
+                        Text("IrodoriV5SharedPronunciationNote").font(.footnote).foregroundStyle(.secondary)
+                    }
                     Text(String(format: "%.1f MB", Double(entry.bytes) / 1000000))
                     if model.selectedID == entry.id { Label("IrodoriUI_InUse", systemImage: "checkmark.circle.fill") }
                     else if model.downloaded.contains(entry.id) { Text("IrodoriUI_Downloaded") }
-                    Text(String(format: NSLocalizedString("IrodoriUI_ModelRequirements", comment: ""), entry.minimumIOS))
+                    if IrodoriRuntime.isCPUOnlyPlaybackDevice {
+                        Text(String(format: NSLocalizedString("IrodoriSE2ModelRequirements", comment: ""), max(18, entry.minimumIOS)))
+                    } else {
+                        Text(String(format: NSLocalizedString("IrodoriUI_ModelRequirements", comment: ""), entry.minimumIOS))
+                    }
                     Text(String(format: NSLocalizedString("IrodoriUI_ModelSource", comment: ""), URL(string: entry.url)?.host ?? ""))
                     Text(entry.license.title)
                     Link("IrodoriUI_PinnedLicense", destination: URL(string: entry.license.url)!)
                 }
-                Section {
-                    Button(LocalizedStringKey(model.downloaded.contains(entry.id) ? "IrodoriUI_RedownloadTerms" : "IrodoriUI_DownloadTerms")) { showingTerms = true }.disabled(model.busy)
+                if entry.isListedForNewDownload {
+                    Section {
+                        Button(LocalizedStringKey(model.downloaded.contains(entry.id) ? "IrodoriUI_RedownloadTerms" : "IrodoriUI_DownloadTerms")) { showingTerms = true }.disabled(model.busy)
+                    }
+                } else {
+                    Section { Text("IrodoriUI_LegacyModelNotOffered") }
                 }
                 if model.downloaded.contains(entry.id) {
                     Section {
@@ -488,7 +547,8 @@ private struct IrodoriModelDetailsView: View {
                 Button("IrodoriUI_Delete", role: .destructive) { model.remove(entry); dismiss() }
                 Button("IrodoriUI_Cancel", role: .cancel) {}
             } message: {
-                Text(String(format: NSLocalizedString("IrodoriUI_DeleteConfirmation", comment: ""), entry.name, String(format: "%.1f MB", Double(entry.bytes) / 1000000)))
+                let description = String(format: NSLocalizedString("IrodoriUI_DeleteConfirmation", comment: ""), entry.name, String(format: "%.1f MB", Double(entry.bytes) / 1000000))
+                Text(entry.isListedForNewDownload ? description : description + "\n\n" + NSLocalizedString("IrodoriUI_LegacyModelNotOffered", comment: ""))
             }
         }
     }

@@ -147,6 +147,32 @@ final class VoicevoxDiskCacheStore {
         sha256Hex(IrodoriNovelSpeechText.cachePayload(text: text, modelSignature: preparedIrodoriSignature))
     }
 
+    static func key(text: String, styleId: UInt32, voiceIdentifier: String?, irodoriCPU: Bool) -> String {
+        let base = key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
+        return irodoriCPU && styleId == IrodoriConfiguration.styleID ? cpuKey(fromGPUKey: base) : base
+    }
+
+    static var usesIrodoriCPUInForeground: Bool {
+        #if !os(watchOS) && !targetEnvironment(macCatalyst)
+        return IrodoriRuntime.isCPUOnlyPlaybackDevice
+        #else
+        return false
+        #endif
+    }
+
+    static func foregroundKey(text: String, styleId: UInt32, voiceIdentifier: String?) -> String {
+        key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: usesIrodoriCPUInForeground)
+    }
+
+    static func key(text: String, preparedIrodoriSignature: String, irodoriCPU: Bool) -> String {
+        let gpuKey = key(text: text, preparedIrodoriSignature: preparedIrodoriSignature)
+        return irodoriCPU ? cpuKey(fromGPUKey: gpuKey) : gpuKey
+    }
+
+    static func cpuKey(fromGPUKey key: String) -> String {
+        sha256Hex("irodori-cpu-0.1.7-trim-v1::" + key)
+    }
+
     private static func sha256Hex(_ string: String) -> String {
         let digest = SHA256.hash(data: Data(string.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()

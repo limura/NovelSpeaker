@@ -1,7 +1,179 @@
 import XCTest
+import UIKit
 @testable import NovelSpeaker
 
 final class IrodoriIntegrationTest: XCTestCase {
+    @MainActor func testSettingsTabBadgeClearsWithoutWaitingForAnnouncements() async {
+        let settings = SettingsViewController()
+        let navigation = UINavigationController(rootViewController: settings)
+        navigation.tabBarItem.badgeValue = "!"
+        var localUnread = false
+        var deliver: ((Bool) -> Void)?
+        settings.updateTabBadge(hasUnreadLog: { localUnread }, checkImportant: { deliver = $0 })
+        XCTAssertNil(navigation.tabBarItem.badgeValue)
+
+        // An independent announcement must keep the shared tab badge alive.
+        deliver?(true)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(navigation.tabBarItem.badgeValue, "!")
+
+        // A delayed "no announcements" reply cannot clear a newer local error.
+        localUnread = true
+        deliver?(false)
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        XCTAssertEqual(navigation.tabBarItem.badgeValue, "!")
+    }
+
+    #if !targetEnvironment(macCatalyst)
+    func testSE2UsesCPUInBothStatesAndDoesNotChangeOtherPlaybackRoutes() {
+        XCTAssertTrue(IrodoriRuntime.routesPlaybackToCPU(foreground: true, supportsBackgroundCPU: false, isSE2Probe: true))
+        XCTAssertTrue(IrodoriRuntime.routesPlaybackToCPU(foreground: false, supportsBackgroundCPU: false, isSE2Probe: true))
+        XCTAssertFalse(IrodoriRuntime.routesPlaybackToCPU(foreground: true, supportsBackgroundCPU: true, isSE2Probe: false))
+        XCTAssertTrue(IrodoriRuntime.routesPlaybackToCPU(foreground: false, supportsBackgroundCPU: true, isSE2Probe: false))
+        XCTAssertFalse(IrodoriRuntime.routesPlaybackToCPU(foreground: false, supportsBackgroundCPU: false, isSE2Probe: false))
+    }
+
+    func testProductDeviceRoutingIncludesA13AndAllEligibleGPUDevices() {
+        for device in ["iPhone12,1", "iPhone12,3", "iPhone12,5", "iPhone12,8", "iPad12,1", "iPad12,2"] {
+            XCTAssertEqual(IrodoriRuntime.productPlaybackMode(device: device, iosMajor: 18, gpuFamily7: false), .cpuOnly)
+        }
+        for device in ["iPhone13,2", "iPhone13,4", "iPhone18,2", "iPad13,1"] {
+            XCTAssertEqual(IrodoriRuntime.productPlaybackMode(device: device, iosMajor: 18, gpuFamily7: true), .gpuWithBackgroundCPU)
+        }
+        XCTAssertEqual(IrodoriRuntime.productPlaybackMode(device: "iPhone8,2", iosMajor: 18, gpuFamily7: false), .unsupported)
+        XCTAssertEqual(IrodoriRuntime.productPlaybackMode(device: "iPhone13,4", iosMajor: 17, gpuFamily7: true), .unsupported)
+        XCTAssertEqual(IrodoriRuntime.productPlaybackMode(device: "", iosMajor: 27, gpuFamily7: true), .unsupported)
+    }
+
+    func testSE2ProbeCatalogKeepsMFForPlaybackAndQ4KForVoiceDesign() throws {
+        let catalog = IrodoriModelCatalog.embedded
+        let context = IrodoriModelCatalog.Context(runtime: catalog.requirements.runtime,
+            commit: catalog.requirements.speechCommit, iosMajor: 18, gpuFamily: 0, isMFCPUProbe: true)
+        XCTAssertNoThrow(try catalog.validate(context: context))
+        XCTAssertEqual(catalog.models.filter { context.canSelectForPlayback($0) }.map(\.sha256), [IrodoriRuntime.mfCPUModelSHA256])
+        XCTAssertEqual(catalog.models.filter { context.isVoiceDesignOnly($0) && context.canUse($0) }.map(\.sha256),
+                       [IrodoriRuntime.captionCPUModelSHA256])
+    }
+
+    func testSE2CaptionProbeDoesNotAcceptUnsupportedGenerationOptions() throws {
+        var params = IrodoriVoiceGenerationParameters(caption: "落ち着いた話し方の成人", text: "窓から朝の光が入ります。", seed: 42, steps: 10)
+        XCTAssertNoThrow(try IrodoriRuntime.validateSE2CaptionParameters(params))
+        params.steps = 7
+        XCTAssertThrowsError(try IrodoriRuntime.validateSE2CaptionParameters(params))
+        params.steps = 10
+        params.speed = 1
+        XCTAssertThrowsError(try IrodoriRuntime.validateSE2CaptionParameters(params))
+        params.speed = nil
+        params.captionWeight = 3
+        XCTAssertThrowsError(try IrodoriRuntime.validateSE2CaptionParameters(params))
+        params.captionWeight = nil
+        params.caption = " "
+        XCTAssertThrowsError(try IrodoriRuntime.validateSE2CaptionParameters(params))
+    }
+
+    func testIncrementalIrodoriAdmissionDoesNotReserveTheWholeUtterance() {
+        let headroom = IrodoriPlaybackCPUAdmission.checkpointHeadroom
+        // Observed on 17 Pro Max: 41.47 seconds used; old estimate 9.824 seconds.
+        XCTAssertFalse(IrodoriPlaybackCPUAdmission.permits(used: 41.47, reserving: 9.824))
+        XCTAssertTrue(IrodoriPlaybackCPUAdmission.permits(used: 41.47, reserving: headroom))
+        XCTAssertTrue(IrodoriPlaybackCPUAdmission.permits(used: 43, reserving: headroom))
+        XCTAssertFalse(IrodoriPlaybackCPUAdmission.permits(used: 43.01, reserving: headroom))
+        // A model load does not have native checkpoints and still needs its reserve.
+        XCTAssertFalse(IrodoriPlaybackCPUAdmission.permits(used: 41.47, reserving: 5))
+    }
+    #endif
+
+    #if !os(watchOS)
+    func testLockedIrodoriFillCountsReadyFuturePagesButDropsPlayedBlocks() {
+        var lead = VoicevoxCacheGenerator.LockedFillLead()
+        lead.add(10, block: 3, onCurrentPage: true)
+        lead.add(15, block: 4, onCurrentPage: true)
+        lead.add(20, block: 0, onCurrentPage: false)
+        lead.add(14, block: 1, onCurrentPage: false)
+        XCTAssertEqual(lead.seconds, 59)
+        XCTAssertTrue(VoicevoxCacheLead.shouldKeepGenerating(contiguousLeadSeconds: lead.seconds, thresholdSeconds: 60))
+        lead.add(13, block: 2, onCurrentPage: false)
+        XCTAssertFalse(VoicevoxCacheLead.shouldKeepGenerating(contiguousLeadSeconds: lead.seconds, thresholdSeconds: 60))
+        lead.dropThrough(4)
+        XCTAssertEqual(lead.seconds, 47)
+    }
+    #endif
+
+    func testLockedIrodoriFillDisallowsSeekPageChangeUnlockAndCancellation() {
+        let playing = VoicevoxSynthesisSession(generation: 7, playbackID: UUID())
+        let restarted = VoicevoxSynthesisSession(generation: 7, playbackID: UUID())
+        let fill = LockedIrodoriPlaybackFill(novelID: "fixture", chapterNumber: 10, session: playing, revision: 3)
+        XCTAssertTrue(fill.matches(session: playing, chapterNumber: 10, revision: 3, usesCPU: true))
+        XCTAssertFalse(fill.matches(session: restarted, chapterNumber: 10, revision: 3, usesCPU: true))
+        XCTAssertFalse(fill.matches(session: playing, chapterNumber: 11, revision: 3, usesCPU: true))
+        XCTAssertFalse(fill.matches(session: playing, chapterNumber: 10, revision: 4, usesCPU: true))
+        XCTAssertFalse(fill.matches(session: playing, chapterNumber: 10, revision: 3, usesCPU: false))
+        fill.cancel()
+        XCTAssertFalse(fill.matches(session: playing, chapterNumber: 10, revision: 3, usesCPU: true))
+    }
+
+    func testForegroundAutomaticFillCanReachThePlaybackFrontierWithAPlaybackID() {
+        // The scheduler generation is shared, but only actual playback has a
+        // playback ID. The current-chapter fill must use that exact session.
+        let fresh = VoicevoxSynthesisSession(generation: 7)
+        let playing = VoicevoxSynthesisSession(generation: 7, playbackID: UUID())
+        let generated = VoicevoxCacheGenerator.sessionForGeneration(mode: .followingPlayback,
+            playbackSession: playing, freshSession: fresh)
+        var eligibility = BufferedPlaybackFrontierState(foreground: true, playing: true, currentRequest: true,
+            sessionMatches: generated == playing, chapterMatches: true,
+            frontierMatches: BufferedPlaybackFrontierState.matchesFrontier(current: 0, target: 1,
+                key: "last-block", keyAt: { _ in "last-block" }, isAvailable: { _ in false }))
+        XCTAssertTrue(eligibility.permitsHandoff, "作り足しを止めず、再生中のページの末尾を合成できる")
+        let afterSeek = VoicevoxSynthesisSession(generation: 7, playbackID: UUID())
+        eligibility.sessionMatches = generated == afterSeek
+        XCTAssertFalse(eligibility.permitsHandoff, "同じ世代でも、シーク後の別再生には引き継がない")
+        XCTAssertEqual(VoicevoxCacheGenerator.sessionForGeneration(mode: .manual,
+            playbackSession: playing, freshSession: fresh), fresh)
+    }
+
+    func testForegroundFillUsesLivePositionInsteadOfAnOlderBookmark() {
+        let saved = VoicevoxCacheGenerator.StartPosition(chapterNumber: 10, blockIndex: 247)
+        let live = VoicevoxCacheGenerator.StartPosition(chapterNumber: 10, blockIndex: 255)
+        XCTAssertEqual(VoicevoxCacheGenerator.fillStartPosition(saved: saved, live: live), live,
+            "古いしおりではなく現在の再生位置から作り足す")
+        XCTAssertEqual(VoicevoxCacheGenerator.fillStartPosition(saved: saved, live: nil), saved,
+            "手動生成は保存済みのしおりを使う")
+    }
+
+    func testForegroundFillSkipsReachedTargetsWithoutSkippingTheNextChapter() {
+        let live = VoicevoxCacheGenerator.StartPosition(chapterNumber: 10, blockIndex: 255)
+        let targets = [(10, 247), (10, 255), (10, 256), (11, 0)]
+        let queued = targets.filter { !VoicevoxCacheGenerator.fillTargetAlreadyReached(chapter: $0.0, block: $0.1, live: live) }
+        XCTAssertEqual(queued.map { "\($0.0):\($0.1)" }, ["10:256", "11:0"],
+            "再生が追い越した分で作り足し全体を止めない")
+        let afterTurn = VoicevoxCacheGenerator.StartPosition(chapterNumber: 11, blockIndex: 0)
+        XCTAssertTrue(VoicevoxCacheGenerator.fillTargetAlreadyReached(chapter: 10, block: 256, live: afterTurn))
+        XCTAssertFalse(VoicevoxCacheGenerator.fillTargetAlreadyReached(chapter: 10, block: 247, live: nil))
+    }
+
+    func testForegroundCPUHandoffRemainsAvailableThroughContinuousPlayback() {
+        let handoff = IrodoriForegroundAudioHandoff()
+        let playing = VoicevoxSynthesisSession(generation: 7, playbackID: UUID())
+        let restarted = VoicevoxSynthesisSession(generation: 7, playbackID: UUID())
+        let otherWork = VoicevoxSynthesisSession(generation: 7)
+        XCTAssertFalse(handoff.allowsReuse(session: playing, revision: 2))
+        handoff.noteBackgroundAudio(session: playing, revision: 3)
+        handoff.noteBackgroundAudio(session: otherWork, revision: 3)
+        XCTAssertFalse(handoff.allowsReuse(session: restarted, revision: 4))
+        XCTAssertFalse(handoff.allowsReuse(session: otherWork, revision: 4))
+        XCTAssertFalse(handoff.allowsReuse(session: playing, revision: 5))
+        XCTAssertTrue(handoff.allowsReuse(session: playing, revision: 4))
+        XCTAssertTrue(handoff.allowsReuse(session: playing, revision: 4), "2ブロック目以降も、GPU版がなければCPU版でつなげる")
+        XCTAssertFalse(handoff.allowsReuse(session: restarted, revision: 4))
+        XCTAssertFalse(handoff.allowsReuse(session: playing, revision: 6))
+        handoff.noteBackgroundAudio(session: playing, revision: 5)
+        XCTAssertTrue(handoff.allowsReuse(session: playing, revision: 6))
+    }
+
     func testInterruptionStopsWithoutCompletionOrAdvancingUnreadPosition() {
         final class Observer: SpeakRangeDelegate {
             var interruptions = 0
@@ -914,7 +1086,7 @@ final class IrodoriAllocationTraceTest: XCTestCase {
 #if !os(watchOS) && !targetEnvironment(macCatalyst)
 extension IrodoriAllocationTraceTest {
     func testUpgradedLibraryMatchesHeaderAndReturnsInvalidLoad() {
-        XCTAssertEqual(String(cString: speech_version()), "0.15.0")
+        XCTAssertEqual(String(cString: speech_version()), "0.18.0")
         XCTAssertEqual(speech_api_version_major(), 4)
         XCTAssertEqual(speech_api_version_minor(), 6)
         var model: OpaquePointer? = OpaquePointer(bitPattern: 1)

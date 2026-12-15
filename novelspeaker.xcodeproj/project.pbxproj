@@ -441,6 +441,8 @@
 		FB9ABC5E6FA631E314E5785D /* VoicevoxTestVoiceModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3A24C54D8CC9AC56EBA360F3 /* VoicevoxTestVoiceModel.swift */; };
 		FC5D9F103C975C9375485032 /* VoicevoxPrefetchThrottle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7096A312D405A0326E6C436 /* VoicevoxPrefetchThrottle.swift */; };
 		FE4A532FE638418FBCA44D21 /* VoicevoxSynthesisScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50333FAF9C4D45B19DD5D119 /* VoicevoxSynthesisScheduler.swift */; };
+		F1C86013A8D443178EFD21A1 /* irodori-cpu.txt in Resources */ = {isa = PBXBuildFile; fileRef = F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */; };
+		F1C86013A8D443178EFD21A2 /* Unicode-15.0.0.txt in Resources */ = {isa = PBXBuildFile; fileRef = F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -1005,6 +1007,8 @@
 		F7A11E1BFA811FF6B06814D1 /* VoicevoxSilenceReporter.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = VoicevoxSilenceReporter.swift; sourceTree = "<group>"; };
 		F8A7FEB0C160633879907522 /* WatchTextSettings.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = WatchTextSettings.swift; sourceTree = "<group>"; };
 		FA1EE513A4994137A1B9CF57 /* AIConnectionSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIConnectionSettingsView.swift; sourceTree = "<group>"; };
+		F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = irodori-cpu.txt; sourceTree = "<group>"; };
+		F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = text; path = Unicode-15.0.0.txt; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1656,6 +1660,8 @@
 			isa = PBXGroup;
 			children = (
 				F7713ABFC4ED74AB07FDBF83 /* speech.cpp.txt */,
+				F1C86013A8D443178EFD21B1 /* irodori-cpu.txt */,
+				F1C86013A8D443178EFD21B2 /* Unicode-15.0.0.txt */,
 				EDE8A0D00EA432B8A0EDD9FB /* ggml.txt */,
 			);
 			path = SpeechCppLicenses;
@@ -1780,6 +1786,7 @@
 			buildPhases = (
 				E09854C708603E180E1222AF /* [CP] Check Pods Manifest.lock */,
 				E57E8C0BFEA7E8CFEF8BFD44 /* VOICEVOX カタログの点検 */,
+				F1C86013A8D443178EFD21C1 /* Build bundled Irodori CPU */,
 				21F054C51917E0F200CC6BA9 /* Sources */,
 				21F054C61917E0F200CC6BA9 /* Frameworks */,
 				21F054C71917E0F200CC6BA9 /* Resources */,
@@ -2052,6 +2059,8 @@
 				AB6B0020FE70420A9C8A3322 /* IrodoriRuntimeBuild.json in Resources */,
 				D0EF27000000000000000001 /* Resources/IrodoriDefaultVoice-v1 in Resources */,
 				B031E62CC85BF3E84CF04C1F /* speech.cpp.txt in Resources */,
+				F1C86013A8D443178EFD21A1 /* irodori-cpu.txt in Resources */,
+				F1C86013A8D443178EFD21A2 /* Unicode-15.0.0.txt in Resources */,
 				9557B5F900131F1CDF50C8DA /* ggml.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -2096,6 +2105,18 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		F1C86013A8D443178EFD21C1 /* Build bundled Irodori CPU */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = ();
+			inputPaths = ("$(SRCROOT)/native_audio/irodori_cpu/build-app-library.sh");
+			name = "Build bundled Irodori CPU";
+			outputPaths = ("$(DERIVED_FILE_DIR)/irodori-cpu.a");
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "bash \"$SRCROOT/native_audio/irodori_cpu/build-app-library.sh\"";
+		};
 		455CC71F8AB9A5A5AC429D00 /* [CP] Embed Pods Frameworks */ = {
 			isa = PBXShellScriptBuildPhase;
 			buildActionMask = 2147483647;
@@ -2985,6 +3006,8 @@
 				PROVISIONING_PROFILE = "";
 				SUPPORTS_MACCATALYST = YES;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
 				SWIFT_OBJC_BRIDGING_HEADER = "NovelSpeaker/NovelSpeaker-Bridging-Header.h";
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_VERSION = 5.0;
@@ -3026,6 +3049,8 @@
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
 				SUPPORTS_MACCATALYST = YES;
+				"OTHER_LDFLAGS[sdk=iphoneos*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
+				"OTHER_LDFLAGS[sdk=iphonesimulator*]" = ("$(inherited)", "$(DERIVED_FILE_DIR)/irodori-cpu.a", "-lc++", "-framework", Accelerate);
 				SWIFT_OBJC_BRIDGING_HEADER = "NovelSpeaker/NovelSpeaker-Bridging-Header.h";
 				SWIFT_VERSION = 5.0;
 				TARGETED_DEVICE_FAMILY = "1,2";

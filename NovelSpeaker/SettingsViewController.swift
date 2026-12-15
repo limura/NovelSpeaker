@@ -33,10 +33,11 @@ final class CreditPageViewController: UIViewController {
             NSLocalizedString("Credits_IrodoriHeading", comment: "Irodori-TTS credits heading"),
             "Irodori-TTS (Aratako)\nhttps://github.com/Aratako/Irodori-TTS",
             "speech.cpp\nhttps://github.com/nyosegawa/speech.cpp",
+            NSLocalizedString("Credits_IrodoriCPU", comment: "Irodori-TTS CPU runtime attribution") + "\nhttps://github.com/nyosegawa/irodori-cpu",
             "ggml\nhttps://github.com/ggml-org/ggml",
             models
         ]
-        let licenseTexts = ["speech.cpp", "ggml"].compactMap { name -> String? in
+        let licenseTexts = ["speech.cpp", "irodori-cpu", "ggml", "Unicode-15.0.0"].compactMap { name -> String? in
             guard let url = Bundle.main.url(forResource: name, withExtension: "txt"),
                   let text = try? String(contentsOf: url, encoding: .utf8), !text.isEmpty else { return nil }
             return "------- \(name) -------\n" + text
@@ -355,32 +356,28 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
     }
     
     func NewAppInformationAlive() {
-        DispatchQueue.main.async {
-            if let row = self.form.rowBy(tag: "SettingsTableViewController_AppInformation_TAG") as? LabelRow {
-                row.value = "❗"
-                row.updateCell()
-            }
+        DispatchQueue.main.async { [weak self] in self?.refreshAppInformationRow() }
+    }
+
+    private func refreshAppInformationRow() {
+        if let row = form.rowBy(tag: "SettingsTableViewController_AppInformation_TAG") as? LabelRow {
+            row.value = AppInformationLogger.isNewLogAlive() ? "❗" : ""
+            row.updateCell()
         }
     }
-    
-    func updateTabBadge() {
-        if AppInformationLogger.isNewLogAlive() == true {
+
+    func updateTabBadge(hasUnreadLog: @escaping () -> Bool = AppInformationLogger.isNewLogAlive,
+                        checkImportant: (@escaping (Bool) -> Void) -> Void = { done in
+        NiftyUtility.CheckNewImportantImformation(hasNewInformationAlive: { done(!$0.isEmpty) },
+                                                  hasNoNewInformation: { done(false) })
+    }) {
+        let item = navigationController?.tabBarItem ?? tabBarItem
+        let knownImportant = (form.rowBy(tag: "SettingsTableViewController_Information_TAG") as? LabelRow)?.value == "❗"
+        item?.badgeValue = (hasUnreadLog() || knownImportant) ? "!" : nil
+        checkImportant { [weak item] unreadImportant in
             DispatchQueue.main.async {
-                self.tabBarController?.tabBar.items?[3].badgeValue = "!"
-            }
-            return
-        }
-        NiftyUtility.CheckNewImportantImformation { (text) in
-            DispatchQueue.main.async {
-                if text.count > 0 {
-                    self.tabBarController?.tabBar.items?[3].badgeValue = "!"
-                }else{
-                    self.tabBarController?.tabBar.items?[3].badgeValue = nil
-                }
-            }
-        } hasNoNewInformation: {
-            DispatchQueue.main.async {
-                self.tabBarController?.tabBar.items?[3].badgeValue = nil
+                // The external announcement check may finish after a new local error arrives.
+                item?.badgeValue = (hasUnreadLog() || unreadImportant) ? "!" : nil
             }
         }
     }
@@ -723,14 +720,14 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                 row.cell.accessoryType = .disclosureIndicator
             }.onCellSelection({ (butonCellof, buttonRow) in
                 DispatchQueue.main.async {
-                    let swiftUIView = AppInformationLogListSwiftUIView(isIncludeDebugLog: false) { action in
-                        self.handleAppInformationLogAction(action: action)
-                    }
+                    let swiftUIView = AppInformationLogListSwiftUIView(isIncludeDebugLog: false, actionHandler: { [weak self] action in
+                        self?.handleAppInformationLogAction(action: action)
+                    }, onLogsRead: { [weak self] in
+                        self?.refreshAppInformationRow()
+                        self?.updateTabBadge()
+                    })
                     let hostingController = UIHostingController(rootView: swiftUIView)
                     self.navigationController?.pushViewController(hostingController, animated: true)
-                    buttonRow.value = ""
-                    buttonRow.updateCell()
-                    self.updateTabBadge()
                 }
             })
             form +++ section
@@ -1720,7 +1717,7 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
             form +++ section
             section = Section(NSLocalizedString("IrodoriUI_AudioSection", comment: ""))
             section.tag = "StorefrontBufferedAudio"
-            section.hidden = Condition.function([], { _ in !StorefrontFeaturePolicy.allowsOptionalFeatures })
+            section.hidden = Condition.function([], { _ in !SpeechLanguageEngineCatalog.offersGeneratedAudioSettings() })
             section <<< ButtonRow() {
                 $0.title = NSLocalizedString("PreGeneratedAudio_Settings", comment: "")
                 $0.cell.textLabel?.numberOfLines = 0

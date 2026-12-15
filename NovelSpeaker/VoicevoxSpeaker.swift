@@ -358,6 +358,15 @@ class VoicevoxSpeaker: NSObject, SpeechEngineSpeaking {
                         #else
                         let exhausted = false
                         #endif
+                        #if !targetEnvironment(macCatalyst)
+                        if error is IrodoriCPUPlaybackFailure || IrodoriRuntime.shared.usesCPUForPlayback {
+                            guard myGeneration == self.generation else { return }
+                            self.m_IsUtteranceActive = false
+                            AppInformationLogger.AddLog(message: error.localizedDescription, isForDebug: false)
+                            self.m_Delegate?.interruptSpeak(reason: error.localizedDescription)
+                            return
+                        }
+                        #endif
                         self.stopOrUseSystemForIrodori(text: text, generation: myGeneration, reason: error.localizedDescription, exhausted: exhausted)
                     }
                     return

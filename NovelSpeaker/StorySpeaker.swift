@@ -997,7 +997,8 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
     }
 
     var isNeedRepeatSpeech:Bool = false
-    func StartSpeech(realm: Realm, withMaxSpeechTimeReset:Bool, callerInfo:String?, isNeedRepeatSpeech:Bool) {
+    func StartSpeech(realm: Realm, withMaxSpeechTimeReset:Bool, callerInfo:String?, isNeedRepeatSpeech:Bool,
+                     continuingSession: VoicevoxSynthesisSession? = nil) {
         prepareAnnouncementsForNewPlayback()
         if !withMaxSpeechTimeReset,
            speaker.speechBlockArray.contains(where: { $0.type == "VOICEVOX" }),
@@ -1062,7 +1063,7 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
             "連続再生時間のリセット": withMaxSpeechTimeReset ? "true" : "false",
         ])
         dummySoundLooper.startPlay()
-        speaker.StartSpeech()
+        speaker.StartSpeech(continuingSession: continuingSession)
         if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             info[MPNowPlayingInfoPropertyPlaybackRate] = isPlayng ? 1.0 : 0.0
             MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -1881,9 +1882,18 @@ class StorySpeaker: NSObject, SpeakRangeDelegate, RealmObserverResetDelegate {
                             nextStory.SetCurrentReadLocationWith(realm: realm, location: 0)
                         }
                     }
+                    let playbackToken = self.exhaustionAnnouncement.generation
+                    let nextStoryID = nextStory.storyID
+                    let continuingSession = !isCancel && self.speaker.speechBlockArray.contains(where: { $0.type == "IRODORI" })
+                        ? self.speaker.speaker.voicevoxSynthesisSession : nil
                     self.SetStory(story: nextStory, withUpdateReadDate: true, completion: { (story) in
                         DispatchQueue.main.asyncAfter(deadline: .now() + nextStorySpeechWaitSecond) {
-                            restartSpeechIfCurrent(realm: realm, withMaxSpeechTimeReset: false, callerInfo: "次の章へ移行.\(#function)", isNeedRepeatSpeech: self.isNeedRepeatSpeech)
+                            guard self.exhaustionAnnouncement.isCurrent(playbackToken), self.storyID == nextStoryID, !self.isPlayng,
+                                  session.map({ VoicevoxCore.shared.isSynthesisSessionCurrent($0) }) ?? true else { return }
+                            RealmUtil.RealmBlock { realm in
+                                self.StartSpeech(realm: realm, withMaxSpeechTimeReset: false, callerInfo: "次の章へ移行.\(#function)",
+                                    isNeedRepeatSpeech: self.isNeedRepeatSpeech, continuingSession: continuingSession)
+                            }
                         }
                     })
                 }else{
