@@ -34,6 +34,7 @@ struct IrodoriVoiceCapabilities: Equatable, Sendable {
     let seed: Bool
     let steps: Bool
     let withoutReference: Bool
+    var generationModelID: String? = nil
     static func validateMainModel(_ source: URL) throws {
         guard source.isFileURL, source.pathExtension.lowercased() == "gguf",
               let size = try FileManager.default.attributesOfItem(atPath:source.path)[.size] as? NSNumber,
@@ -116,10 +117,12 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
            await IrodoriModelInstaller.shared.installed(entry) != nil {
             // The CPU probe uses fixed native conditioning defaults and exposes no unsupported sliders.
             return .init(defaultSteps: IrodoriConfiguration.defaultV5Steps, caption: true, seed: true,
-                         steps: true, withoutReference: true)
+                         steps: true, withoutReference: true, generationModelID: "cpu-voice-design:" + entry.sha256)
         }
         return try await Task.detached(priority: .utility) {
-            try IrodoriVoiceCapabilities.inspect(model: IrodoriConfiguration.directory.appendingPathComponent(config.model))
+            var capabilities = try IrodoriVoiceCapabilities.inspect(model: IrodoriConfiguration.directory.appendingPathComponent(config.model))
+            capabilities.generationModelID = config.model
+            return capabilities
         }.value
     }
     private func withBackend<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {

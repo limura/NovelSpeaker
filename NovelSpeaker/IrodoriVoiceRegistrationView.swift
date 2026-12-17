@@ -304,16 +304,22 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         let caption: String
         let sampleText: String
         let seed: String
-        let steps: Int?
         let captionWeight: Double?
     }
     private static var lastGenerationInputs: GenerationInputs?
+    private static var generationStepsByModel: [String: Int] = [:]
+    private(set) var generationModelID: String?
     private var loadedGenerationInputs = false
 
+    private func rememberGenerationSteps() {
+        guard let id = generationModelID, let current = capabilities, current.steps else { return }
+        Self.generationStepsByModel[id] = steps == current.defaultSteps ? nil : steps
+    }
+
     func rememberGenerationInputs() {
+        rememberGenerationSteps()
         let previous = Self.lastGenerationInputs
         Self.lastGenerationInputs = GenerationInputs(caption: caption, sampleText: sampleText, seed: seed,
-            steps: capabilities?.steps == true ? steps : previous?.steps,
             captionWeight: capabilities?.captionWeight != nil ? captionWeight : previous?.captionWeight)
     }
     @Published var media: IrodoriMediaInput?
@@ -490,18 +496,22 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         loading = Task { [weak self] in
             guard let self else { return }
             do {
+                let selectedModel = IrodoriConfiguration.current.model
                 let value = try await backend.capabilities()
                 guard !Task.isCancelled, !closed else { return }
-                let first = capabilities != value
+                let id = value.generationModelID ?? selectedModel
+                let first = capabilities != value || generationModelID != id
+                if first && restoringGenerationInputs { rememberGenerationSteps() }
+                generationModelID = id
                 capabilities = value
                 needsModelSetup = false
                 if first {
                     resetGenerationDefaults()
-                    if restoringGenerationInputs, let saved = Self.lastGenerationInputs {
-                        if value.steps, let steps = saved.steps {
+                    if restoringGenerationInputs {
+                        if value.steps, let steps = Self.generationStepsByModel[id] {
                             self.steps = IrodoriRuntime.isCPUOnlyPlaybackDevice ? min(40, max(8, steps)) : steps
                         }
-                        if let option = value.captionWeight, let weight = saved.captionWeight {
+                        if let option = value.captionWeight, let weight = Self.lastGenerationInputs?.captionWeight {
                             captionWeight = min(option.maximum, max(option.minimum, weight))
                         }
                     }

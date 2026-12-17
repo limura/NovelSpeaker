@@ -739,7 +739,8 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
 
     private actor Backend: IrodoriVoicePreparing {
         let delay: UInt64
-        let options: IrodoriVoiceCapabilities?
+        var options: IrodoriVoiceCapabilities?
+        func setOptions(_ value: IrodoriVoiceCapabilities) { options = value }
         let auditionFails: Bool
         var preparations = 0
         var recipe: IrodoriVoiceGenerationRecipe?
@@ -1306,6 +1307,37 @@ final class IrodoriVoiceRegistrationTest: XCTestCase {
         XCTAssertEqual(SpeechLanguageEngineCatalog.engines(language: "en-US", systemLanguages: installed, voicevox: true, irodori: true), [.avSpeechSynthesizer])
         XCTAssertEqual(SpeechLanguageEngineCatalog.engines(language: "ja-JP", systemLanguages: installed, voicevox: false, irodori: false), [.avSpeechSynthesizer])
         XCTAssertFalse(IrodoriConfiguration.isRegistrationUITesting)
+    }
+    @MainActor func testGenerationStepsFollowSelectedModelWithoutLeakingAcrossModels() async throws {
+        let old = IrodoriVoiceCapabilities(defaultSteps: 4, caption: true, seed: true, steps: true, withoutReference: true)
+        let mf = IrodoriVoiceCapabilities(defaultSteps: 4, requiresDifferentModelForVoiceDesign: true, caption: false, seed: true, steps: false, withoutReference: false)
+        let q4 = IrodoriVoiceCapabilities(defaultSteps: 10, caption: true, seed: true, steps: true, withoutReference: true)
+        let backend = Backend(options: old)
+        let fixture = try Fixture(backend: backend); defer { fixture.cleanup() }
+        let model = fixture.viewModel
+        func select(_ name: String, _ caps: IrodoriVoiceCapabilities) async throws {
+            model.rememberGenerationInputs()
+            var config = IrodoriConfiguration.current
+            config.model = fixture.model.lastPathComponent + "-" + name
+            config.save()
+            await backend.setOptions(caps)
+            model.activate(restoringGenerationInputs: true)
+            try await wait { model.generationModelID == config.model }
+        }
+        model.activate(restoringGenerationInputs: true)
+        try await wait { model.capabilities != nil }
+        model.steps = 4
+        try await select("mf", mf)
+        try await select("q4", q4)
+        XCTAssertEqual(model.steps, 10)
+        model.steps = 14
+        try await select("other-q4", q4)
+        XCTAssertEqual(model.steps, 10)
+        model.steps = 12
+        try await select("q4", q4)
+        XCTAssertEqual(model.steps, 14)
+        try await select("other-q4", q4)
+        XCTAssertEqual(model.steps, 12)
     }
     @MainActor func testSupportedGenerationOptionsDefaultsSeedAndSearch() async throws {
         let caps = IrodoriVoiceCapabilities(speed: .init(initial:1, minimum:0.25, maximum:4), captionWeight: .init(initial:3, minimum:0, maximum:10), defaultSteps:40, caption:true, seed:true, steps:true, withoutReference:true)
