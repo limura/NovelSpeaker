@@ -110,7 +110,7 @@ extension VoicevoxPrefetchTest {
         let deadline = Date().addingTimeInterval(60)
         var isReady = false
         while Date() < deadline {
-            if VoicevoxCore.shared.cachedWavByteCount(text: urgentText, styleId: styleId) != nil {
+            if VoicevoxCore.shared.prefetchedDuration(text: urgentText, styleId: styleId) != nil {
                 isReady = true
                 break
             }

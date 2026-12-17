@@ -9,11 +9,34 @@
 import Foundation
 import AVFoundation
 
+/// Coalesce Irodori progress callbacks within a block in either playback route.
+/// Explicit refill, a new block, or a lock transition can always scan immediately.
+struct IrodoriPrefetchCadence {
+    private struct Position: Equatable {
+        let session: VoicevoxSynthesisSession
+        let block: Int
+        let revision: UInt64
+    }
+    private var last: (position: Position, time: TimeInterval)?
+
+    mutating func shouldScan(session: VoicevoxSynthesisSession, block: Int,
+                             route: (usesCPU: Bool, revision: UInt64, foreground: Bool),
+                             now: TimeInterval, fromProgress: Bool) -> Bool {
+        guard route.foreground || route.usesCPU else { return false }
+        let position = Position(session: session, block: block, revision: route.revision)
+        if fromProgress, let last, last.position == position, now - last.time < 1 {
+            return false
+        }
+        last = (position, now)
+        return true
+    }
+}
+
 class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
     let speaker = MultiVoiceSpeaker()
 
     var speechBlockArray:[CombinedSpeechBlock] = [] {
-        didSet { updateVoicevoxModelUse() }
+        didSet { irodoriPrefetchCadence = .init(); updateVoicevoxModelUse() }
     }
     // 発話中の速度・音量変更(次のブロックから適用)用の倍率。
     // block には話者設定の値が焼き込まれているので、設定変更を発話中に反映したい時は
@@ -279,11 +302,21 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
     // 合成していた(その間、次に再生するブロックは未合成で無音)。
     // 待ち行列側が重複・上限・優先順位を全て面倒見るようになったので、
     // 毎回「現在位置の直後から」走査すれば良い。
-    private func refillVoicevoxPrefetchIfNeeded() {
+    private var irodoriPrefetchCadence = IrodoriPrefetchCadence()
+
+    private func refillVoicevoxPrefetchIfNeeded(fromProgress: Bool = false) {
         guard let session = speaker.voicevoxSynthesisSession,
               VoicevoxCore.shared.isSynthesisSessionCurrent(session) else { return }
+        let lockedIrodori: Bool
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
-        if currentBlock?.type == "IRODORI", !IrodoriRuntime.shared.canGenerate, !IrodoriRuntime.shared.usesCPUForPlayback { return }
+        if currentBlock?.type == "IRODORI" {
+            let route = IrodoriRuntime.shared.playbackRoute
+            lockedIrodori = !route.foreground
+            guard irodoriPrefetchCadence.shouldScan(session: session, block: currentSpeechBlockIndex,
+                route: route, now: ProcessInfo.processInfo.systemUptime, fromProgress: fromProgress) else { return }
+        } else { lockedIrodori = false }
+        #else
+        lockedIrodori = false
         #endif
         // バックグラウンド かつ バッテリー駆動の時は、iOS の「60秒平均 CPU 80%」上限で
         // プロセスが強制終了されるため、先読みを最小限に絞る(VoicevoxPrefetchThrottle 参照)。
@@ -298,22 +331,20 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
         // 「CPU率が100.8%に張り付いて背面CPU上限で強制終了される」事と、
         // 「再生に必要な合成が先行合成の待ち行列に並ばされ平均15秒待たされる(無音率74.8%)」
         // 事の共通の原因だった。貯金が足りている間は止めて CPU を空ける。
-        let currentLead = Self.contiguousPrefetchedLeadSeconds(
-            blocks: speechBlockArray,
-            fromIndex: currentSpeechBlockIndex + 1
+        let currentLead = Self.contiguousPrefetchedDuration(
+            blocks: speechBlockArray, fromIndex: currentSpeechBlockIndex + 1, maxScanCount: 200,
+            untilSeconds: lockedIrodori ? parameters.targetLeadSeconds : .infinity
         ) { text, styleId, voiceIdentifier in
-            VoicevoxCore.shared.cachedWavByteCount(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
+            VoicevoxCore.shared.prefetchedDuration(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
         }
-        if speechBlockArray.indices.contains(currentSpeechBlockIndex), speechBlockArray[currentSpeechBlockIndex].type == "IRODORI" {
-            #if DEBUG && !os(watchOS) && !targetEnvironment(macCatalyst)
-            let recordPrefetchDetail = !UserDefaults.standard.bool(forKey: IrodoriRuntime.prefetchDetailLogDisabledKey)
-            #else
-            let recordPrefetchDetail = true
-            #endif
-            if recordPrefetchDetail {
-                IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: ["event": "prefetch_lead", "block_index": currentSpeechBlockIndex, "memory_lead_audio_seconds": currentLead])
-            }
+        #if DEBUG && !os(watchOS) && !targetEnvironment(macCatalyst)
+        if currentBlock?.type == "IRODORI", IrodoriRuntime.prefetchDetailLoggingEnabled() {
+            IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: [
+                "event": "prefetch_lead", "block_index": currentSpeechBlockIndex,
+                (lockedIrodori ? "ready_lead_audio_seconds" : "memory_lead_audio_seconds"): currentLead
+            ])
         }
+        #endif
         #if !os(watchOS)
         // 貯めてある音声が心細くなってきたら、読み上げの裏で作り足す。
         // キャッシュから再生している間は合成のCPUがゼロなので、ここが最も作りやすい。
@@ -384,7 +415,7 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
             let text = block.speechText
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || Self.hasNoSpeakableCharacter(text) { continue }
             let blockIndex = index - 1
-            if VoicevoxCore.shared.cachedWavByteCount(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier) == nil {
+            if VoicevoxCore.shared.prefetchedDuration(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier) == nil {
                 if lastImmediateEnsuredBlockIndex != blockIndex {
                     lastImmediateEnsuredBlockIndex = blockIndex
                     // 待ち行列は再生順で手前のものほど優先するので、積まれている
@@ -425,10 +456,19 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
         maxScanCount: Int = 200,
         cachedByteCountProvider: (String, UInt32, String?) -> Int?
     ) -> Double {
+        contiguousPrefetchedDuration(blocks: blocks, fromIndex: fromIndex, maxScanCount: maxScanCount, untilSeconds: .infinity) {
+            cachedByteCountProvider($0, $1, $2).map(VoicevoxAudioFormat.audioSeconds(wavByteCount:))
+        }
+    }
+
+    static func contiguousPrefetchedDuration(
+        blocks: [CombinedSpeechBlock], fromIndex: Int, maxScanCount: Int, untilSeconds: Double,
+        duration: (String, UInt32, String?) -> Double?
+    ) -> Double {
         var seconds = 0.0
         var index = max(0, fromIndex)
         var scanned = 0
-        while index < blocks.count && scanned < maxScanCount {
+        while index < blocks.count && scanned < maxScanCount && seconds < untilSeconds {
             let block = blocks[index]
             index += 1
             scanned += 1
@@ -439,11 +479,11 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
             let text = block.speechText
             // 合成に出さないテキスト(空白のみ等)も切れ目ではない。
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasNoSpeakableCharacter(text) { continue }
-            guard let byteCount = cachedByteCountProvider(text, styleId, block.voiceIdentifier) else {
+            guard let length = duration(text, styleId, block.voiceIdentifier) else {
                 // ここで再生が止まるので、貯金はここまで。
                 break
             }
-            seconds += VoicevoxAudioFormat.audioSeconds(wavByteCount: byteCount)
+            seconds += length
         }
         return seconds
     }
@@ -624,7 +664,6 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
                                             speechText: String,
                                             generation: Int) {
         var remaining = voicevoxWedgeConsecutiveCount
-        var notedBackground = false
 
         func isStuck(_ speaker: SpeechBlockSpeaker) -> Bool {
             return Self.isVoicevoxWedged(
@@ -643,22 +682,11 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
                 guard self.m_IsSpeaking, self.speakGeneration == generation, self.currentSpeechBlockIndex == blockIndex else { return }
                 #if !os(watchOS) && !targetEnvironment(macCatalyst)
                 if self.speechBlockArray.indices.contains(blockIndex), Self.waitsForIrodoriForeground(type: self.speechBlockArray[blockIndex].type, canGenerate: IrodoriRuntime.shared.canGenerate || IrodoriRuntime.shared.usesCPUForPlayback) {
-                    #if DEBUG
-                    if !notedBackground { print("[IrodoriFlow] watchdog.background_wait block=\(blockIndex) generation=\(generation)") }
-                    #endif
-                    notedBackground = true
                     check()
                     return
                 }
                 #endif
-                guard isStuck(self) else {
-                    #if DEBUG
-                    if self.speechBlockArray.indices.contains(blockIndex), self.speechBlockArray[blockIndex].type == "IRODORI" {
-                        print("[IrodoriFlow] watchdog.suppress block=\(blockIndex) generation=\(generation) current=\(self.speakGeneration) playing=\(self.m_IsSpeaking) moved=\(self.currentSpeechBlockIndex != blockIndex) pending=\(VoicevoxCore.shared.isPlaybackSynthesisPending)")
-                    }
-                    #endif
-                    return
-                }
+                guard isStuck(self) else { return }
                 remaining -= 1
                 if remaining > 0 {
                     check()
@@ -970,7 +998,6 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
             index -= 1
         }
         currentSpeakingLocation = currentDisplayStringOffset
-        print("SetSpeechBlockIndex(\(index)) -> currentSpeechBlockIndex: \(currentSpeechBlockIndex)")
         return true
     }
 
@@ -982,7 +1009,7 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
         // 呼ばれ続けるので、そのタイミングで先読みスキャンを続行させる事で、長いブロックの
         // 再生中という実質アイドルな時間も先読みの延伸に使う(前回打ち切った続きから
         // 少しずつ、を毎回繰り返す事で、時間をかけて先読みの深さを伸ばしていく)。
-        refillVoicevoxPrefetchIfNeeded()
+        refillVoicevoxPrefetchIfNeeded(fromProgress: true)
         guard let delegate = delegate, speechBlockArray.count > currentSpeechBlockIndex else { return }
         let block = speechBlockArray[currentSpeechBlockIndex]
         let location = block.ComputeDisplayLocationFrom(speechLocation: range.location + currentBlockSpeechOffset) + currentDisplayStringOffset
@@ -1008,9 +1035,6 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
     }
 
     func finishSpeak(isCancel: Bool, speechString: String) {
-        #if DEBUG
-        print("[IrodoriFlow] playback.block_finish cancelled=\(isCancel) \(irodoriFlowPlaybackState)")
-        #endif
         if m_IsSpeaking, let session = speaker.voicevoxSynthesisSession,
            speechBlockArray.contains(where: { $0.type == "VOICEVOX" }),
            !VoicevoxCore.shared.isSynthesisSessionCurrent(session) {

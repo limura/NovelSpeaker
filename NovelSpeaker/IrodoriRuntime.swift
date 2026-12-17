@@ -411,14 +411,18 @@ enum IrodoriAllocationTrace {
         return "[IrodoriFlow] allocation.memory phase=\(token(phase)) t=\(Date().timeIntervalSince1970) ownership=\(token(owner)) request=\(token(request)) model=\(hash) model_bytes=\(n(modelBytes)) footprint_bytes=\(n(sample.footprint)) virtual_bytes=\(n(sample.virtual)) available_bytes=\(n(sample.available)) available_bytes_scope=process_dirty_limit_remaining metal_allocated_bytes=\(n(sample.metalAllocated)) metal_recommended_bytes=\(n(sample.metalRecommended)) metal_scope=observed_default_device vm_resident_bytes=\(n(sample.resident)) vm_internal_bytes=\(n(sample.vmInternal)) vm_external_bytes=\(n(sample.vmExternal)) vm_reusable_bytes=\(n(sample.vmReusable)) vm_compressed_bytes=\(n(sample.vmCompressed)) vm_device_bytes=\(n(sample.vmDevice)) download_actual_active=\(n(sample.downloads)) download_badge=\(n(sample.badge)) legacy_badge_pause=\(pause) \(detail)"
     }
     static func emit(_ phase: String, request: String? = nil, owner: String? = ownershipID,
-                     model: String? = nil, modelBytes: UInt64? = nil, detail: String = "") {
-        print(line(phase: phase, request: request, owner: owner, model: model, modelBytes: modelBytes, detail: detail, sample: snapshot()))
+                     model: String? = nil, modelBytes: UInt64? = nil, detail: @autoclosure () -> String = "") {
+        #if DEBUG
+        print(line(phase: phase, request: request, owner: owner, model: model, modelBytes: modelBytes, detail: detail(), sample: snapshot()))
+        #endif
     }
     static func downloadCommand(_ command: String) {
+        #if DEBUG
         observationLock.lock()
         let changed = lastDownloadCommand != command; lastDownloadCommand = command
         observationLock.unlock()
         if changed { emit("download." + command) }
+        #endif
     }
 }
 
@@ -634,13 +638,19 @@ final class IrodoriRuntime: @unchecked Sendable {
     #if DEBUG
     static let prefetchLogProbeEnabledKey = "Irodori.Debug.PrefetchLogProbeEnabled"
     static let prefetchDetailLogDisabledKey = "Irodori.Debug.PrefetchDetailLogDisabled"
+
+    static func prefetchDetailLoggingEnabled(in defaults: UserDefaults = .standard) -> Bool {
+        // No preference means no per-scan disk writes. Keep explicit debug choices.
+        defaults.object(forKey: prefetchDetailLogDisabledKey) != nil
+            && !defaults.bool(forKey: prefetchDetailLogDisabledKey)
+    }
     // Accessed only by the two UIKit lifecycle observers on the main queue.
     private var prefetchLogProbeStart: (wall: TimeInterval, cpu: Double, date: Date, logging: Bool, lowPower: Bool)?
     private func beginPrefetchLogProbe() {
         guard UserDefaults.standard.bool(forKey: Self.prefetchLogProbeEnabledKey),
               let cpu = ProcessCPUClock.totalCPUSeconds() else { return }
         prefetchLogProbeStart = (ProcessInfo.processInfo.systemUptime, cpu, Date(),
-                                 !UserDefaults.standard.bool(forKey: Self.prefetchDetailLogDisabledKey),
+                                 Self.prefetchDetailLoggingEnabled(),
                                  ProcessInfo.processInfo.isLowPowerModeEnabled)
     }
     private func endPrefetchLogProbe() {

@@ -281,3 +281,60 @@ extension VoicevoxCacheChurnTest {
         }
     }
 }
+
+private final class TrimCountingFileManager: FileManager, @unchecked Sendable {
+    var reads: [String] = []
+    var attributeReads: [String] = []
+    override func contentsOfDirectory(atPath path: String) throws -> [String] {
+        reads.append(path)
+        return try super.contentsOfDirectory(atPath: path)
+    }
+    override func attributesOfItem(atPath path: String) throws -> [FileAttributeKey: Any] {
+        attributeReads.append(path)
+        return try super.attributesOfItem(atPath: path)
+    }
+    func reset() { reads.removeAll(); attributeReads.removeAll() }
+}
+
+extension VoicevoxCacheChurnTest {
+    func testTrimUnderBudgetDoesNotStatFilesOrRescanIndexedChaptersOnEverySave() throws {
+        let files = TrimCountingFileManager()
+        let cache = VoicevoxDiskCacheStore(rootDirectory: root.appendingPathComponent("trim-probe"), fileManager: files)
+        let id = "trim-probe"
+        try cache.store(novelID: id, chapterNumber: 1, key: "earlier", data: Data([1]), durationSeconds: 59, area: .temporary)
+        try cache.store(novelID: id, chapterNumber: 2, key: "current-a", data: Data([2]), durationSeconds: 900, area: .temporary)
+        files.reset()
+        XCTAssertEqual(cache.trimTemporary(novelID: id, keepingSeconds: 60, playbackChapterNumber: 2), 0)
+        XCTAssertTrue(files.attributeReads.isEmpty, "Only durations are needed while under budget")
+        XCTAssertFalse(files.reads.contains { $0.hasSuffix("/2") }, "Don't enumerate the protected chapter")
+
+        try cache.store(novelID: id, chapterNumber: 2, key: "current-b", data: Data([3]), durationSeconds: 10, area: .temporary)
+        files.reset()
+        XCTAssertEqual(cache.trimTemporary(novelID: id, keepingSeconds: 60, playbackChapterNumber: 2), 0)
+        XCTAssertTrue(files.attributeReads.isEmpty)
+        XCTAssertFalse(files.reads.contains { $0.hasSuffix("/1") || $0.hasSuffix("/2") }, "An unchanged earlier chapter needs no rescan")
+    }
+
+    func testTrimDurationIndexTracksReplacementPromotionAndDeletion() throws {
+        let files = TrimCountingFileManager()
+        let cache = VoicevoxDiskCacheStore(rootDirectory: root.appendingPathComponent("trim-mutations"), fileManager: files)
+        let id = "trim-mutations"
+        func put(_ chapter: Int, _ key: String, _ seconds: Double) throws {
+            try cache.store(novelID: id, chapterNumber: chapter, key: key, data: Data([1, 2]), durationSeconds: seconds, area: .temporary)
+        }
+        try put(1, "a", 15); try put(3, "b", 15)
+        XCTAssertEqual(cache.trimTemporary(novelID: id, keepingSeconds: 60, playbackChapterNumber: 2), 0)
+        try put(1, "a", 50)
+        XCTAssertEqual(cache.trimTemporary(novelID: id, keepingSeconds: 60, playbackChapterNumber: 2), 2)
+        XCTAssertFalse(cache.contains(novelID: id, chapterNumber: 1, key: "a"))
+        XCTAssertTrue(cache.promoteToPermanent(novelID: id, chapterNumber: 3, key: "b"))
+        try put(1, "c", 56)
+        files.reset()
+        XCTAssertEqual(cache.trimTemporary(novelID: id, keepingSeconds: 60, playbackChapterNumber: 2), 0)
+        XCTAssertTrue(files.attributeReads.isEmpty, "The promoted entry no longer counts as temporary")
+        cache.remove(novelID: id)
+        try put(1, "d", 45)
+        XCTAssertEqual(cache.trimTemporary(novelID: id, keepingSeconds: 60, playbackChapterNumber: 2), 0)
+        XCTAssertTrue(cache.contains(novelID: id, chapterNumber: 1, key: "d"))
+    }
+}

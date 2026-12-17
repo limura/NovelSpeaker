@@ -2736,6 +2736,24 @@ class SettingsViewController: FormViewController, MFMailComposeViewControllerDel
                 }
             })
             */
+            #if DEBUG && !targetEnvironment(macCatalyst)
+            section <<< SwitchRow("IrodoriPrefetchLogProbeEnabled") {
+                $0.title = "Irodori-TTS：ロック中のCPU時間を計測"
+                $0.value = UserDefaults.standard.bool(forKey: IrodoriRuntime.prefetchLogProbeEnabledKey)
+                $0.cell.textLabel?.numberOfLines = 0
+                $0.cell.switchControl.accessibilityIdentifier = "IrodoriPrefetchLogProbeEnabled"
+            }.onChange { row in
+                UserDefaults.standard.set(row.value == true, forKey: IrodoriRuntime.prefetchLogProbeEnabledKey)
+            }
+            section <<< SwitchRow("IrodoriPrefetchDetailLogEnabled") {
+                $0.title = "Irodori-TTS：先読みの詳細ログを記録"
+                $0.value = IrodoriRuntime.prefetchDetailLoggingEnabled()
+                $0.cell.textLabel?.numberOfLines = 0
+                $0.cell.switchControl.accessibilityIdentifier = "IrodoriPrefetchDetailLogEnabled"
+            }.onChange { row in
+                UserDefaults.standard.set(row.value != true, forKey: IrodoriRuntime.prefetchDetailLogDisabledKey)
+            }
+            #endif
             section
             <<< SwitchRow("isDebugMenuAlreadyEnabledSwitchRow") {
                 $0.title = NSLocalizedString("SettingsViewController_isDebugMenuAlreadyEnabled_Title", comment: "このデバッグ用メニューを常にONにする")

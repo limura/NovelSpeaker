@@ -105,6 +105,16 @@ final class VoicevoxAudioProvider {
         return VoicevoxDiskCacheStore.shared.contains(novelID: context.novelID, chapterNumber: context.chapterNumber, key: key)
     }
 
+    /// Duration from the in-memory WAV or the on-disk index, without loading audio.
+    func prefetchedDuration(key: String, includeDisk: Bool) -> Double? {
+        if let bytes = memoryByteCount(key: key) {
+            return VoicevoxAudioFormat.audioSeconds(wavByteCount: bytes)
+        }
+        guard includeDisk, let context = diskCacheContext else { return nil }
+        return VoicevoxDiskCacheStore.shared.durationSeconds(novelID: context.novelID,
+            chapterNumber: context.chapterNumber, key: key)
+    }
+
     func diskAudio(key: String) -> Data? {
         guard let context = diskCacheContext else { return nil }
         guard let data = VoicevoxDiskCacheStore.shared.load(novelID: context.novelID, chapterNumber: context.chapterNumber, key: key) else { return nil }

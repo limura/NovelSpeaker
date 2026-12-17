@@ -1,10 +1,30 @@
 import CryptoKit
 import XCTest
 import Foundation
+import UIKit
 @testable import NovelSpeaker
 
 #if targetEnvironment(simulator)
 final class IrodoriModelDownloadTest: XCTestCase {
+    @MainActor
+    func testNormalLaunchSchedulesIrodoriModelPreparationBeforeFirstPlayback() throws {
+        let delegate = try XCTUnwrap(UIApplication.shared.delegate as? AppDelegate)
+        // The test host has neither played any speech nor received a StoreKit
+        // change with restrictions disabled. It should still warm model identity.
+        XCTAssertNotNil(delegate.irodoriModelStartup)
+    }
+
+    func testDetailedPrefetchLoggingRequiresExplicitDebugOptIn() throws {
+        let name = "prefetch-log-options-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        XCTAssertFalse(IrodoriRuntime.prefetchDetailLoggingEnabled(in: defaults))
+        defaults.set(false, forKey: IrodoriRuntime.prefetchDetailLogDisabledKey)
+        XCTAssertTrue(IrodoriRuntime.prefetchDetailLoggingEnabled(in: defaults))
+        defaults.set(true, forKey: IrodoriRuntime.prefetchDetailLogDisabledKey)
+        XCTAssertFalse(IrodoriRuntime.prefetchDetailLoggingEnabled(in: defaults))
+    }
+
     private final class Transport: URLProtocol, @unchecked Sendable {
         struct Scenario {var data:Data;var status=200;var disconnect=false;var ignoreRange=false;var badRange=false;var wrongLength=false;var rejectRange=false}
         static let lock=NSLock()

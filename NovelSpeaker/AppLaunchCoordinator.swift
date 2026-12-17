@@ -102,10 +102,6 @@ final class AppLaunchCoordinator: NSObject {
     static func prepareOptionalAudio() async {
         guard !NiftyUtility.isTesting(), !Task.isCancelled,
               StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
-        #if !targetEnvironment(macCatalyst)
-        _ = await Task.detached(priority: .utility) { try? IrodoriVoiceAssetStore.shared.prepareModel() }.value
-        #endif
-        guard !Task.isCancelled, StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
         // 使われない音声モデルの取り残しを掃除する。
         // 新しい形式を置いた直後に消しているので普通は何も無いが、
         // その最中にアプリが落ちると60MB級が居座ってしまうため、念のため。

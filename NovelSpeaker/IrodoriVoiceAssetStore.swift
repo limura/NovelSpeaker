@@ -339,7 +339,7 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         let date = (attributes[.modificationDate] as? Date)?.timeIntervalSinceReferenceDate ?? 0
         return ("\(bytes.uint64Value)|\(date)|\(String(describing: attributes[.systemFileNumber]))", bytes.uint64Value)
     }
-    private func file(_ url: URL, maximum: UInt64, voice: Bool = false, rawAllowed: Bool = false, cachedOnly: Bool = false) throws -> FileRecord {
+    private func file(_ url: URL, maximum: UInt64, voice: Bool = false, rawAllowed: Bool = false, cachedOnly: Bool = false, announceAvailability: Bool = true) throws -> FileRecord {
         let stamp = try Self.stamp(url)
         guard stamp.1 > 0, stamp.1 <= maximum else { throw IrodoriAssetFailure(code: "format") }
         lock.lock(); let cached = files[url.path]; lock.unlock()
@@ -351,7 +351,9 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         else { metadata = try IrodoriGGUF.read(url, voice: voice) }
         guard try Self.stamp(url).0 == stamp.0 else { throw IrodoriAssetFailure(code: "corrupt") }
         let value = FileRecord(stamp: stamp.0, hash: hash, metadata: metadata, validatedVoice: voice)
-        lock.lock(); files[url.path] = value; lock.unlock(); VoicevoxCacheAvailabilityChanges.changed(); return value
+        lock.lock(); files[url.path] = value; lock.unlock()
+        if announceAvailability { VoicevoxCacheAvailabilityChanges.changed() }
+        return value
     }
     static func record(_ object: RealmIrodoriVoiceAsset) throws -> Record {
         guard canonicalID(object.id) == object.id, validRecordHash(object.contentSHA256),
@@ -407,7 +409,23 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         }
     }
     func resolve(voiceIdentifier: String? = nil, configuration: IrodoriConfiguration = .current, cachedOnly: Bool = false, includeBundledDefault: Bool = true) throws -> Input {
+        try resolve(voiceIdentifier: voiceIdentifier, configuration: configuration, cachedOnly: cachedOnly,
+                    includeBundledDefault: includeBundledDefault, prepareVoiceForReader: false)
+    }
+
+    private func resolve(voiceIdentifier: String?, configuration: IrodoriConfiguration, cachedOnly: Bool,
+                         includeBundledDefault: Bool, prepareVoiceForReader: Bool) throws -> Input {
         try Task.checkCancellation()
+        let modelURL = IrodoriConfiguration.directory.appendingPathComponent(configuration.model)
+        func loadModel() throws -> FileRecord {
+            guard !configuration.model.isEmpty else { throw IrodoriAssetFailure(code: "model") }
+            do { return try file(modelURL, maximum: 8 * 1024 * 1024 * 1024, cachedOnly: cachedOnly) }
+            catch is CancellationError { throw CancellationError() }
+            catch { throw IrodoriAssetFailure(code: "model") }
+        }
+        // Startup prepares the model. The reader may prepare a needed registered
+        // voice, but must never hash the main model or load any native engine.
+        let preparedModel = prepareVoiceForReader ? try loadModel() : nil
         let identifier = voiceIdentifier ?? "irodori"
         if try deletedVoiceIDs().contains(identifier) { throw IrodoriAssetFailure(code: "deleted") }
         let voiceURL: URL?; let voiceHash: String; var binding: IrodoriVoiceCompatibility?
@@ -439,17 +457,13 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
             guard asset.identityValid else { throw IrodoriAssetFailure(code: "immutable") }
             guard !asset.record.isDeleted else { throw IrodoriAssetFailure(code: "deleted") }
             guard let url = asset.url, FileManager.default.isReadableFile(atPath: url.path) else { throw IrodoriAssetFailure(code: "missing") }
-            let value = try file(url, maximum: Self.maximumVoiceBytes, voice: true, cachedOnly: cachedOnly)
+            let value = try file(url, maximum: Self.maximumVoiceBytes, voice: true,
+                                 cachedOnly: cachedOnly && !prepareVoiceForReader, announceAvailability: !prepareVoiceForReader)
             guard value.hash == asset.record.contentSHA256, try IrodoriVoiceCompatibility(metadata: value.metadata) == asset.record.compatibility else { throw IrodoriAssetFailure(code: "corrupt") }
             binding = asset.record.compatibility
             voiceURL = url; voiceHash = value.hash
         }
-        let modelURL = IrodoriConfiguration.directory.appendingPathComponent(configuration.model)
-        guard !configuration.model.isEmpty else { throw IrodoriAssetFailure(code: "model") }
-        let model: FileRecord
-        do { model = try file(modelURL, maximum: 8 * 1024 * 1024 * 1024, cachedOnly: cachedOnly) }
-        catch is CancellationError { throw CancellationError() }
-        catch { throw IrodoriAssetFailure(code: "model") }
+        let model = try preparedModel ?? loadModel()
         guard model.metadata.strings["general.architecture"] == "irodori-tts" else { throw IrodoriAssetFailure(code: "model") }
         if let binding, !binding.accepts(model: model.metadata, runtime: Self.runtimeVersion) { throw IrodoriAssetFailure(code: "incompatible") }
         let layout = model.metadata.integers["speech.layout"]
@@ -461,6 +475,10 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         if pddSteps != nil { fields.append("decoder=" + IrodoriRuntime.pddDecoder) }
         let signature = IrodoriNovelSpeechText.modelSignature(Self.digest(try JSONEncoder().encode(fields)), isV5: isV5)
         return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature, isV5: isV5, playbackSteps: playbackSteps, pdd: pddSteps != nil)
+    }
+    func signatureForReaderColors(voiceIdentifier: String, configuration: IrodoriConfiguration = .current) -> String? {
+        try? resolve(voiceIdentifier: voiceIdentifier, configuration: configuration, cachedOnly: true,
+                     includeBundledDefault: true, prepareVoiceForReader: true).signature
     }
     func signatureIfPrepared(voiceIdentifier: String? = nil, configuration: IrodoriConfiguration = .current) -> String? {
         try? resolve(voiceIdentifier: voiceIdentifier, configuration: configuration, cachedOnly: true).signature

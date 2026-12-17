@@ -75,6 +75,36 @@ final class IrodoriVoiceAssetStoreTest: XCTestCase {
         try changed.write(to: model)
         XCTAssertNil(store.signatureIfPrepared(configuration: configuration), "Changed model needs normal validation, never a display-triggered hash")
     }
+    func testColdReaderColorsFindPersistedAudioForRegisteredVoiceBeforePlayback() throws {
+        let id = try add()
+        let existingIdentity = try store.resolve(voiceIdentifier: id, configuration: configuration).signature
+        let cold = IrodoriVoiceAssetStore(originalsDirectory: root.appendingPathComponent("cold"))
+        cold.refresh(realm: db)
+        try cold.prepareModel(configuration: configuration)
+        XCTAssertNil(cold.signatureIfPrepared(voiceIdentifier: id, configuration: configuration))
+
+        let text = "まだ再生していない本文。"
+        let segment = ReaderAudioColorSegment(range: NSRange(location: 0, length: text.utf16.count),
+            speech: text, engine: "IRODORI", voice: id, speakerKey: id, key: nil)
+        let ready = VoicevoxDiskCacheStore.key(text: text, preparedIrodoriSignature: existingIdentity)
+        let resolved = ReaderAudioColorSegment.resolvingPreparedKeys([segment], usesForegroundCPU: false) {
+            cold.signatureForReaderColors(voiceIdentifier: $0, configuration: configuration)
+        }
+        XCTAssertEqual(resolved.first?.key, ready)
+        XCTAssertNotNil(resolved.first?.availableFill(ready: [ready]))
+    }
+
+    func testReaderColorPreparationDoesNotHashAnUnpreparedModelOrApplyRemovedVoice() throws {
+        let id = try add()
+        let cold = IrodoriVoiceAssetStore(originalsDirectory: root.appendingPathComponent("cold"))
+        cold.refresh(realm: db)
+        XCTAssertNil(cold.signatureForReaderColors(voiceIdentifier: id, configuration: configuration))
+        XCTAssertNil(cold.signatureIfPrepared(configuration: configuration))
+        try cold.prepareModel(configuration: configuration)
+        try store.delete(realm: db, id: id)
+        cold.refresh(realm: db)
+        XCTAssertNil(cold.signatureForReaderColors(voiceIdentifier: id, configuration: configuration))
+    }
     func testCreateAssignResolveAndRenamePreservesContentIdentity() throws {
         let id = try add(); XCTAssertEqual(IrodoriVoiceAssetStore.canonicalID(id), id)
         let speaker = RealmSpeakerSetting(); speaker.name = "synthetic-speaker"

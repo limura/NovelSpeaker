@@ -36,20 +36,45 @@ final class AppDelegate: UIResponder, UIApplicationDelegate {
         guard AppLaunchCoordinator.runPreflight() else {
             return false
         }
+        NotificationCenter.default.addObserver(self, selector: #selector(startIrodoriModelWarmup), name: UIApplication.didBecomeActiveNotification, object: nil)
+        NotificationCenter.default.addObserver(self, selector: #selector(cancelIrodoriModelWarmup), name: UIApplication.didEnterBackgroundNotification, object: nil)
+        startIrodoriModelWarmup()
         return true
     }
 
     private var optionalAudioStartup: Task<Void, Never>?
+    private(set) var irodoriModelStartup: Task<Void, Never>?
+
+    @objc private func startIrodoriModelWarmup() {
+        #if !targetEnvironment(macCatalyst)
+        guard irodoriModelStartup == nil, StorefrontFeaturePolicy.allowsOptionalFeatures,
+              UIApplication.shared.applicationState != .background else { return }
+        // 色表示が使うモデルの識別情報だけを準備する。合成やモデル取得は始めない。
+        irodoriModelStartup = Task.detached(priority: .utility) {
+            guard !NiftyUtility.isTesting(), !Task.isCancelled,
+                  StorefrontFeaturePolicy.allowsOptionalFeatures else { return }
+            try? IrodoriVoiceAssetStore.shared.prepareModel()
+        }
+        #endif
+    }
+
+    @objc private func cancelIrodoriModelWarmup() {
+        irodoriModelStartup?.cancel()
+        irodoriModelStartup = nil
+    }
 
     @objc private func storefrontDidChange() {
         if StorefrontFeaturePolicy.isRestricted {
+            cancelIrodoriModelWarmup()
             optionalAudioStartup?.cancel()
             optionalAudioStartup = nil
             VoicevoxCacheGenerator.shared.stop()
             VoicevoxVoiceModelDownloader.shared.cancelAll()
             AIConnectionEnvironment.shared.connection.cancel()
             AIConnectionEnvironment.shared.compatible.cancel()
-        } else if StorefrontFeaturePolicy.allowsOptionalFeatures, optionalAudioStartup == nil {
+        } else if StorefrontFeaturePolicy.allowsOptionalFeatures {
+            startIrodoriModelWarmup()
+            guard optionalAudioStartup == nil else { return }
             optionalAudioStartup = Task { await AppLaunchCoordinator.prepareOptionalAudio() }
             VoicevoxVoiceModelDownloader.shared.resumePendingDownloadsIfNeeded()
         }

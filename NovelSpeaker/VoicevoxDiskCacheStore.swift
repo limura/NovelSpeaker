@@ -85,12 +85,22 @@ final class VoicevoxDiskCacheStore {
     private var removedAllSerial: UInt64 = 0
     private var removedTemporarySerial: UInt64 = 0
     private var removedNovelSerial: [String: UInt64] = [:]
+    // Only the current trim target is indexed. Guarded by writeFence.
+    private var trimIndexedNovelID: String?
+    private var trimChapterDurations: [Int: Double] = [:]
+
+    private func invalidateTrimIndex(novelID: String, chapter: Int? = nil) {
+        guard trimIndexedNovelID == novelID else { return }
+        if let chapter { trimChapterDurations.removeValue(forKey: chapter) }
+        else { trimIndexedNovelID = nil; trimChapterDurations.removeAll() }
+    }
+
     var writeGeneration: UInt64 {
         writeFence.lock(); defer { writeFence.unlock() }
         return writeSerial
     }
     private let rootDirectory: URL
-    private let fileManager = FileManager.default
+    private let fileManager: FileManager
     private let lock = NSLock()
 
     /// ディレクトリの内容をメモリ上に写したもの(話ディレクトリのパス → 鍵 → 実体)。
@@ -104,8 +114,9 @@ final class VoicevoxDiskCacheStore {
         let durationSeconds: Double
     }
 
-    init(rootDirectory: URL) {
+    init(rootDirectory: URL, fileManager: FileManager = .default) {
         self.rootDirectory = rootDirectory
+        self.fileManager = fileManager
     }
 
     static func defaultRootDirectory() -> URL {
@@ -181,6 +192,12 @@ final class VoicevoxDiskCacheStore {
 
     static func cpuKey(fromGPUKey key: String) -> String {
         sha256Hex("irodori-cpu-pdd-apple-v1::" + key)
+    }
+
+    static func firstIrodoriPrefetchHit<T>(gpuKey: String, usesCPU: Bool, canReuseGPU: Bool,
+                                            lookup: (String) -> T?) -> T? {
+        if !usesCPU { return lookup(gpuKey) }
+        return lookup(cpuKey(fromGPUKey: gpuKey)) ?? (canReuseGPU ? lookup(gpuKey) : nil)
     }
 
     private static let lowercaseHexDigits = Array("0123456789abcdef".utf8)
@@ -259,6 +276,7 @@ final class VoicevoxDiskCacheStore {
         writeFence.lock(); defer { writeFence.unlock() }
         if let expected = expectedWriteGeneration,
            expected < max(removedAllSerial, removedNovelSerial[novelID] ?? 0, area == .temporary ? removedTemporarySerial : 0) { return }
+        if area == .temporary { invalidateTrimIndex(novelID: novelID, chapter: chapterNumber) }
         let directory = chapterDirectory(novelID: novelID, chapterNumber: chapterNumber, area: area)
         try prepareDirectories(novelID: novelID, chapterDirectory: directory, area: area)
 
@@ -341,6 +359,7 @@ final class VoicevoxDiskCacheStore {
         }
 
         lock.lock()
+        invalidateTrimIndex(novelID: novelID, chapter: chapterNumber)
         var temporaryListing = listingUnsafe(directory: temporaryDirectory)
         temporaryListing.removeValue(forKey: key)
         listings[temporaryDirectory.path] = temporaryListing
@@ -492,6 +511,7 @@ final class VoicevoxDiskCacheStore {
     func remove(novelID: String) {
         writeFence.lock(); defer { writeFence.unlock() }
         writeSerial &+= 1; removedNovelSerial[novelID] = writeSerial
+        invalidateTrimIndex(novelID: novelID)
         for area in Area.allCases {
             let directory = novelDirectory(novelID: novelID, area: area)
             try? fileManager.removeItem(at: directory)
@@ -550,6 +570,7 @@ final class VoicevoxDiskCacheStore {
     @discardableResult
     func removeTemporary(exceptNovelID novelID: String?) -> Int64 {
         writeFence.lock(); defer { writeFence.unlock() }
+        if let indexed = trimIndexedNovelID, indexed != novelID { invalidateTrimIndex(novelID: indexed) }
         var freed: Int64 = 0
         let root = areaRoot(.temporary)
         guard let names = try? fileManager.contentsOfDirectory(atPath: root.path) else { return 0 }
@@ -592,6 +613,7 @@ final class VoicevoxDiskCacheStore {
     /// - Returns: 消したバイト数。
     @discardableResult
     func trimTemporary(novelID: String, keepingSeconds: Double, playbackChapterNumber: Int? = nil) -> Int64 {
+        writeFence.lock(); defer { writeFence.unlock() }
         struct Candidate {
             let url: URL
             let directory: URL
@@ -601,13 +623,47 @@ final class VoicevoxDiskCacheStore {
             let byteCount: Int
         }
         let novelDirectory = self.novelDirectory(novelID: novelID, area: .temporary)
-        guard let chapterNames = try? fileManager.contentsOfDirectory(atPath: novelDirectory.path) else { return 0 }
+        guard let chapterNames = try? fileManager.contentsOfDirectory(atPath: novelDirectory.path) else {
+            invalidateTrimIndex(novelID: novelID)
+            return 0
+        }
+        if trimIndexedNovelID != novelID {
+            trimIndexedNovelID = novelID
+            trimChapterDurations.removeAll()
+        }
+        // The current chapter is protected, including for budget calculations.
+        // Only a changed chapter needs its filenames read again. The filenames
+        // carry durations, so size and modification date can wait until an eviction.
+        let chapters = chapterNames.compactMap(Int.init).filter { $0 != playbackChapterNumber }
+        var freshNames: [Int: [(name: String, seconds: Double)]] = [:]
+        func readNames(_ directory: URL) -> [(name: String, seconds: Double)]? {
+            guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return nil }
+            return names.compactMap { name in Self.parse(fileName: name).map { (name, $0.durationSeconds) } }
+        }
+        var indexedTotal = 0.0
+        for chapter in chapters {
+            if let seconds = trimChapterDurations[chapter] {
+                indexedTotal += seconds
+                continue
+            }
+            let directory = novelDirectory.appendingPathComponent("\(chapter)", isDirectory: true)
+            guard let names = readNames(directory) else { continue }
+            let seconds = names.reduce(0.0) { $0 + $1.seconds }
+            freshNames[chapter] = names
+            trimChapterDurations[chapter] = seconds
+            indexedTotal += seconds
+        }
+        guard indexedTotal > keepingSeconds else { return 0 }
+
         var candidates: [Candidate] = []
-        for chapterName in chapterNames.compactMap({ Int($0) }).sorted() {
+        for chapterName in chapters.sorted() {
             let directory = novelDirectory.appendingPathComponent("\(chapterName)", isDirectory: true)
-            guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { continue }
-            for name in names {
-                guard let parsed = Self.parse(fileName: name) else { continue }
+            guard let names = freshNames[chapterName] ?? readNames(directory) else {
+                trimChapterDurations.removeValue(forKey: chapterName)
+                continue
+            }
+            trimChapterDurations[chapterName] = names.reduce(0.0) { $0 + $1.seconds }
+            for (name, seconds) in names {
                 let url = directory.appendingPathComponent(name)
                 let attributes = try? fileManager.attributesOfItem(atPath: url.path)
                 candidates.append(Candidate(
@@ -615,8 +671,8 @@ final class VoicevoxDiskCacheStore {
                     directory: directory,
                     chapterNumber: chapterName,
                     modifiedAt: (attributes?[.modificationDate] as? Date) ?? Date.distantPast,
-                    durationSeconds: parsed.durationSeconds,
-                    byteCount: (attributes?[.size] as? Int) ?? 0))
+                    durationSeconds: seconds,
+                    byteCount: (attributes?[.size] as? NSNumber)?.intValue ?? 0))
             }
         }
         // ★予算は「消せる物」だけで見る。今読んでいる話は消さないので数に入れない。
@@ -631,7 +687,6 @@ final class VoicevoxDiskCacheStore {
         // 今の話は再生が進めば自然に「聴き終わった分」に変わって消せるようになるので、
         // 数に入れなくても増え続けはしない。
         let order: [Candidate]
-        let deletable: [Candidate]
         if let playbackChapterNumber = playbackChapterNumber {
             // 今読んでいる話は消さないので、候補から外す。
             let behind = candidates.filter { $0.chapterNumber < playbackChapterNumber }
@@ -639,23 +694,26 @@ final class VoicevoxDiskCacheStore {
             let ahead = candidates.filter { $0.chapterNumber > playbackChapterNumber }
                 .sorted { ($1.chapterNumber, $1.modifiedAt) < ($0.chapterNumber, $0.modifiedAt) }
             order = behind + ahead
-            deletable = order
         } else {
             order = candidates.sorted { $0.modifiedAt < $1.modifiedAt }
-            deletable = order
         }
-        let total = deletable.reduce(0.0) { $0 + $1.durationSeconds }
+        let total = order.reduce(0.0) { $0 + $1.durationSeconds }
         guard total > keepingSeconds else { return 0 }
 
         var remaining = total
         var freed: Int64 = 0
+        var touchedDirectories: Set<URL> = []
         for candidate in order {
             if remaining <= keepingSeconds { break }
-            try? fileManager.removeItem(at: candidate.url)
-            forgetListings(under: candidate.directory)
+            // Rescan a changed chapter on the next pass even if a file vanished
+            // between enumeration and removal. Count only successful deletions.
+            trimChapterDurations.removeValue(forKey: candidate.chapterNumber)
+            touchedDirectories.insert(candidate.directory)
+            guard (try? fileManager.removeItem(at: candidate.url)) != nil else { continue }
             remaining -= candidate.durationSeconds
             freed += Int64(candidate.byteCount)
         }
+        for directory in touchedDirectories { forgetListings(under: directory) }
         return freed
     }
 
@@ -668,6 +726,7 @@ final class VoicevoxDiskCacheStore {
     func removeAll() {
         writeFence.lock(); defer { writeFence.unlock() }
         writeSerial &+= 1; removedAllSerial = writeSerial; removedNovelSerial.removeAll()
+        trimIndexedNovelID = nil; trimChapterDurations.removeAll()
         try? fileManager.removeItem(at: rootDirectory)
         lock.lock()
         listings.removeAll()

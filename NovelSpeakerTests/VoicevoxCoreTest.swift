@@ -796,3 +796,90 @@ final class IrodoriPlanningSignatureMemoTest: XCTestCase {
         XCTAssertEqual(memo.signature(for: key, now: { 101 }) { "new" }, "new")
     }
 }
+
+final class IrodoriBackgroundPrefetchReuseTest: XCTestCase {
+    func testGPUOnlyAudioCountsAtLockAndPreventsUnnecessaryCPUReservation() {
+        let gpu = VoicevoxDiskCacheStore.key(text: "同じ文。", preparedIrodoriSignature: "same-voice-and-model")
+        let cpu = VoicevoxDiskCacheStore.cpuKey(fromGPUKey: gpu)
+        var probes: [String] = []
+        let bytes = VoicevoxDiskCacheStore.firstIrodoriPrefetchHit(gpuKey: gpu, usesCPU: true, canReuseGPU: true) {
+            probes.append($0)
+            return $0 == gpu ? 48_044 : nil
+        }
+        XCTAssertEqual(bytes, 48_044)
+        XCTAssertEqual(probes, [cpu, gpu])
+    }
+
+    func testReuseDoesNotCrossVoicesModelsOrForegroundRoutes() {
+        let gpu = VoicevoxDiskCacheStore.key(text: "同じ文。", preparedIrodoriSignature: "voice-and-model-a")
+        let other = VoicevoxDiskCacheStore.key(text: "同じ文。", preparedIrodoriSignature: "voice-or-model-b")
+        let cpu = VoicevoxDiskCacheStore.cpuKey(fromGPUKey: gpu)
+        XCTAssertNil(VoicevoxDiskCacheStore.firstIrodoriPrefetchHit(gpuKey: gpu, usesCPU: true, canReuseGPU: true) {
+            $0 == other ? 48_044 : nil
+        })
+        XCTAssertNil(VoicevoxDiskCacheStore.firstIrodoriPrefetchHit(gpuKey: gpu, usesCPU: true, canReuseGPU: false) {
+            $0 == gpu ? 48_044 : nil
+        })
+        XCTAssertNil(VoicevoxDiskCacheStore.firstIrodoriPrefetchHit(gpuKey: gpu, usesCPU: false, canReuseGPU: false) {
+            $0 == cpu ? 48_044 : nil
+        })
+        XCTAssertEqual(VoicevoxDiskCacheStore.firstIrodoriPrefetchHit(gpuKey: gpu, usesCPU: true, canReuseGPU: true) {
+            $0 == gpu ? 48_044 : 96_044
+        }, 96_044)
+    }
+
+    func testIndexedGPUAudioIsReadyWithoutLoadingAnAudioFile() throws {
+        let provider = VoicevoxAudioProvider()
+        let novel = "prefetch-cache-test-" + UUID().uuidString
+        let store = VoicevoxDiskCacheStore.shared
+        defer { store.remove(novelID: novel) }
+        let key = VoicevoxDiskCacheStore.key(text: "読み上げ。", preparedIrodoriSignature: "fixture")
+        provider.setDiskCacheContext(novelID: novel, chapterNumber: 1)
+        let fakeBytes = Data([0x10, 0x20])
+        try store.store(novelID: novel, chapterNumber: 1, key: key, data: fakeBytes,
+                        durationSeconds: 12.5, area: .permanent)
+        XCTAssertNil(provider.prefetchedDuration(key: key, includeDisk: false))
+        XCTAssertEqual(VoicevoxDiskCacheStore.firstIrodoriPrefetchHit(gpuKey: key, usesCPU: true, canReuseGPU: true) {
+            provider.prefetchedDuration(key: $0, includeDisk: true)
+        }, 12.5)
+        store.remove(novelID: novel)
+        XCTAssertNil(provider.prefetchedDuration(key: key, includeDisk: true))
+    }
+
+    func testRepeatedProgressDoesNotScanButBlockSwitchAndLockRevisionDo() {
+        var cadence = IrodoriPrefetchCadence()
+        let session = VoicevoxSynthesisSession(generation: 1, playbackID: UUID())
+        func scan(_ now: Double, block: Int = 2, revision: UInt64 = 4, progress: Bool = true,
+                  freshSession: VoicevoxSynthesisSession? = nil) -> Bool {
+            cadence.shouldScan(session: freshSession ?? session, block: block, route: (true, revision, false),
+                               now: now, fromProgress: progress)
+        }
+        XCTAssertTrue(scan(10, progress: false))
+        for hundredth in 1..<100 { XCTAssertFalse(scan(10 + Double(hundredth) / 100)) }
+        XCTAssertTrue(scan(11))
+        XCTAssertFalse(scan(11.05))
+        XCTAssertTrue(scan(11.1, block: 3))
+        XCTAssertTrue(scan(11.2, block: 3, revision: 5))
+        XCTAssertTrue(scan(11.3, block: 3, revision: 5, freshSession: .init(generation: 1, playbackID: UUID())))
+        XCTAssertTrue(scan(11.4, block: 3, revision: 5, progress: false))
+    }
+
+    func testForegroundAndLockShareCadenceWithoutDelayingShortBlocks() {
+        var cadence = IrodoriPrefetchCadence()
+        let session = VoicevoxSynthesisSession(generation: 2, playbackID: UUID())
+        func scan(_ now: Double, block: Int = 0, route: (Bool, UInt64, Bool) = (false, 1, true),
+                  progress: Bool = true) -> Bool {
+            cadence.shouldScan(session: session, block: block, route: route, now: now, fromProgress: progress)
+        }
+        XCTAssertTrue(scan(10, progress: false))
+        XCTAssertFalse(scan(10.1))
+        XCTAssertTrue(scan(10.28, block: 1))
+        XCTAssertFalse(scan(10.38, block: 1))
+        XCTAssertTrue(scan(10.42, block: 1, route: (true, 2, false)))
+        XCTAssertFalse(scan(10.52, block: 1, route: (true, 2, false)))
+        XCTAssertFalse(scan(10.54, block: 1, route: (false, 3, false)))
+        XCTAssertTrue(scan(10.60, block: 1, route: (false, 4, true)))
+        XCTAssertFalse(scan(10.70, block: 1, route: (false, 4, true)))
+        XCTAssertTrue(scan(11.65, block: 1, route: (false, 4, true)))
+    }
+}

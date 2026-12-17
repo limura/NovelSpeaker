@@ -32,16 +32,16 @@ struct ReaderAudioColorSegment {
         return Self.fillColor(speakerKey: speakerKey, system: isSystem)
     }
 
-    private static func preparedSignature(voice: String) -> String? {
+    private static func readerSignature(voice: String) -> String? {
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
-        return IrodoriVoiceAssetStore.shared.signatureIfPrepared(voiceIdentifier: voice)
+        return IrodoriVoiceAssetStore.shared.signatureForReaderColors(voiceIdentifier: voice)
         #else
         return nil
         #endif
     }
     static func resolvingPreparedKeys(_ segments: [Self],
                                       usesForegroundCPU: Bool = VoicevoxDiskCacheStore.usesIrodoriCPUInForeground,
-                                      signatureForVoice: (String) -> String? = preparedSignature) -> [Self] {
+                                      signatureForVoice: (String) -> String? = readerSignature) -> [Self] {
         var signatures: [String: String] = [:]
         var attempted: Set<String> = []
         return segments.map { original in
