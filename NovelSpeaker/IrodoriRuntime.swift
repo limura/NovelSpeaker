@@ -225,7 +225,75 @@ enum IrodoriTrace {
 #endif
 
 
+/// Advisory only: audio about to be played or written must still use the
+/// freshly validated identity. Expiry also picks up out-of-band file changes.
+final class IrodoriPlanningSignatureMemo: @unchecked Sendable {
+    struct Key: Hashable {
+        let voice: String?
+        let revision: String
+        let model: String
+        let reference: String
+        let instructions: String
+        let steps: Int
+
+        init(voiceIdentifier: String?, configuration: IrodoriConfiguration) {
+            voice = voiceIdentifier
+            revision = configuration.revision
+            model = configuration.model
+            reference = configuration.reference
+            instructions = configuration.instructions
+            steps = configuration.v5Steps
+        }
+    }
+    private let lock = NSLock()
+    private var entries: [Key: (signature: String, until: TimeInterval)] = [:]
+    private var generation: UInt64 = 0
+
+    func invalidate() {
+        lock.lock()
+        generation &+= 1
+        entries.removeAll(keepingCapacity: true)
+        lock.unlock()
+    }
+
+    func signature(for key: Key, now: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                   resolve: () -> String) -> String {
+        let time = now()
+        lock.lock()
+        if let entry = entries[key], time < entry.until {
+            lock.unlock()
+            return entry.signature
+        }
+        let resolutionGeneration = generation
+        lock.unlock()
+        // The resolver can read disk or refresh Realm. Never call under this lock.
+        let signature = resolve()
+        let until = time + 3
+        lock.lock(); defer { lock.unlock() }
+        if resolutionGeneration == generation {
+            if entries[key] == nil, entries.count >= 64 { entries.removeAll(keepingCapacity: true) }
+            entries[key] = (signature, until)
+        }
+        return signature
+    }
+}
+
 enum IrodoriVoiceIdentity {
+    private static let planningMemo = IrodoriPlanningSignatureMemo()
+
+    static func invalidatePlanningSignatures() { planningMemo.invalidate() }
+
+    static func planningSignature(voiceIdentifier: String?) -> String {
+        #if !os(watchOS) && !targetEnvironment(macCatalyst)
+        let configuration = IrodoriConfiguration.current
+        return planningMemo.signature(for: .init(voiceIdentifier: voiceIdentifier, configuration: configuration)) {
+            IrodoriVoiceAssetStore.shared.signature(voiceIdentifier: voiceIdentifier, configuration: configuration)
+        }
+        #else
+        return signature(voiceIdentifier: voiceIdentifier)
+        #endif
+    }
+
     static func signature(voiceIdentifier: String? = nil) -> String {
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
         return IrodoriVoiceAssetStore.shared.signature(voiceIdentifier: voiceIdentifier)
@@ -530,6 +598,16 @@ final class IrodoriRuntime: @unchecked Sendable {
     static var supportsCPUPlaybackOnDevice: Bool { devicePlaybackMode == .gpuWithBackgroundCPU }
     static var isCPUOnlyPlaybackDevice: Bool { devicePlaybackMode == .cpuOnly }
     static let mfCPUModelSHA256 = "4f490910588f6ca63165a397c822f7435d438830bbcbb68b36682c96b163d507"
+    static let pdd4CPUModelSHA256 = "33b87bec3b9bcc7d777b7ecdaebd2b987584883098e119949f9aaf40cb3ad25d"
+    static let pdd2CPUModelSHA256 = "de80a83609274d9808ea59ddcafdf5ec6208b5e7c73aa273493a7b4250f59976"
+    static let pddDecoder = "w384-48k"
+    static func pddSteps(modelSHA256: String) -> Int? {
+        switch modelSHA256 {
+        case pdd4CPUModelSHA256: return 4
+        case pdd2CPUModelSHA256: return 2
+        default: return nil
+        }
+    }
     static let captionCPUModelSHA256 = "aa211fe4f6da4f21fedf19099e4b468c06401aedf633d9c382dc88933c45e0f3"
     static func routesPlaybackToCPU(foreground: Bool, supportsBackgroundCPU: Bool, isSE2Probe: Bool) -> Bool {
         isSE2Probe || (!foreground && supportsBackgroundCPU)
@@ -553,6 +631,33 @@ final class IrodoriRuntime: @unchecked Sendable {
     private let measurementSession = UUID().uuidString
     private var monitor: DispatchSourceTimer?
     private var lastCPUSample: (time: Double, seconds: Double)?
+    #if DEBUG
+    static let prefetchLogProbeEnabledKey = "Irodori.Debug.PrefetchLogProbeEnabled"
+    static let prefetchDetailLogDisabledKey = "Irodori.Debug.PrefetchDetailLogDisabled"
+    // Accessed only by the two UIKit lifecycle observers on the main queue.
+    private var prefetchLogProbeStart: (wall: TimeInterval, cpu: Double, date: Date, logging: Bool, lowPower: Bool)?
+    private func beginPrefetchLogProbe() {
+        guard UserDefaults.standard.bool(forKey: Self.prefetchLogProbeEnabledKey),
+              let cpu = ProcessCPUClock.totalCPUSeconds() else { return }
+        prefetchLogProbeStart = (ProcessInfo.processInfo.systemUptime, cpu, Date(),
+                                 !UserDefaults.standard.bool(forKey: Self.prefetchDetailLogDisabledKey),
+                                 ProcessInfo.processInfo.isLowPowerModeEnabled)
+    }
+    private func endPrefetchLogProbe() {
+        guard let start = prefetchLogProbeStart else { return }
+        prefetchLogProbeStart = nil
+        let elapsed = ProcessInfo.processInfo.systemUptime - start.wall
+        guard elapsed > 0, let cpu = ProcessCPUClock.totalCPUSeconds(), cpu >= start.cpu else { return }
+        let used = cpu - start.cpu
+        record([
+            "event": "prefetch_log_ab_sample",
+            "start_date": ISO8601DateFormatter().string(from: start.date),
+            "elapsed_seconds": elapsed, "process_cpu_seconds": used,
+            "mean_process_cpu_percent": used / elapsed * 100,
+            "prefetch_detail_log_enabled": start.logging, "low_power_mode": start.lowPower
+        ])
+    }
+    #endif
     private init() {
         // Initial state is synchronized with UIKit before any queue work can start.
         if Thread.isMainThread { foreground = UIApplication.shared.applicationState == .active }
@@ -561,6 +666,10 @@ final class IrodoriRuntime: @unchecked Sendable {
             observers.append(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.setForeground(false) })
         }
         observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in self?.setForeground(true) })
+        #if DEBUG
+        observers.append(NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in self?.beginPrefetchLogProbe() })
+        observers.append(NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in self?.endPrefetchLogProbe() })
+        #endif
         observers.append(NotificationCenter.default.addObserver(forName: StorefrontFeaturePolicy.changed, object: nil, queue: .main) { [weak self] _ in
             if StorefrontFeaturePolicy.isRestricted { self?.cancel() }
         })
@@ -664,13 +773,19 @@ final class IrodoriRuntime: @unchecked Sendable {
         } catch {
             throw IrodoriCPUPlaybackFailure(reason: error.localizedDescription)
         }
-        // This rollout admits only the exact in-app v5 artifacts. Unsupported
-        // imports and broken models stop instead of substituting a voice.
+        // CPU accepts the built-in models or a verified, installed signed addition.
+        // Metadata alone must not enable a new model in the background.
         let supportedHashes = isSE2 ? [Self.mfCPUModelSHA256]
             : [Self.captionCPUModelSHA256, Self.mfCPUModelSHA256]
-        guard supportedHashes.contains(input.modelSHA256) else {
+        let builtInPDD = Self.pddSteps(modelSHA256: input.modelSHA256)
+        let signed: IrodoriModelCatalog.Entry?
+        if builtInPDD == nil && !supportedHashes.contains(input.modelSHA256) {
+            signed = await IrodoriModelInstaller.shared.signedPlaybackEntry(forHash: input.modelSHA256, selectedPath: configuration.model)
+        } else { signed = nil }
+        let pddSteps = builtInPDD ?? signed?.pddSteps
+        guard pddSteps != nil || supportedHashes.contains(input.modelSHA256) || signed != nil else {
             let message = isSE2
-                ? NSLocalizedString("IrodoriSE2PlaybackRequiresMF", value: "Select the Irodori-TTS v5 Small-MF Q8_0 model to preview voices or read aloud on this device.", comment: "Irodori CPU playback")
+                ? NSLocalizedString("IrodoriSE2PlaybackRequiresMF", value: "Select PDD4, PDD2, or an installed v5 Small-MF model to preview voices or read aloud on this device.", comment: "Irodori CPU playback")
                 : NSLocalizedString("IrodoriCPUUnsupportedModel", value: "This Irodori-TTS model cannot be used for background synthesis on this device.", comment: "Irodori CPU playback")
             throw IrodoriCPUPlaybackFailure(reason: message)
         }
@@ -692,6 +807,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                 queue.async {
                     let startedAt = ProcessInfo.processInfo.systemUptime
                     let startedCPU = ProcessCPUClock.totalCPUSeconds()
+                    let startedThreadCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
                     self.lock.lock()
                     self.cpuCancellation = token
                     if self.playbackLifecycleRevision != route.revision { token.cancel() }
@@ -702,7 +818,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                         self.lock.unlock()
                     }
                     let work = IrodoriCPUWork(token, self.backgroundBudget, useBudget: !route.foreground, keepWorking: keepWorking)
-                    let modelKind = input.modelSHA256 == Self.mfCPUModelSHA256 ? "v5_small_mf_q8_0" : "v5_small_q4_k"
+                    let modelKind = pddSteps.map { "v5_small_pdd\($0)_q8_0" } ?? (input.modelSHA256 == Self.mfCPUModelSHA256 ? "v5_small_mf_q8_0" : "v5_small_q4_k")
                     var metrics: [String: Any] = [
                         "event": route.foreground ? "cpu_foreground_attempt" : "cpu_background_attempt",
                         "model_kind": modelKind, "steps": input.playbackSteps,
@@ -723,6 +839,10 @@ final class IrodoriRuntime: @unchecked Sendable {
                         if let reason = work.stopReason { metrics["budget_stop_reason"] = reason }
                         if let startedCPU, let finishedCPU = ProcessCPUClock.totalCPUSeconds() {
                             metrics["process_cpu_seconds"] = max(0, finishedCPU - startedCPU)
+                        }
+                        let finishedThreadCPU = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+                        if startedThreadCPU > 0, finishedThreadCPU >= startedThreadCPU {
+                            metrics["synthesis_thread_cpu_seconds"] = Double(finishedThreadCPU - startedThreadCPU) / 1_000_000_000
                         }
                         self.record(metrics)
                     }
@@ -753,7 +873,9 @@ final class IrodoriRuntime: @unchecked Sendable {
                             var model: OpaquePointer?
                             var diagnostic: UnsafePointer<CChar>?
                             let status = work.measure("load") {
-                                input.model.path.withCString { nsirodori_cpu_open_with_diagnostic($0, &model, &diagnostic) }
+                                input.model.path.withCString { path in
+                                    return nsirodori_cpu_open_with_diagnostic(path, &model, &diagnostic)
+                                }
                             }
                             if let diagnostic { metrics["load_failure_category"] = String(cString: diagnostic) }
                             do { try check(status, "load") } catch {
@@ -776,7 +898,7 @@ final class IrodoriRuntime: @unchecked Sendable {
                                     chunk.text.withCString { message in
                                         input.instructions.withCString { style in
                                             referenceHash.withCString { voiceHash in
-                                                nsirodori_cpu_prepare(self.cpuModel, ref, voiceHash, message, style, 1, Int32(input.playbackSteps), checkpoint, context, &plan, &frames)
+                                                nsirodori_cpu_prepare(self.cpuModel, ref, voiceHash, message, style, 1, pddSteps == nil ? Int32(input.playbackSteps) : 0, checkpoint, context, &plan, &frames)
                                             }
                                         }
                                     }
@@ -821,7 +943,18 @@ final class IrodoriRuntime: @unchecked Sendable {
                     } catch {
                         metrics["outcome"] = error is CancellationError ? "cancelled" : "failed"
                         metrics["last_phase"] = work.phase
-                        continuation.resume(throwing: error)
+                        let currentRoute = self.playbackRoute
+                        let preserveForLock = error is CancellationError && isSE2 && !requiresForeground &&
+                            referenceOverride == nil && route.foreground && !currentRoute.foreground &&
+                            currentRoute.revision == route.revision &+ 1 && self.cpuModel != nil &&
+                            self.loadedCPUModel == input.modelSHA256 &&
+                            IrodoriConfiguration.current.revision == configuration.revision
+                        if preserveForLock {
+                            metrics["model_retained_for_lock"] = true
+                            continuation.resume(throwing: BufferedModelPreservingCancellation())
+                        } else {
+                            continuation.resume(throwing: error)
+                        }
                     }
                 }
             }
@@ -845,7 +978,7 @@ final class IrodoriRuntime: @unchecked Sendable {
         catch { throw IrodoriFailure(message: error.localizedDescription) }
         if let referenceOverride {
             let hash = try IrodoriVoiceAssetStore.streamHash(referenceOverride, maximum: IrodoriVoiceAssetStore.maximumVoiceBytes)
-            input = .init(model: input.model, modelSHA256: input.modelSHA256, voice: referenceOverride, voiceSHA256: hash, instructions: input.instructions, signature: input.signature, isV5: input.isV5, playbackSteps: input.playbackSteps)
+            input = .init(model: input.model, modelSHA256: input.modelSHA256, voice: referenceOverride, voiceSHA256: hash, instructions: input.instructions, signature: input.signature, isV5: input.isV5, playbackSteps: input.playbackSteps, pdd: input.pdd)
         }
         let resolvedInput = input
         let literalV5Brackets = input.isV5 && generation == nil && referenceOverride == nil
@@ -944,7 +1077,11 @@ final class IrodoriRuntime: @unchecked Sendable {
                         try irodoriChecked(speech_request_set_string(req, SPEECH_OPT_VOICE, voiceName))
                         let captionKey = generation != nil && resolvedInput.isV5 ? SPEECH_OPT_VOICE_CAPTION : SPEECH_OPT_INSTRUCTIONS
                         try irodoriChecked(speech_request_set_string(req, captionKey, resolvedInput.instructions))
-                        try irodoriChecked(speech_request_set_int(req, SPEECH_OPT_STEPS, generation?.steps ?? resolvedInput.playbackSteps))
+                        if resolvedInput.pdd {
+                            try irodoriChecked(speech_request_set_string(req, SPEECH_OPT_CODEC_DECODER, Self.pddDecoder))
+                        } else {
+                            try irodoriChecked(speech_request_set_int(req, SPEECH_OPT_STEPS, generation?.steps ?? resolvedInput.playbackSteps))
+                        }
                         try irodoriChecked(speech_request_set_int(req, SPEECH_OPT_SEED, generation?.seed ?? 1))
                         if let speed = generation?.speed { try irodoriChecked(speech_request_set_float(req, SPEECH_OPT_SPEED, speed)) }
                         if let weight = generation?.captionWeight { try irodoriChecked(speech_request_set_float(req, resolvedInput.isV5 ? SPEECH_OPT_CFG_SCALE_VOICE_CAPTION : SPEECH_OPT_CFG_SCALE_INSTRUCTIONS, weight)) }
@@ -1060,10 +1197,10 @@ final class IrodoriRuntime: @unchecked Sendable {
         }, onCancel: { cancellation.cancel() })
     }
 
-    static func validateSE2CaptionParameters(_ generation: IrodoriVoiceGenerationParameters) throws {
+    static func validateSE2CaptionParameters(_ generation: IrodoriVoiceGenerationParameters, pddSteps: Int? = nil) throws {
         try generation.validate()
         guard !generation.caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-              (8...40).contains(generation.steps), generation.speed == nil, generation.captionWeight == nil else {
+              (pddSteps.map { Int64($0) == generation.steps } ?? (8...40).contains(generation.steps)), generation.speed == nil, generation.captionWeight == nil else {
             throw IrodoriFailure(message: NSLocalizedString("IrodoriVoice_CheckFields", comment: ""))
         }
     }
@@ -1077,8 +1214,8 @@ final class IrodoriRuntime: @unchecked Sendable {
         }
     }
 
-    func generateSE2CaptionVoiceCPU(_ generation: IrodoriVoiceGenerationParameters, modelURL: URL) async throws -> Data {
-        try Self.validateSE2CaptionParameters(generation)
+    func generateSE2CaptionVoiceCPU(_ generation: IrodoriVoiceGenerationParameters, modelURL: URL, pddSteps: Int? = nil) async throws -> Data {
+        try Self.validateSE2CaptionParameters(generation, pddSteps: pddSteps)
         return try await withSE2ForegroundVoiceCPU { cancellation in
             let started = ProcessInfo.processInfo.systemUptime
             let context = Unmanaged.passUnretained(cancellation).toOpaque()
@@ -1091,7 +1228,7 @@ final class IrodoriRuntime: @unchecked Sendable {
             let prepared = generation.caption.withCString { caption in
                 generation.text.withCString { text in
                     nsirodori_cpu_prepare_caption(engine, caption, text, UInt64(generation.seed),
-                        Int32(generation.steps), Self.captionCPUCheckpoint, context, &plan)
+                        pddSteps == nil ? Int32(generation.steps) : 0, Self.captionCPUCheckpoint, context, &plan)
                 }
             }
             try Self.checkVoiceCPU(prepared, cancellation: cancellation)

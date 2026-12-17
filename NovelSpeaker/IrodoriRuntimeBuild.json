@@ -1,19 +1,19 @@
 {
-  "version": "0.18.0",
-  "speech_commit": "88790e3c3e4b7879bbc090d9d524b5a499ddf9a3",
+  "version": "0.19.0",
+  "speech_commit": "c659394d7bcd912fd7e0c8721c42e3c39e428670",
   "ggml_commit": "2e0321200c448d94b3528ff69e432125967a8430",
   "patches": [
     "native_audio/irodori/metal-partial-allocation-cleanup.patch"
   ],
   "diagnostics_revision": "none",
-  "source_lock_sha256": "bb41aa7edaceae0f6974d400bdb0d6a605c49f7c640e45aa61b59fa78f0e0431",
-  "audio_semantics": "upstream 0.18.0; owned Metal partial-allocation failure cleanup only",
+  "source_lock_sha256": "71531395c4b8e040ae31df9d965a4ea13b5b6f025260be1460fcc8aa3b30c3e6",
+  "audio_semantics": "upstream 0.19.0; owned Metal partial-allocation failure cleanup only",
   "artifacts": {
-    "Frameworks/SpeechRuntime.xcframework/Info.plist": "089b66b3e9f3974ec3d2926ea2d19a08ed7413a1d4fffa7f4b0571e102b7782b",
-    "Frameworks/SpeechRuntime.xcframework/ios-arm64/Headers/speech.h": "9a3ab939c1d87e2db471bcb4e60a05e05331056ed231e655a6bd56059a28ae01",
-    "Frameworks/SpeechRuntime.xcframework/ios-arm64/libSpeechRuntime.a": "eea3e1b924dc984c1a418e36dfc81dd5809a5e752836837f709dae2117bdb228",
-    "Frameworks/SpeechRuntime.xcframework/ios-arm64-simulator/Headers/speech.h": "9a3ab939c1d87e2db471bcb4e60a05e05331056ed231e655a6bd56059a28ae01",
-    "Frameworks/SpeechRuntime.xcframework/ios-arm64-simulator/libSpeechRuntime.a": "7f12e02f64e54780218516c22a93770410e0ef6782beadd6948aaa52f9b87f05",
+    "Frameworks/SpeechRuntime.xcframework/Info.plist": "7898ad8e6674284d62f0807db6106812deb5efddbe8909600214cfd2a8782921",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64/Headers/speech.h": "596be1db83d4fbed976bc1423aea7b724d21bc87beedf13dda19ea040455b3bc",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64/libSpeechRuntime.a": "41815cb09d193fc8cb5cee48ddf99606088b79c41f1e41b5e3c410cb71bbc73a",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64-simulator/Headers/speech.h": "596be1db83d4fbed976bc1423aea7b724d21bc87beedf13dda19ea040455b3bc",
+    "Frameworks/SpeechRuntime.xcframework/ios-arm64-simulator/libSpeechRuntime.a": "a96ebaf84f3045e14d93135576e803fb92460e6809cc639cd428a94a5124bcc3",
     "MetalResources/iphoneos/default.metallib": "194d4630d813016b88d865911a4c224d325935119b65a278db27830527508652",
     "MetalResources/iphoneos/ggml-tensor.metallib": "0a3f2b884fe9079add75c102c5d17c87c7f4882a5b2eb949353dff2b5cfbdd1e",
     "MetalResources/iphonesimulator/default.metallib": "9a77062f230e22c9faaf3c11e34064c6c9f0758a9055de8e6e28d92da330aafa",

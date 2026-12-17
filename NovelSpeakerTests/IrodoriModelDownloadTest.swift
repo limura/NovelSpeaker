@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 import Foundation
 @testable import NovelSpeaker
@@ -13,7 +14,10 @@ final class IrodoriModelDownloadTest: XCTestCase {
         private var stopped=false
         static func configure(_ value:Scenario) {lock.lock();scenario=value;requests=[];lock.unlock()}
         static func recorded()->[URLRequest] {lock.lock();defer {lock.unlock()};return requests}
-        override class func canInit(with request:URLRequest)->Bool {request.url?.host == "models.test.invalid"}
+        override class func canInit(with request:URLRequest)->Bool {
+            request.url?.host == "models.test.invalid" ||
+                (request.url?.host == "huggingface.co" && request.url?.lastPathComponent == "signed-transfer-fixture.gguf")
+        }
         override class func canonicalRequest(for request:URLRequest)->URLRequest {request}
         override func startLoading() {
             Self.lock.lock();let value=Self.scenario;Self.requests.append(request);Self.lock.unlock()
@@ -38,7 +42,7 @@ final class IrodoriModelDownloadTest: XCTestCase {
     private var root:URL!
     private var bytes:Data!
     private var entry:IrodoriModelCatalog.Entry!
-    private let context=IrodoriModelCatalog.Context(runtime:"0.18.0",commit:IrodoriModelCatalog.speechCommit,iosMajor:18,gpuFamily:7)
+    private let context=IrodoriModelCatalog.Context(runtime:"0.19.0",commit:IrodoriModelCatalog.speechCommit,iosMajor:18,gpuFamily:7)
     override func setUpWithError() throws {
         root=FileManager.default.temporaryDirectory.appendingPathComponent("download-test-"+UUID().uuidString);try FileManager.default.createDirectory(at:root,withIntermediateDirectories:false)
         bytes=IrodoriVoiceRegistrationUITestFixture.gguf(voice:false)+Data(repeating:7,count:65536)
@@ -57,11 +61,11 @@ final class IrodoriModelDownloadTest: XCTestCase {
     private func catalog()->IrodoriModelCatalog {.init(version:IrodoriModelCatalog.catalogVersion,requirements:IrodoriModelCatalog.embedded.requirements,models:[entry])}
     func testOldRuntimeOrCommitCannotUseUpgradedCatalog() throws {
         let catalog = IrodoriModelCatalog.embedded
-        XCTAssertEqual(IrodoriVoiceAssetStore.runtimeVersion, "0.18.0")
+        XCTAssertEqual(IrodoriVoiceAssetStore.runtimeVersion, "0.19.0")
         XCTAssertEqual(catalog.requirements.runtime, IrodoriVoiceAssetStore.runtimeVersion)
-        XCTAssertEqual(catalog.requirements.speechCommit, "88790e3c3e4b7879bbc090d9d524b5a499ddf9a3")
+        XCTAssertEqual(catalog.requirements.speechCommit, "c659394d7bcd912fd7e0c8721c42e3c39e428670")
         try catalog.validate(context: context)
-        let oldRuntime = IrodoriModelCatalog.Context(runtime:"0.15.0",commit:context.commit,iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
+        let oldRuntime = IrodoriModelCatalog.Context(runtime:"0.18.0",commit:context.commit,iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
         XCTAssertThrowsError(try catalog.validate(context: oldRuntime))
         let oldCommit = IrodoriModelCatalog.Context(runtime:context.runtime,commit:"a72f1bbedd50e293d5b3f4c2bf0fb44ec003227d",iosMajor:context.iosMajor,gpuFamily:context.gpuFamily)
         XCTAssertThrowsError(try catalog.validate(context: oldCommit))
@@ -95,6 +99,19 @@ final class IrodoriModelDownloadTest: XCTestCase {
             _ = try await install.download(entry)
             XCTFail("Layout 4 must not be installed as a layout 2 model")
         } catch ModelFailure.format { }
+    }
+
+    func testPDDLicenseHeadingDoesNotChangeExistingConsent() throws {
+        let entries = IrodoriModelCatalog.embedded.models
+        let regular = try XCTUnwrap(entries.first { $0.expectedLayout == 4 })
+        XCTAssertEqual(regular.displayedLicenseTitle, regular.license.title)
+        for pdd in entries.filter({ $0.pddSteps != nil }) {
+            XCTAssertEqual(pdd.license.title, regular.license.title)
+            XCTAssertNotEqual(pdd.displayedLicenseTitle, pdd.license.title)
+            XCTAssertTrue(pdd.displayedLicenseTitle.contains("Apache-2.0"))
+            let originalConsent = IrodoriVoiceAssetStore.digest(Data((pdd.sha256 + "|" + pdd.license.digest).utf8))
+            XCTAssertEqual(pdd.consentKey, originalConsent)
+        }
     }
 
     func testV5CatalogAndStepsStaySeparateFromSmallMF() throws {
@@ -329,8 +346,8 @@ final class IrodoriModelDownloadTest: XCTestCase {
     }
     func testEmbeddedQuantizationsAndExactRemoteAllowlist() throws {
         let catalog = IrodoriModelCatalog.embedded
-        XCTAssertEqual(catalog.models.map(\.id), ["irodori-small-mf-v4.1-q4_k", "irodori-small-mf-v4.1-q5_k", "irodori-small-mf-v4.1-q6_k", "irodori-small-mf-v4.1-q8_0", "irodori-small-mf-v4.1-f16", "irodori-small-v5-q4_k", "irodori-small-mf-v5-q8_0"])
-        XCTAssertEqual(catalog.models.map(\.bytes), [863926048, 949728032, 1040893024, 1207133984, 1920321792, 1114537056, 1647491296])
+        XCTAssertEqual(catalog.models.map(\.id), ["irodori-small-mf-v4.1-q4_k", "irodori-small-mf-v4.1-q5_k", "irodori-small-mf-v4.1-q6_k", "irodori-small-mf-v4.1-q8_0", "irodori-small-mf-v4.1-f16", "irodori-small-pdd4-v5-q8_0", "irodori-small-pdd2-v5-q8_0", "irodori-small-v5-q4_k", "irodori-small-mf-v5-q8_0"])
+        XCTAssertEqual(catalog.models.map(\.bytes), [863926048, 949728032, 1040893024, 1207133984, 1920321792, 1759757216, 1759669920, 1114537056, 1647491296])
         try catalog.validate(context: context)
         for index in catalog.models.indices {
             var mirror = catalog; mirror.models[index].url = "https://mirror.example.org/\(mirror.models[index].sha256)/model.gguf"
@@ -347,10 +364,10 @@ final class IrodoriModelDownloadTest: XCTestCase {
     }
     @MainActor func testOnlyV5IsOfferedForNewDownloadButInstalledV41IsRetained() throws {
         guard #available(iOS 16, *) else { throw XCTSkip("The model list requires iOS 16") }
-        let model = IrodoriModelCatalogViewModel()
+        let model = IrodoriModelCatalogViewModel(context: context)
         model.entries = IrodoriModelCatalog.embedded.models
         let legacy = try XCTUnwrap(model.entries.first { $0.expectedLayout == 2 })
-        let v5 = ["irodori-small-v5-q4_k", "irodori-small-mf-v5-q8_0"]
+        let v5 = ["irodori-small-pdd4-v5-q8_0", "irodori-small-pdd2-v5-q8_0", "irodori-small-v5-q4_k"]
         XCTAssertEqual(model.availableEntries.map(\.id), v5)
         XCTAssertTrue(model.downloadedEntries.isEmpty)
         model.downloaded.insert(legacy.id)
@@ -358,6 +375,10 @@ final class IrodoriModelDownloadTest: XCTestCase {
         XCTAssertEqual(model.availableEntries.map(\.id), v5)
         model.downloaded.remove(legacy.id)
         XCTAssertFalse((model.availableEntries + model.downloadedEntries).contains(legacy))
+        let mf = try XCTUnwrap(model.entries.first { $0.expectedLayout == 5 })
+        model.downloaded.insert(mf.id)
+        XCTAssertEqual(model.downloadedEntries.map(\.id), [mf.id])
+        XCTAssertEqual(model.availableEntries.map(\.id), v5)
     }
     func testOldCatalogCannotHideNewBundledQuantizations() async throws {
         let directory = root.appendingPathComponent("old-catalog")
@@ -369,6 +390,171 @@ final class IrodoriModelDownloadTest: XCTestCase {
         let accepted = await store.accept(try JSONEncoder().encode(old)); XCTAssertFalse(accepted)
         let retained = await store.catalog(); XCTAssertEqual(retained.models.map(\.id), IrodoriModelCatalog.embedded.models.map(\.id))
     }
+    private func signedFixtureEntry() throws -> IrodoriModelCatalog.Entry {
+        var example = try XCTUnwrap(IrodoriModelCatalog.embedded.models.first { $0.pddSteps == 4 })
+        example.id = "signed-test-pdd4"
+        example.sha256 = String(repeating: "a", count: 64)
+        return example
+    }
+
+    private func signedEnvelope(_ models: [IrodoriModelCatalog.Entry], sequence: UInt64,
+                                key: Curve25519.Signing.PrivateKey,
+                                requirements: IrodoriModelCatalog.Requirements = IrodoriModelCatalog.embedded.requirements) throws -> Data {
+        let catalog = IrodoriSignedModelAdditions(version: 1, sequence: sequence, requirements: requirements, models: models)
+        let payload = try JSONEncoder().encode(catalog)
+        let signature = try key.signature(for: IrodoriSignedModelAdditions.domain + payload)
+        return try JSONEncoder().encode(IrodoriSignedModelAdditions.Envelope(payload: payload, signature: signature))
+    }
+
+    func testSignedAdditionsRejectTamperingRollbackAndUnknownFormats() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        let install = IrodoriModelInstaller(root: root, context: context, signingKey: key.publicKey.rawRepresentation)
+        let sample = try signedFixtureEntry()
+        let accepted = await install.acceptSignedAdditions(try signedEnvelope([sample], sequence: 2, key: key))
+        XCTAssertTrue(accepted)
+        let unsigned = await install.acceptSignedAdditions(try JSONEncoder().encode([sample]))
+        XCTAssertFalse(unsigned)
+        let stale = await install.acceptSignedAdditions(try signedEnvelope([], sequence: 1, key: key))
+        XCTAssertFalse(stale)
+        let sameSequenceReplacement = await install.acceptSignedAdditions(try signedEnvelope([], sequence: 2, key: key))
+        XCTAssertFalse(sameSequenceReplacement)
+        let wrongKey = await install.acceptSignedAdditions(try signedEnvelope([], sequence: 3, key: .init()))
+        XCTAssertFalse(wrongKey)
+        let wrongRuntime = await install.acceptSignedAdditions(try signedEnvelope([], sequence: 3, key: key,
+            requirements: .init(runtime: "0.99.0", speechCommit: context.commit)))
+        XCTAssertFalse(wrongRuntime)
+        var altered = sample; altered.format = "gguf-future"
+        let unsupported = await install.acceptSignedAdditions(try signedEnvelope([altered], sequence: 3, key: key))
+        XCTAssertFalse(unsupported)
+        altered = sample; altered.url = altered.url.replacingOccurrences(of: altered.revision, with: "main")
+        let mutableURL = await install.acceptSignedAdditions(try signedEnvelope([altered], sequence: 3, key: key))
+        XCTAssertFalse(mutableURL)
+        altered = sample; altered.name = "Different name, same ID and hash"
+        let replacement = await install.acceptSignedAdditions(try signedEnvelope([altered], sequence: 3, key: key))
+        XCTAssertFalse(replacement)
+        altered = sample; altered.sha256 = IrodoriRuntime.pdd4CPUModelSHA256
+        let duplicatesBuiltIn = await install.acceptSignedAdditions(try signedEnvelope([altered], sequence: 3, key: key))
+        XCTAssertFalse(duplicatesBuiltIn)
+        let restarted = IrodoriModelInstaller(root: root, context: context, signingKey: key.publicKey.rawRepresentation)
+        let offers = await restarted.signedEntries()
+        XCTAssertEqual(offers.available, [sample])
+    }
+
+    func testSignedRefreshCannotReplaceCatalogWhileItsDownloadIsRunning() async throws {
+        let key = Curve25519.Signing.PrivateKey()
+        var sample = try signedFixtureEntry()
+        sample.filename = "signed-transfer-fixture.gguf"
+        sample.url = "https://huggingface.co/\(sample.repository)/resolve/\(sample.revision)/\(sample.filename)"
+        sample.bytes = UInt64(bytes.count)
+        sample.sha256 = IrodoriVoiceAssetStore.digest(bytes)
+        let descriptor = sample
+        let server = URLSessionConfiguration.ephemeral; server.protocolClasses = [Transport.self]
+        Transport.configure(.init(data: bytes, disconnect: true))
+        let install = IrodoriModelInstaller(root: root, context: context, configuration: server, signingKey: key.publicKey.rawRepresentation)
+        let accepted = await install.acceptSignedAdditions(try signedEnvelope([descriptor], sequence: 1, key: key))
+        XCTAssertTrue(accepted)
+        try await install.agree(descriptor, key: descriptor.consentKey)
+        let receiving = expectation(description: "signed transfer entered")
+        let gate = DispatchSemaphore(value: 0)
+        let update = try signedEnvelope([], sequence: 2, key: key)
+        final class First: @unchecked Sendable {
+            private let lock = NSLock()
+            private var entered = false
+            func take() -> Bool { lock.lock(); defer { lock.unlock() }; if entered { return false }; entered = true; return true }
+        }
+        let first = First()
+        let task = Task { try await install.download(descriptor) { _ in
+            if first.take() { receiving.fulfill(); _ = gate.wait(timeout: .now() + 4) }
+        } }
+        await fulfillment(of: [receiving], timeout: 3)
+        let interruptedUpdate = await install.acceptSignedAdditions(update)
+        XCTAssertFalse(interruptedUpdate)
+        let whileBusy = await install.signedEntries()
+        XCTAssertEqual(whileBusy.available, [descriptor])
+        gate.signal()
+        // Mock response deliberately stops before completing.
+        do { _ = try await task.value; XCTFail("Interrupted mock transfer unexpectedly succeeded") } catch {}
+        let afterTransfer = await install.acceptSignedAdditions(update)
+        XCTAssertTrue(afterTransfer)
+    }
+
+    func testSignedPDDAdditionInstallsAndRemainsUsableAfterRemovalFromList() async throws {
+        let fixture = URL(fileURLWithPath: "/tmp/koto-pdd-port/native-fixtures/pdd4.gguf")
+        guard FileManager.default.isReadableFile(atPath: fixture.path) else { throw XCTSkip("Local PDD Q8_0 fixture required") }
+        let key = Curve25519.Signing.PrivateKey()
+        var cpuContext = context; cpuContext.gpuFamily = 0; cpuContext.isMFCPUProbe = true
+        let install = IrodoriModelInstaller(root: root, context: cpuContext, signingKey: key.publicKey.rawRepresentation)
+        let staging = root.appendingPathComponent("ModelDownloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        let scratch = staging.appendingPathComponent("new-model.gguf")
+        try FileManager.default.copyItem(at: fixture.resolvingSymlinksInPath(), to: scratch)
+        // A different hash exercising the external-ID path, with unchanged weights.
+        let writer = try FileHandle(forWritingTo: scratch)
+        try writer.seekToEnd(); try writer.write(contentsOf: Data([0])); try writer.close()
+        var entry = try signedFixtureEntry()
+        entry.bytes += 1
+        entry.sha256 = try IrodoriVoiceAssetStore.streamHash(scratch, maximum: entry.bytes)
+        try FileManager.default.moveItem(at: scratch, to: staging.appendingPathComponent(entry.sha256 + ".part"))
+        let actualEntry = entry
+        let accepted = await install.acceptSignedAdditions(try signedEnvelope([actualEntry], sequence: 1, key: key))
+        XCTAssertTrue(accepted)
+        try await install.agree(actualEntry, key: actualEntry.consentKey)
+        let obtained = try await install.download(actualEntry)
+        let relative = try await install.relativePath(for: obtained)
+        let retired = await install.acceptSignedAdditions(try signedEnvelope([], sequence: 2, key: key))
+        XCTAssertTrue(retired)
+
+        let restarted = IrodoriModelInstaller(root: root, context: cpuContext, signingKey: key.publicKey.rawRepresentation)
+        let offers = await restarted.signedEntries()
+        XCTAssertTrue(offers.available.isEmpty)
+        XCTAssertEqual(offers.installed, [actualEntry])
+        let selected = await restarted.signedPlaybackEntry(forHash: actualEntry.sha256, selectedPath: relative)
+        XCTAssertEqual(selected, actualEntry)
+        let designEntry = await restarted.selectedPDDEntry(path: relative)
+        XCTAssertEqual(designEntry, actualEntry)
+        let verified = try await restarted.verifyInstalled(actualEntry)
+        XCTAssertEqual(verified, obtained.resolvingSymlinksInPath())
+        var wrongFamily = actualEntry
+        wrongFamily.family = "irodori-small-pdd2-v5"
+        XCTAssertThrowsError(try IrodoriModelInstaller.validateSignedFile(verified, entry: wrongFamily))
+        var engine: OpaquePointer?
+        var plan: OpaquePointer?
+        var samples: UnsafeMutablePointer<Float>?
+        var count = 0
+        defer { nsirodori_cpu_free_pcm(samples); nsirodori_cpu_discard(plan); nsirodori_cpu_close(engine) }
+        XCTAssertEqual(nsirodori_cpu_open(verified.path, &engine), NSIrodoriCPUOK)
+        XCTAssertEqual(nsirodori_cpu_prepare_caption(engine, "明るい声", "今日はよく晴れています。", 42, 0, nil, nil, &plan), NSIrodoriCPUOK)
+        XCTAssertEqual(nsirodori_cpu_render(engine, plan, nil, nil, &samples, &count), NSIrodoriCPUOK)
+        XCTAssertGreaterThan(count, 0)
+    }
+
+    func testCompletedPDDDownloadsPassProductionValidationAndPublishReceipts() async throws {
+        let fixtures = URL(fileURLWithPath: "/tmp/koto-pdd-port/native-fixtures")
+        let candidates = IrodoriModelCatalog.embedded.models.compactMap { entry in
+            entry.pddSteps.map { (entry, fixtures.appendingPathComponent("pdd\($0).gguf")) }
+        }
+        guard candidates.count == 2, candidates.allSatisfy({ FileManager.default.isReadableFile(atPath: $0.1.path) }) else {
+            throw XCTSkip("Local PDD Q8_0 fixtures required")
+        }
+        let staging = root.appendingPathComponent("ModelDownloads", isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        for (entry, file) in candidates {
+            var route = context
+            if entry.pddSteps == 4 {
+                route.gpuFamily = 0
+                route.isMFCPUProbe = true
+            }
+            let install = IrodoriModelInstaller(root: root, context: route)
+            try await install.agree(entry, key: entry.consentKey)
+            let part = staging.appendingPathComponent(entry.sha256 + ".part")
+            try FileManager.default.copyItem(at: file.resolvingSymlinksInPath(), to: part)
+            let final = try await install.download(entry)
+            let verified = try await install.verifyInstalled(entry)
+            XCTAssertEqual(final.resolvingSymlinksInPath(), verified)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: part.path))
+        }
+    }
+
     func testExistingV5MFNativeModelCapabilities() throws {
         let file = URL(fileURLWithPath: "/tmp/Task2IrodoriV5MF.gguf")
         guard FileManager.default.fileExists(atPath: file.path) else { throw XCTSkip("Dedicated local v5 Small-MF fixture required") }

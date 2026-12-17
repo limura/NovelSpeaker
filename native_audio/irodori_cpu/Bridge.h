@@ -28,7 +28,7 @@ NSIrodoriCPUStatus nsirodori_cpu_prepare(NSIrodoriCPUEngine *engine, const char 
                                        const char *text, const char *style, uint64_t seed, int steps,
                                        NSIrodoriCPUCheckpoint checkpoint, void *context,
                                        NSIrodoriCPUPlan **out, int *frames);
-// Caption conditions an unreferenced normal v5 voice; it is not the style prompt.
+// PDD uses steps=0 (the model-fixed value). Caption describes an unreferenced voice.
 NSIrodoriCPUStatus nsirodori_cpu_prepare_caption(NSIrodoriCPUEngine *engine, const char *caption,
                                                const char *text, uint64_t seed, int steps,
                                                NSIrodoriCPUCheckpoint checkpoint, void *context,

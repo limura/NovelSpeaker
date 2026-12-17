@@ -7,7 +7,7 @@ out="${SCRIPT_OUTPUT_FILE_0:?}"
 root="$(dirname "$out")/IrodoriCPUWork"
 mkdir -p "$root"
 cd "$here"
-fingerprint="$({ find upstream ggml -type f -print | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done; shasum -a 256 Bridge.mm Bridge.h apple.patch trim.patch engine.sha256 build-app-library.sh; xcrun clang++ --version; printf '%s\n' "$PLATFORM_NAME" "$SDKROOT" "$IPHONEOS_DEPLOYMENT_TARGET"; } | shasum -a 256)"
+fingerprint="$({ find upstream ggml -type f -print | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done; shasum -a 256 Bridge.mm Bridge.h apple.patch trim.patch pdd.patch engine.sha256 build-app-library.sh; xcrun clang++ --version; printf '%s\n' "$PLATFORM_NAME" "$SDKROOT" "$IPHONEOS_DEPLOYMENT_TARGET"; } | shasum -a 256)"
 if [[ -s "$out" && -f "$root/stamp" && "$fingerprint" == "$(cat "$root/stamp")" ]]; then exit 0; fi
 tmp="$(mktemp -d "$root/build.XXXXXX")"
 trap 'rm -rf "$tmp"' EXIT
@@ -17,6 +17,7 @@ cp ggml/*.h "$tmp/gpu-src/ggml/"
 (cd "$tmp/cpu"
  for patch in apple trim; do git apply --no-index "$here/$patch.patch"; done
  shasum -a 256 -c "$here/engine.sha256" >/dev/null
+ git apply --no-index "$here/pdd.patch"
  # The caller is serial and single-threaded. If the BLAS setting unexpectedly
  # changes, propagate an error through the C boundary instead of killing the app.
  sed -i '' 's/if (!pinned) std::terminate();/if (!pinned) throw std::runtime_error("CPU BLAS thread setting unavailable");/' src/kernels/plain.cpp)

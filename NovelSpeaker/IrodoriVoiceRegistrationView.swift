@@ -436,11 +436,11 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
     private static let cleanupPreviousDrafts: Void = { removeAbandonedDrafts(in: FileManager.default.temporaryDirectory) }()
     private static func removePreviousProcessDrafts() { _ = cleanupPreviousDrafts }
     var canGenerate: Bool {
-        guard !busy, let caps = capabilities, caps.withoutReference, caps.seed, caps.steps, let seed = Int64(seed), !caps.caption || !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard !busy, let caps = capabilities, caps.withoutReference, caps.seed, caps.canGenerateWithSteps, let seed = Int64(seed), !caps.caption || !caption.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
         let parameters = IrodoriVoiceGenerationParameters(caption: caps.caption ? caption : "", text: sampleText, seed: seed,
-            steps: Int64(steps), speed: caps.speed == nil ? nil : 1, captionWeight: caps.captionWeight == nil ? nil : captionWeight)
+            steps: Int64(caps.fixedSteps ?? steps), speed: caps.speed == nil ? nil : 1, captionWeight: caps.captionWeight == nil ? nil : captionWeight)
         if IrodoriRuntime.isCPUOnlyPlaybackDevice {
-            return (try? IrodoriRuntime.validateSE2CaptionParameters(parameters)) != nil
+            return (try? IrodoriRuntime.validateSE2CaptionParameters(parameters, pddSteps: caps.fixedSteps)) != nil
         }
         return (try? parameters.validate()) != nil
     }
@@ -605,8 +605,8 @@ final class IrodoriVoiceRegistrationModel: NSObject, ObservableObject, AVAudioPl
         let generation: IrodoriVoiceGenerationParameters?
         if source == nil {
             guard canGenerate else { libraryError = NSLocalizedString("IrodoriVoice_CheckFields", comment: ""); return }
-            guard let caps = capabilities, caps.withoutReference, caps.seed, caps.steps, let seed = Int64(seed) else { status = NSLocalizedString("IrodoriL10n_Check_this_model_s_generation_options_and_seed", value: "Check this model's generation options and seed.", comment: "Irodori and AI interface"); return }
-            generation = .init(caption: caps.caption ? caption : "", text: sampleText, seed: seed, steps: Int64(steps), speed: caps.speed == nil ? nil : 1.0, captionWeight: caps.captionWeight == nil ? nil : captionWeight)
+            guard let caps = capabilities, caps.withoutReference, caps.seed, caps.canGenerateWithSteps, let seed = Int64(seed) else { status = NSLocalizedString("IrodoriL10n_Check_this_model_s_generation_options_and_seed", value: "Check this model's generation options and seed.", comment: "Irodori and AI interface"); return }
+            generation = .init(caption: caps.caption ? caption : "", text: sampleText, seed: seed, steps: Int64(caps.fixedSteps ?? steps), speed: caps.speed == nil ? nil : 1.0, captionWeight: caps.captionWeight == nil ? nil : captionWeight)
             do { try generation!.validate() } catch { reportLibraryError(error); return }
         } else { generation = nil }
         if let source { name = IrodoriMediaImporter.proposedName(source) }

@@ -2961,13 +2961,13 @@ First release.
 
 "IrodoriUI_ModelListHelp" = "If no main model is selected, the first successfully downloaded and verified model is selected automatically. Additional downloads keep your current selection. Select a downloaded model to switch.";
 
-"IrodoriUI_ModelVerificationHelp" = "Downloads are checked for size, SHA-256 and format. Listing a model does not guarantee operation, speed or memory requirements on every device.";
+"IrodoriUI_ModelVerificationHelp" = "The app checks the signature of the list of additional models and verifies each download’s size, SHA-256 and format. Listing a model does not guarantee operation, speed or memory requirements on every device.";
 
 "IrodoriUI_NoDownloadedModels" = "No downloaded models.";
 
 "IrodoriUI_RefreshCatalog" = "Check model download information";
 
-"IrodoriUI_CatalogCacheHelp" = "Download information is cached for up to six hours. Downloaded models can be used offline.";
+"IrodoriUI_CatalogCacheHelp" = "If the list cannot be updated, the app uses the last verified information. Downloaded models can be used offline.";
 
 "IrodoriUI_PauseDownload" = "Pause download";
 
@@ -4634,6 +4634,7 @@ First release.
 "AIConnection_NoRegistered" = "No registered connections";
 "AIConnection_DeleteRow" = "Delete %@";
 
+"IrodoriPDD_LicenseTitle" = "PDD models and lightweight decoders: MIT / codec foundation: Apache-2.0";
 "IrodoriV5_LicenseTitle" = "v5 Small: MIT / codec foundation: Apache-2.0";
 "IrodoriV5_PlaybackSteps" = "Synthesis steps for reading";
 
@@ -4649,7 +4650,7 @@ First release.
 "SpeakerSettings_BulkDeleteHelp" = "The default speech setting and registered voices are kept. You may need to choose another speech setting wherever a deleted one was used.";
 
 "IrodoriV5MF_PlaybackSteps" = "Fast reading model (fixed at 4 steps)";
-"IrodoriV5MF_VoiceDesignUnavailable" = "v5 Small-MF cannot create a voice from a description. In the model list, download and select the standard v5 Small model. If you already have it, just switch to it. You can still register voices from reference audio.";
+"IrodoriV5MF_VoiceDesignUnavailable" = "v5 Small-MF cannot create a voice from a description. Switch to PDD4, PDD2, or the standard model (Q4_K). You can still register voices from reference audio.";
 
 "IrodoriUI_LegacyModelNotOffered" = "You can keep using this model if it is already downloaded. If you delete it, you won’t be able to download it again from the app’s model list.";
 
@@ -4659,20 +4660,25 @@ First release.
 
 "IrodoriCPUBackgroundHelp" = "Background playback keeps the same speaker and model. If synthesis takes longer, playback resumes at the same position when the audio is ready.";
 
-"IrodoriSE2ForegroundProbeHelp" = "On this device, reading aloud uses the MF model and one CPU thread. While locked, CPU usage is limited and playback may pause until the next block is ready.";
+"IrodoriSE2ForegroundProbeHelp" = "On this device, reading aloud uses one CPU thread. While locked, CPU usage is limited and playback may pause until the next block is ready.";
 
 "IrodoriSE2CPUVoiceError" = "CPU voice generation or encoding failed (code %d).";
 "IrodoriSE2VoiceDesignOnly" = "For “Create voice from description” only. Cannot be used to read novels aloud.";
-"IrodoriSE2NeedsVoiceDesignModel" = "Download the regular v5 Small Q4_K model (about 1.11 GB) to create voices from descriptions. Novel playback will continue to use the MF model.";
-"IrodoriSE2PlaybackRequiresMF" = "Select the Irodori-TTS v5 Small-MF Q8_0 model to preview voices or read aloud on this device.";
+"IrodoriSE2NeedsVoiceDesignModel" = "To create a voice from a description, download and select PDD4 or PDD2 in the model list. If you already downloaded the standard model (Q4_K), you can still use it for voice creation.";
+"IrodoriSE2PlaybackRequiresMF" = "Select PDD4, PDD2, or an installed v5 Small-MF model to preview voices or read aloud on this device.";
 "IrodoriCPUForegroundFailure" = "Irodori-TTS CPU synthesis failed (%@, code %d).";
 "IrodoriSE2GPUUnavailable" = "This operation is not available in the CPU mode on this device.";
 "IrodoriSE2ModelRequirements" = "Japanese / iOS %d or later; uses CPU synthesis";
 "IrodoriVoice_EncodingTitle" = "Converting voice…";
 "IrodoriVoice_EncodingHelp" = "Keep this screen open while the preview audio is converted into a voice for reading aloud.";
 "IrodoriVoice_DeferredEncodingHelp" = "Registering or choosing “Check speech with this voice” converts the preview audio into a voice for reading aloud.";
-"IrodoriV5StandardModelPurpose" = "Quality first. Prioritizes natural speech and supports “Create voice from description.”";
+"IrodoriV5StandardModelPurpose" = "Standard. You can adjust the number of steps. More steps can improve audio quality but take longer to generate.";
 "IrodoriV5MFModelPurpose" = "Speed first. Generates speech faster than the standard model.";
 "IrodoriV5SharedPronunciationNote" = "Either model may occasionally sound unnatural, for example at the end of a sentence.";
 
 "AIConnection_DeleteUnregisteredChatGPTMessage" = "Remove this unregistered connection from this device. Your ChatGPT settings will not change.";
+
+"IrodoriPDD4Purpose" = "Recommended. Generates audio faster than the standard model (Q4_K), but the number of steps is fixed.";
+"IrodoriPDD2Purpose" = "Speed first. Uses fewer steps than PDD4 and generates audio faster, but is more likely to produce unnatural readings.";
+
+"Credits_IrodoriPDD" = "PDD4 and PDD2 distilled models and lightweight decoder: DeNA";

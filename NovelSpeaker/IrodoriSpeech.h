@@ -62,7 +62,7 @@ extern "C" {
  * version and a minor version of m or more. Version 4.0 is first released with speech.cpp 0.10.0, and a declaration
  * added since says the version that added it.
  */
-#define SPEECH_API_VERSION_MINOR 6
+#define SPEECH_API_VERSION_MINOR 7
 
 /** The SPEECH_API_VERSION_MAJOR the library was built with, for a caller that loads it at run time. */
 SPEECH_API int speech_api_version_major(void);
@@ -607,7 +607,13 @@ typedef enum speech_option {
      * the speech goes on from that audio in its voice and way of speaking, as one with it. A model that takes it takes
      * both or neither. Added in 4.6.
      */
-    SPEECH_OPT_ORIGINAL_TEXT = 84
+    SPEECH_OPT_ORIGINAL_TEXT = 84,
+    /**
+     * "codec_decoder", a string: the decoder that turns a synthesis model's latent into audio, "original" for the
+     * codec's own or the name of a smaller decoder distilled from it that the model file holds, which decodes faster at
+     * the same rate with a little less fidelity. Added in 4.7.
+     */
+    SPEECH_OPT_CODEC_DECODER = 85
 } speech_option;
 
 /** The type of an option's values, which names the setter that takes them. */

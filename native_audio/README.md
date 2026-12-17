@@ -4,7 +4,7 @@
 
 ## 固定範囲
 
-`sources.lock.json` が upstream commit、変更前後の対象ファイル SHA256、patch SHA256、診断 overlay、ORT バイナリとツールチェーンを固定します。VOICEVOX 0.17.0 / ORT 1.23.2、speech.cpp 0.18.0 (`88790e3c`) と対応 ggml (`2e032120`) を固定します。VOICEVOX / ORT の版・ソース・バイナリは変更しません。Cargo の workspace version のみ公式リリースと同じ 0.17.0 に stamp し、依存版を更新しません。
+`sources.lock.json` が upstream commit、変更前後の対象ファイル SHA256、patch SHA256、診断 overlay、ORT バイナリとツールチェーンを固定します。VOICEVOX 0.17.0 / ORT 1.23.2、speech.cpp 0.19.0 (`c659394d`) と対応 ggml (`2e032120`) を固定します。VOICEVOX / ORT の版・ソース・バイナリは変更しません。Cargo の workspace version のみ公式リリースと同じ 0.17.0 に stamp し、依存版を更新しません。
 
 - `voicevox/vvm-fallible-reserve.patch`: VVM entry の `Vec::with_capacity` を `try_reserve_exact` に変更。確保失敗は既存の ReadZipEntry error / C API error 17 へ返します。
 - `voicevox/vvm-fixed-entry-read.patch`: Fixed-length read, one-byte EOF probe, and CRC validation eliminate implicit EOF growth. Size/CRC errors retain C API error17.
@@ -53,7 +53,7 @@ python3 -B scripts/rebuild_audio_libraries.py vendor-speechcpp --work /absolute/
 ```
 
 `vendor-speechcpp` は source lock、version、commit、両アーキテクチャの artifact SHA256 と header を検証し、旧成果物を `original-speech-vendor` に保全します。モデル・声ファイル・同意・配信先には変更を加えません。
-0.18.0 では v4.1 Small-MF、v5 Small Q4_K、v5 Small-MF Q8_0 を併存させます。v5 Small-MF は4ステップ固定で、説明からの声の作成には通常 v5 Small を選択します。以前の参照音声はコーデックハッシュで従来どおり判定します。カタログの runtime / commit 完全一致は維持します。実ライブラリの version が音声キャッシュ鍵に入るため、0.15.0 の音声は0.18.0で再使用しません（旧ファイルは削除しません）。
+0.19.0 では v5 Small PDD4 / PDD2（Q8_0、w384-48k）を追加し、GPU の文分割・続き生成は upstream のままです。A13 は PDD4 / PDD2、GPU 対応機は通常版 Q4_K も新規取得候補にします。既存の MF と v4.1 のファイル・設定は削除しません。カタログの runtime / commit と個別 artifact の固定照合は維持します。音声キャッシュには runtime と PDD の decoder を含め、以前のファイルは削除しません。
 
 ## 0.8.10 時点の診断と限界（履歴）
 
@@ -100,3 +100,5 @@ python3 -B native_audio/irodori/test-metal-partial-cleanup.py /absolute/work/spe
 ```
 
 0.11.0 の fixture は上流ソースを git show から読み、未解放ゼロの期待で red を検証します。修正後は host / Metal / residency 失敗と各3回再試行、private Metal / residency 失敗、shared/private 正常解放の10件が通り、失敗時 NULL の返却も検証します。適用・再ビルド・vendorは上記の明示コマンドを使用してください。通常のXcodeビルドで巨大なライブラリビルドは始まりません。
+
+外部から互換モデルを追加する手順: [Irodori-TTS の署名付き追加カタログ](irodori-signed-model-additions.md)。

@@ -52,7 +52,7 @@ int main(int argc, char **argv) {
     require(nsirodori_cpu_prepare_caption(mf, "声の説明", "今朝はよく晴れています。", 42, 8,
             nullptr, nullptr, &p) == NSIrodoriCPUUnsupported && p == nullptr, "MF rejects caption");
     require(nsirodori_cpu_prepare(mf, argv[4], nullptr, "新しく作った声の確認です。", nullptr, 42, 4,
-            nullptr, nullptr, &p, &frames) == NSIrodoriCPUOK && p && frames > 0, "MF loads generated voice");
+            nullptr, nullptr, &p, &frames) == NSIrodoriCPUOK && p && frames == 0, "MF loads generated voice");
     auto audition = render(mf, p);
     nsirodori_cpu_close(mf);
     std::printf("PASS: Q4_K caption PCM %zu / %zu samples; MF voice-file audition %zu samples\n", a.size(), b.size(), audition.size());

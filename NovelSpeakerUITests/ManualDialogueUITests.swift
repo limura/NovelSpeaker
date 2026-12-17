@@ -1215,11 +1215,16 @@ final class IrodoriVoiceRegistrationUITests: XCTestCase {
     func testVerifiedModelCatalogShowsTermsWithoutStartingDownload() {
         let app = launch(); openModelList(app)
         let v5 = app.buttons["IrodoriModelChoose-irodori-small-v5-q4_k"]
-        let mf = app.buttons["IrodoriModelChoose-irodori-small-mf-v5-q8_0"]
+        let pdd4 = app.buttons["IrodoriModelChoose-irodori-small-pdd4-v5-q8_0"]
+        let pdd2 = app.buttons["IrodoriModelChoose-irodori-small-pdd2-v5-q8_0"]
+        reveal(pdd4, in: app); XCTAssertTrue(pdd4.exists)
+        XCTAssertTrue(pdd4.label.contains("おすすめ"))
+        reveal(pdd2, in: app); XCTAssertTrue(pdd2.exists)
+        XCTAssertTrue(pdd2.label.contains("読み方が不自然になる可能性が高まります"))
         reveal(v5, in: app); XCTAssertTrue(v5.exists)
-        reveal(mf, in: app); XCTAssertTrue(mf.exists)
+        XCTAssertFalse(app.buttons["IrodoriModelChoose-irodori-small-mf-v5-q8_0"].exists)
         XCTAssertFalse(app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "IrodoriModelChoose-irodori-small-mf-v4.1-")).firstMatch.exists)
-        screenshot("v5-and-v5-mf-only")
+        screenshot("pdd-and-standard-model-options")
         reveal(v5, in: app, upward: false); v5.tap()
         XCTAssertTrue(app.navigationBars["モデルの利用条件"].waitForExistence(timeout: 5))
         screenshot("model-terms-before-download")

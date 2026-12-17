@@ -35,6 +35,8 @@ struct IrodoriVoiceCapabilities: Equatable, Sendable {
     let steps: Bool
     let withoutReference: Bool
     var generationModelID: String? = nil
+    var fixedSteps: Int? = nil
+    var canGenerateWithSteps: Bool { steps || fixedSteps != nil }
     static func validateMainModel(_ source: URL) throws {
         guard source.isFileURL, source.pathExtension.lowercased() == "gguf",
               let size = try FileManager.default.attributesOfItem(atPath:source.path)[.size] as? NSNumber,
@@ -63,18 +65,21 @@ struct IrodoriVoiceCapabilities: Equatable, Sendable {
         }
         var steps: Int64 = 4
         _ = speech_model_info_option_default_int(info, SPEECH_OPT_STEPS, &steps)
-        let layout = try IrodoriGGUF.read(model).integers["speech.layout"]
-        let isV5 = layout == 4 || layout == 5
+        let metadata = try IrodoriGGUF.read(model)
+        let layout = metadata.integers["speech.layout"]
+        let modelSteps = metadata.integers["irodori-tts.sampler.default_steps"]
+        let fixedSteps = layout == 6 && (modelSteps == 2 || modelSteps == 4) ? modelSteps.map(Int.init) : nil
+        let isV5 = layout == 4 || layout == 5 || fixedSteps != nil
         let isV5MF = layout == 5
         let captionKey = isV5 ? SPEECH_OPT_VOICE_CAPTION : SPEECH_OPT_INSTRUCTIONS
         let captionWeightKey = isV5 ? SPEECH_OPT_CFG_SCALE_VOICE_CAPTION : SPEECH_OPT_CFG_SCALE_INSTRUCTIONS
         return Self(speed: option(SPEECH_OPT_SPEED, lower: 0.1, upper: 10),
                     captionWeight: option(captionWeightKey, lower: 0, upper: 100),
-                    defaultSteps: layout == 4 ? IrodoriConfiguration.defaultV5Steps : Int(min(128, max(1, steps))),
+                    defaultSteps: fixedSteps ?? (layout == 4 ? IrodoriConfiguration.defaultV5Steps : Int(min(128, max(1, steps)))),
                     requiresDifferentModelForVoiceDesign: isV5MF, caption: speech_model_info_takes(info, captionKey) != 0 && speech_model_info_option_steers(info, captionKey) != 0,
                     seed: speech_model_info_takes(info, SPEECH_OPT_SEED) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_SEED) != 0,
                     steps: speech_model_info_takes(info, SPEECH_OPT_STEPS) != 0 && speech_model_info_option_steers(info, SPEECH_OPT_STEPS) != 0,
-                    withoutReference: !isV5MF && voices.contains("none"))
+                    withoutReference: !isV5MF && voices.contains("none"), fixedSteps: fixedSteps)
     }
 }
 
@@ -113,6 +118,11 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
     func capabilities() async throws -> IrodoriVoiceCapabilities {
         let config = IrodoriConfiguration.current
         guard !config.model.isEmpty else { throw IrodoriAssetFailure(code: "model") }
+        if IrodoriRuntime.isCPUOnlyPlaybackDevice, let entry = await selectedPDDEntry(configuration: config),
+           let steps = entry.pddSteps {
+            return .init(defaultSteps: steps, caption: true, seed: true, steps: false, withoutReference: true,
+                         generationModelID: config.model, fixedSteps: steps)
+        }
         if IrodoriRuntime.isCPUOnlyPlaybackDevice, let entry = IrodoriModelCatalog.pinnedVoiceDesignCPUEntry,
            await IrodoriModelInstaller.shared.installed(entry) != nil {
             // The CPU probe uses fixed native conditioning defaults and exposes no unsupported sliders.
@@ -124,6 +134,9 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
             capabilities.generationModelID = config.model
             return capabilities
         }.value
+    }
+    private func selectedPDDEntry(configuration: IrodoriConfiguration) async -> IrodoriModelCatalog.Entry? {
+        await IrodoriModelInstaller.shared.selectedPDDEntry(path: configuration.model)
     }
     private func withBackend<T: Sendable>(_ operation: @escaping @Sendable () async throws -> T) async throws -> T {
         #if DEBUG && targetEnvironment(simulator)
@@ -160,9 +173,10 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
                 let wav = directory.appendingPathComponent("reference.wav")
                 var generationRecipe: IrodoriVoiceGenerationRecipe?
                 if let generation, IrodoriRuntime.isCPUOnlyPlaybackDevice {
-                    guard let entry = IrodoriModelCatalog.pinnedVoiceDesignCPUEntry else { throw IrodoriAssetFailure(code: "model") }
+                    let selected = await self.selectedPDDEntry(configuration: model)
+                    guard let entry = selected ?? IrodoriModelCatalog.pinnedVoiceDesignCPUEntry else { throw IrodoriAssetFailure(code: "model") }
                     let designModel = try await IrodoriModelInstaller.shared.verifyInstalled(entry)
-                    let audio = try await IrodoriRuntime.shared.generateSE2CaptionVoiceCPU(generation, modelURL: designModel)
+                    let audio = try await IrodoriRuntime.shared.generateSE2CaptionVoiceCPU(generation, modelURL: designModel, pddSteps: entry.pddSteps)
                     try Task.checkCancellation()
                     try audio.write(to: wav, options: .atomic)
                 } else if let generation {
@@ -170,7 +184,7 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
                     let caps = try IrodoriVoiceCapabilities.inspect(model: IrodoriConfiguration.directory.appendingPathComponent(model.model))
                     guard generation.speed == nil || caps.speed?.accepts(generation.speed!) == true,
                           generation.captionWeight == nil || caps.captionWeight?.accepts(generation.captionWeight!) == true else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_This_model_does_not_support_the_specified_generation_settings", value: "This model does not support the specified generation settings.", comment: "Irodori and AI interface")) }
-                    guard caps.withoutReference, caps.seed, caps.steps, generation.caption.isEmpty || caps.caption else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_This_model_does_not_support_the_specified_reference_audio_generation", value: "This model does not support the specified reference audio generation.", comment: "Irodori and AI interface")) }
+                    guard caps.withoutReference, caps.seed, caps.canGenerateWithSteps, generation.caption.isEmpty || caps.caption else { throw IrodoriFailure(message: NSLocalizedString("IrodoriL10n_This_model_does_not_support_the_specified_reference_audio_generation", value: "This model does not support the specified reference audio generation.", comment: "Irodori and AI interface")) }
                     let generated = try await IrodoriRuntime.shared.generateVoiceSourceWithOwnedModel(generation)
                     generationRecipe = generated.recipe
                     try Task.checkCancellation(); try generated.audio.write(to: wav, options: .atomic)
@@ -199,7 +213,10 @@ final class IrodoriNativeVoicePreparer: IrodoriVoicePreparing, @unchecked Sendab
     }
     private func encodeSE2Reference(_ reference: URL, destination: URL, configuration: IrodoriConfiguration) async throws {
         let input = try IrodoriVoiceAssetStore.shared.resolve(configuration: configuration, includeBundledDefault: false)
-        guard input.modelSHA256 == IrodoriRuntime.mfCPUModelSHA256 else { throw IrodoriAssetFailure(code: "model") }
+        let signed = input.pdd ? await IrodoriModelInstaller.shared.signedPlaybackEntry(
+            forHash: input.modelSHA256, selectedPath: configuration.model) : nil
+        let isPDD = IrodoriRuntime.pddSteps(modelSHA256: input.modelSHA256) != nil || signed?.pddSteps != nil
+        guard isPDD || input.modelSHA256 == IrodoriRuntime.mfCPUModelSHA256 else { throw IrodoriAssetFailure(code: "model") }
         try await IrodoriRuntime.shared.encodeSE2VoiceCPU(modelURL: input.model, reference: reference, destination: destination)
     }
 

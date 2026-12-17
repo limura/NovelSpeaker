@@ -706,3 +706,93 @@ extension VoicevoxPreparationOrderingTest {
         XCTAssertEqual(probe.count, 1)
     }
 }
+
+final class IrodoriLockModelOwnershipTest: XCTestCase {
+    private actor Unloads {
+        private(set) var engines: [BufferedModelOwnership.Engine] = []
+        func append(_ engine: BufferedModelOwnership.Engine) { engines.append(engine) }
+    }
+
+    func testLockCancellationRetainsModelUntilDifferentEngineTakesOwnership() async throws {
+        let unloads = Unloads()
+        let lease = BufferedModelOwnership { await unloads.append($0) }
+        try await lease.withEngine(.irodori) {}
+        do {
+            try await lease.withEngine(.irodori) { throw BufferedModelPreservingCancellation() }
+            XCTFail("Cancelled foreground work should still report cancellation")
+        } catch {
+            XCTAssertTrue(error is CancellationError)
+        }
+        let afterLock = await unloads.engines
+        XCTAssertEqual(afterLock, [])
+        try await lease.withEngine(.irodori, allowsSwitch: false) {}
+        try await lease.withEngine(.voicevox) {}
+        let afterSwitch = await unloads.engines
+        XCTAssertEqual(afterSwitch, [.irodori])
+    }
+
+    func testUntaggedCancellationStillReleasesTheModel() async throws {
+        let unloads = Unloads()
+        let lease = BufferedModelOwnership { await unloads.append($0) }
+        try await lease.withEngine(.irodori) {}
+        do {
+            try await lease.withEngine(.irodori) { throw CancellationError() }
+            XCTFail("The failed operation should throw")
+        } catch is CancellationError {}
+        let afterCancellation = await unloads.engines
+        XCTAssertEqual(afterCancellation, [.irodori])
+    }
+}
+
+final class IrodoriPlanningSignatureMemoTest: XCTestCase {
+    func testRepeatedProgressTicksResolveOnlyOnceThenObserveAssetReplacement() {
+        let memo = IrodoriPlanningSignatureMemo()
+        var now: TimeInterval = 100
+        var checks = 0
+        var current = "old"
+        var configuration = IrodoriConfiguration()
+        configuration.model = "model"
+        let key = IrodoriPlanningSignatureMemo.Key(voiceIdentifier: "speaker-a", configuration: configuration)
+        func lookup() -> String {
+            memo.signature(for: key, now: { now }) { checks += 1; return current }
+        }
+        for tick in 0..<20 {
+            now = 100 + Double(tick) / 10
+            XCTAssertEqual(lookup(), "old")
+        }
+        XCTAssertEqual(checks, 1)
+        current = "changed externally"
+        now = 104
+        XCTAssertEqual(lookup(), current)
+        XCTAssertEqual(checks, 2)
+        memo.invalidate()
+        current = "deleted"
+        XCTAssertEqual(lookup(), current)
+        XCTAssertEqual(checks, 3)
+    }
+
+    func testVoiceModelAndStepChangesNeverReuseTheOldIdentity() {
+        let memo = IrodoriPlanningSignatureMemo()
+        var config = IrodoriConfiguration()
+        config.model = "model-a"
+        func lookup(_ voice: String, _ name: String) -> String {
+            memo.signature(for: .init(voiceIdentifier: voice, configuration: config), now: { 100 }) { name }
+        }
+        XCTAssertEqual(lookup("voice-a", "first"), "first")
+        XCTAssertEqual(lookup("voice-b", "second"), "second")
+        config.model = "model-b"
+        XCTAssertEqual(lookup("voice-a", "model changed"), "model changed")
+        config.v5Steps += 2
+        XCTAssertEqual(lookup("voice-a", "steps changed"), "steps changed")
+    }
+
+    func testInvalidationWhileResolvingDoesNotMemoizeTheOldAsset() {
+        let memo = IrodoriPlanningSignatureMemo()
+        let key = IrodoriPlanningSignatureMemo.Key(voiceIdentifier: nil, configuration: .init())
+        XCTAssertEqual(memo.signature(for: key, now: { 100 }) {
+            memo.invalidate()
+            return "in flight"
+        }, "in flight")
+        XCTAssertEqual(memo.signature(for: key, now: { 101 }) { "new" }, "new")
+    }
+}

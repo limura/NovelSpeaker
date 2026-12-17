@@ -302,15 +302,26 @@ final class VoicevoxSynthesisScheduler: @unchecked Sendable {
         return enqueued
     }
 
+    /// Only update an existing verified entry; never enqueue from an advisory key.
+    func promoteExistingPrefetch(key: String, blockIndex: Int, session: VoicevoxSynthesisSession) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard acceptingRequests, session.generation == sessionGeneration, blockIndex >= playbackIndex,
+              let existing = entries[key], existing.request.session == session else { return false }
+        promotePrefetchLocked(existing, to: blockIndex)
+        return true
+    }
+
+    private func promotePrefetchLocked(_ existing: Entry, to blockIndex: Int) {
+        existing.isPrefetch = true
+        if existing.blockIndex.map({ blockIndex < $0 }) ?? true { existing.blockIndex = blockIndex }
+    }
+
     private func enqueuePrefetchLocked(blockIndex: Int, request: Request) -> Bool {
         guard let request = admittedRequestLocked(request) else { return false }
         if blockIndex < playbackIndex { return false }
         if let existing = entries[request.key] {
             // 同じ内容が、より手前のブロックとしても必要になった場合は優先度を上げる。
-            existing.isPrefetch = true
-            if existing.blockIndex == nil || blockIndex < existing.blockIndex! {
-                existing.blockIndex = blockIndex
-            }
+            promotePrefetchLocked(existing, to: blockIndex)
             return false
         }
         // 上限は「純粋な先行合成の予約」だけで数える。誰かが完成を待っている物や
@@ -702,6 +713,9 @@ struct IrodoriPlaybackRecoveryState: Sendable {
 
 /// A lease spans every await in a native synthesis, including CPU-budget waits.
 /// Actor isolation alone is insufficient because actors reenter while awaiting.
+/// A fully loaded Irodori CPU model is still valid after a lock-only cancellation.
+struct BufferedModelPreservingCancellation: Error {}
+
 actor BufferedModelOwnership {
     enum Engine: Equatable, Sendable { case voicevox, irodori }
     private let unload: @Sendable (Engine) async throws -> Void
@@ -823,6 +837,11 @@ actor BufferedModelOwnership {
             #endif
             return result
         } catch {
+            // A lock transition can cancel the request without invalidating its CPU model.
+            // The regular engine-switch and idle paths still release the resident model.
+            if target == .irodori, error is BufferedModelPreservingCancellation {
+                throw CancellationError()
+            }
             // Partial loads must be released before another engine may load.
             // If release fails, retain ownership so the next switch retries it.
             #if DEBUG

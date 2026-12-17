@@ -10,6 +10,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <stdexcept>
@@ -68,10 +69,29 @@ template <class F> NSIrodoriCPUStatus perform(F body) noexcept {
 struct NSIrodoriCPUEngine {
     irodori::Gguf model;
     irodori::Kernels kernels = irodori::select_kernels(irodori::Precision::Int8);
-    irodori::Synthesizer synth;
+    std::optional<irodori::Synthesizer> synthesizer;
+    const bool pdd;
+    Synthesizer &synth() {
+        // First PDD prepare has the rolling-budget callback installed. Don't
+        // pack layers inside open(), where the caller cannot pace them.
+        if (!synthesizer) synthesizer.emplace(model, kernels);
+        return *synthesizer;
+    }
+    bool accepts_steps(int steps) {
+        return pdd ? steps == 0 : synth().meanflow() ? steps == 4 : steps >= 8 && steps <= 40;
+    }
     // model-owned, MRU first. Only validated content identities get reused.
     std::vector<std::pair<std::string, irodori::Voice>> voices;
-    explicit NSIrodoriCPUEngine(const char *path) : model(path), synth(model, kernels) {}
+    explicit NSIrodoriCPUEngine(const char *path) : model(path), pdd(model.str("irodori-tts.flow") == "pdd") {
+        if (model.u64("speech.sample_rate") != 48000) throw Unsupported{};
+        if (pdd) {
+            const auto steps = model.u64("irodori-tts.sampler.default_steps");
+            if ((steps != 2 && steps != 4) || !model.boolean("irodori-tts.caption_condition") ||
+                !model.has_tensor("codec.distilled.w384-48k.in_proj.weight")) throw Unsupported{};
+        } else {
+            synth();
+        }
+    }
 };
 struct NSIrodoriCPUPlan {
     NSIrodoriCPUEngine *owner;
@@ -90,7 +110,6 @@ NSIrodoriCPUStatus nsirodori_cpu_open_with_diagnostic(const char *model, NSIrodo
         configure();
         try {
             auto engine = std::make_unique<NSIrodoriCPUEngine>(model);
-            if (engine->synth.sample_rate() != 48000) return NSIrodoriCPUUnsupported;
             *out = engine.release();
             return NSIrodoriCPUOK;
         } catch (const std::runtime_error &error) {
@@ -122,6 +141,7 @@ NSIrodoriCPUStatus nsirodori_cpu_prepare(NSIrodoriCPUEngine *engine, const char 
     return perform([&] {
         ScopedCheckpoint progress(checkpoint, context);
         configure();
+        if (!engine->accepts_steps(steps)) return NSIrodoriCPUInvalidInput;
         irodori::Voice fresh;
         const irodori::Voice *selected = &fresh;
         if (voice && *voice) {
@@ -137,9 +157,9 @@ NSIrodoriCPUStatus nsirodori_cpu_prepare(NSIrodoriCPUEngine *engine, const char 
                 std::rotate(voices.begin(), hit, hit + 1);
                 selected = &voices.front().second;
             } else {
-                try { fresh = engine->synth.load_voice(voice); }
-                catch (...) { engine->synth.release_voice_encoder(); throw; }
-                engine->synth.release_voice_encoder();
+                try { fresh = engine->synth().load_voice(voice); }
+                catch (...) { engine->synth().release_voice_encoder(); throw; }
+                engine->synth().release_voice_encoder();
                 if (fresh.tokens <= 0 || fresh.speaker.empty()) return NSIrodoriCPUInvalidInput;
                 if (keyValid && fresh.speaker.size() <= 256 * 1024) {
                     if (voices.size() >= 2) voices.pop_back();
@@ -153,12 +173,11 @@ NSIrodoriCPUStatus nsirodori_cpu_prepare(NSIrodoriCPUEngine *engine, const char 
         request.text = text;
         if (style) request.style = style;
         request.seed = seed;
-        if (engine->synth.meanflow() ? steps != 4 : (steps < 8 || steps > 40)) return NSIrodoriCPUInvalidInput;
         request.steps = steps;
         auto plan = std::make_unique<NSIrodoriCPUPlan>();
         plan->owner = engine;
         plan->request = std::make_unique<irodori::Synthesizer::PreparedRequest>(
-            engine->synth.prepare_request(request, *selected));
+            engine->synth().prepare_request(request, *selected));
         progress.test();
         *frames = plan->request->length.frames;
         *out = plan.release();
@@ -170,12 +189,13 @@ NSIrodoriCPUStatus nsirodori_cpu_prepare_caption(NSIrodoriCPUEngine *engine, con
                                                NSIrodoriCPUCheckpoint checkpoint, void *context,
                                                NSIrodoriCPUPlan **out) {
     if (out) *out = nullptr;
-    if (!engine || !out || !caption || !*caption || !text || !*text || steps < 8 || steps > 40)
+    if (!engine || !out || !caption || !*caption || !text || !*text)
         return NSIrodoriCPUInvalidInput;
     return perform([&] {
         ScopedCheckpoint progress(checkpoint, context);
         configure();
-        if (engine->synth.meanflow() || !engine->synth.has_caption()) return NSIrodoriCPUUnsupported;
+        if (!engine->accepts_steps(steps)) return NSIrodoriCPUInvalidInput;
+        if (engine->synth().meanflow() || !engine->synth().has_caption()) return NSIrodoriCPUUnsupported;
         irodori::Request request;
         request.text = text;
         request.caption = caption;
@@ -184,7 +204,7 @@ NSIrodoriCPUStatus nsirodori_cpu_prepare_caption(NSIrodoriCPUEngine *engine, con
         auto plan = std::make_unique<NSIrodoriCPUPlan>();
         plan->owner = engine;
         plan->request = std::make_unique<irodori::Synthesizer::PreparedRequest>(
-            engine->synth.prepare_request(request, irodori::Voice{}));
+            engine->synth().prepare_request(request, irodori::Voice{}));
         progress.test();
         *out = plan.release();
         return NSIrodoriCPUOK;
@@ -217,7 +237,7 @@ NSIrodoriCPUStatus nsirodori_cpu_render(NSIrodoriCPUEngine *engine, NSIrodoriCPU
         auto request = std::move(plan->request);
         ScopedCheckpoint progress(checkpoint, context);
         configure();
-        auto result = engine->synth.render_request(std::move(*request));
+        auto result = engine->synth().render_request(std::move(*request));
         progress.test();
         const auto &pcm = result.samples;
         if (pcm.empty() || !std::all_of(pcm.begin(), pcm.end(), [](float s) { return std::isfinite(s); }))

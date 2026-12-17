@@ -24,7 +24,7 @@ int main(int argc, char **argv) {
         auto status = nsirodori_cpu_prepare(engine.get(), voice, voice_hash, "おはようございます。", nullptr, 1, 4,
                                           callback, nullptr, &p, &frames);
         if (callback) require(status == NSIrodoriCPUCancelled && !p && frames == 0, "cancelled prepare");
-        else require(status == NSIrodoriCPUOK && p && frames > 0, "prepare");
+        else require(status == NSIrodoriCPUOK && p && frames > 0, "prepare and predict frames");
         return std::unique_ptr<NSIrodoriCPUPlan, decltype(&nsirodori_cpu_discard)>(p, nsirodori_cpu_discard);
     };
     auto alwaysCancel = [](void *) -> int { return 1; };

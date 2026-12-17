@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "sequence": 1,
+  "requirements": {
+    "runtime": "0.19.0",
+    "speechCommit": "c659394d7bcd912fd7e0c8721c42e3c39e428670"
+  },
+  "models": []
+}

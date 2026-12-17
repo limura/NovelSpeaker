@@ -1,10 +1,11 @@
 #if !os(watchOS) && !targetEnvironment(macCatalyst)
 import Foundation
+import CryptoKit
 
 struct IrodoriModelCatalog: Codable, Equatable, Sendable {
     static let catalogVersion = 3
-    static let speechCommit = "88790e3c3e4b7879bbc090d9d524b5a499ddf9a3"
-    static let supportedRuntime = "0.18.0"
+    static let speechCommit = "c659394d7bcd912fd7e0c8721c42e3c39e428670"
+    static let supportedRuntime = "0.19.0"
     static var bundledCommit:String {
         guard let url=Bundle.main.url(forResource:"IrodoriRuntimeBuild",withExtension:"json"),let data=try? Data(contentsOf:url),data.count <= 16384,
               let value=try? JSONSerialization.jsonObject(with:data) as? [String:Any],value["version"] as? String == IrodoriVoiceAssetStore.runtimeVersion,
@@ -22,8 +23,11 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
         }
         func canUse(_ model: Entry) -> Bool {
             model.minimumIOS <= iosMajor && (isMFCPUProbe
-                ? model.sha256 == IrodoriRuntime.mfCPUModelSHA256 || isVoiceDesignOnly(model)
+                ? model.sha256 == IrodoriRuntime.mfCPUModelSHA256 || model.pddSteps != nil || isVoiceDesignOnly(model)
                 : model.gpuFamily <= gpuFamily)
+        }
+        func canOfferNewDownload(_ model: Entry) -> Bool {
+            model.isListedForNewDownload && canUse(model) && !isVoiceDesignOnly(model)
         }
         func canSelectForPlayback(_ model: Entry) -> Bool { canUse(model) && !isVoiceDesignOnly(model) }
         static var current: Self { .init(runtime:IrodoriVoiceAssetStore.runtimeVersion,commit:IrodoriModelCatalog.bundledCommit) }
@@ -59,10 +63,19 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             case ("irodori-small-mf-v4.1", "gguf3-irodori-layout2"): return 2
             case ("irodori-small-v5", "gguf3-irodori-layout4"): return 4
             case ("irodori-small-mf-v5", "gguf3-irodori-layout5"): return 5
+            case ("irodori-small-pdd4-v5", "gguf3-irodori-layout6"), ("irodori-small-pdd2-v5", "gguf3-irodori-layout6"): return 6
             default: return nil
             }
         }
-        var isListedForNewDownload: Bool { expectedLayout == 4 || expectedLayout == 5 }
+        var isListedForNewDownload: Bool { expectedLayout == 4 || expectedLayout == 6 }
+        var pddSteps: Int? {
+            guard expectedLayout == 6 else { return nil }
+            return family == "irodori-small-pdd4-v5" ? 4 : 2
+        }
+        // A display-only title must not invalidate consent already recorded for this artifact.
+        var displayedLicenseTitle: String {
+            pddSteps == nil ? license.title : NSLocalizedString("IrodoriPDD_LicenseTitle", comment: "PDD model and decoder license heading")
+        }
         var consentKey: String { IrodoriVoiceAssetStore.digest(Data((sha256 + "|" + license.digest).utf8)) }
         func sameArtifact(as other: Self) -> Bool {
             id == other.id && name == other.name && family == other.family && format == other.format && repository == other.repository && revision == other.revision && filename == other.filename && sha256 == other.sha256 && bytes == other.bytes && language == other.language && minimumIOS == other.minimumIOS && gpuFamily == other.gpuFamily
@@ -109,6 +122,9 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             }
         }
     }
+    // Include installed-only legacy artifacts as well as current downloads.
+    static let supportedMainModelLayouts = Set(embedded.models.compactMap(\.expectedLayout))
+
     static var pinnedVoiceDesignCPUEntry: Entry? {
         embedded.models.first { $0.sha256 == IrodoriRuntime.captionCPUModelSHA256 }
     }
@@ -149,7 +165,131 @@ struct IrodoriModelCatalog: Codable, Equatable, Sendable {
             url: "https://huggingface.co/\(mfRepository)/resolve/\(mfRevision)/\(mfFile)",
             sha256: "4f490910588f6ca63165a397c822f7435d438830bbcbb68b36682c96b163d507", bytes: 1647491296,
             language: "ja", minimumIOS: 16, gpuFamily: 7, license: mfLicense))
+        let pddArtifacts: [(Int, String, UInt64, String)] = [
+            (4, "555e378bc9b97d75ea17888bfc2c03dcd256d479", 1759757216, IrodoriRuntime.pdd4CPUModelSHA256),
+            (2, "e74afc94f947742e59ffbbcd85f5ce6c851b72a5", 1759669920, IrodoriRuntime.pdd2CPUModelSHA256)
+        ]
+        let pddModels = pddArtifacts.map { steps, revision, size, hash in
+            let repository = "sakasegawa/Irodori-TTS-v5-Small-PDD-\(steps)step-GGUF"
+            let filename = "Irodori-TTS-1.3B-PDD-\(steps)step-v5-Q8_0.gguf"
+            let terms = License(kind: license.kind, title: v5License.title, text: license.text,
+                                url: "https://huggingface.co/\(repository)/blob/\(revision)/README.md")
+            return Entry(id: "irodori-small-pdd\(steps)-v5-q8_0", name: "Irodori-TTS v5 Small PDD\(steps) Q8_0",
+                family: "irodori-small-pdd\(steps)-v5", format: "gguf3-irodori-layout6", repository: repository, revision: revision,
+                filename: filename, url: "https://huggingface.co/\(repository)/resolve/\(revision)/\(filename)",
+                sha256: hash, bytes: size, language: "ja", minimumIOS: 18, gpuFamily: 7, license: terms)
+        }
+        models.insert(contentsOf: pddModels, at: artifacts.count)
         return .init(version:catalogVersion,requirements:.init(runtime:supportedRuntime,speechCommit:speechCommit),models:models)
+    }
+}
+
+/// An additive, separately signed catalog. An unsigned v3 response cannot add models
+/// or alter their identity. The signing key is not in the app or the Pages repository.
+struct IrodoriSignedModelAdditions: Codable, Equatable, Sendable {
+    static let domain = Data("NovelSpeaker Irodori model additions v1\n".utf8)
+    static let maximumEnvelopeBytes = 192 * 1024
+    static let maximumPayloadBytes = 128 * 1024
+    static let publicKey = Data(base64Encoded: "QWM/yBeq95I4M8gLAWGUVk79YjvWNg9g5reUnhHtkFg=")!
+    static let source = URL(string: "https://raw.githubusercontent.com/limura/NovelSpeaker/gh-pages/data/IrodoriModelAdditions-0.19.0.json")!
+
+    struct Envelope: Codable {
+        let payload: Data
+        let signature: Data
+    }
+    let version: Int
+    let sequence: UInt64
+    let requirements: IrodoriModelCatalog.Requirements
+    let models: [IrodoriModelCatalog.Entry]
+
+    static func verified(_ bytes: Data, key: Data, context: IrodoriModelCatalog.Context,
+                         builtIn: [IrodoriModelCatalog.Entry]) throws -> Self {
+        let decoder = JSONDecoder()
+        guard bytes.count <= maximumEnvelopeBytes,
+              let envelope = try? decoder.decode(Envelope.self, from: bytes),
+              !envelope.payload.isEmpty, envelope.payload.count <= maximumPayloadBytes,
+              envelope.signature.count == 64,
+              let signer = try? Curve25519.Signing.PublicKey(rawRepresentation: key),
+              signer.isValidSignature(envelope.signature, for: domain + envelope.payload),
+              let catalog = try? decoder.decode(Self.self, from: envelope.payload),
+              catalog.version == 1, catalog.sequence > 0,
+              catalog.requirements.runtime == context.runtime,
+              catalog.requirements.speechCommit == context.commit,
+              catalog.models.count <= 32,
+              Set(catalog.models.map(\.id)).count == catalog.models.count,
+              Set(catalog.models.map(\.sha256)).count == catalog.models.count else {
+            throw ModelFailure.invalidCatalog
+        }
+        let builtInIDs = Set(builtIn.map(\.id))
+        let builtInHashes = Set(builtIn.map(\.sha256))
+        for entry in catalog.models {
+            let repo = entry.repository.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+            guard !builtInIDs.contains(entry.id), !builtInHashes.contains(entry.sha256),
+                  entry.id.hasPrefix("signed-"), entry.id.utf8.count <= 96, safeComponent(entry.id),
+                  !entry.name.isEmpty, entry.name.utf8.count <= 240,
+                  repo.count == 2, repo.allSatisfy(safeComponent),
+                  entry.revision.utf8.count == 40, isLowercaseHex(entry.revision),
+                  entry.filename.hasSuffix(".gguf"), safeComponent(entry.filename),
+                  hasPinnedURL(entry.url, repository: repo, operation: "resolve", revision: entry.revision, filename: entry.filename),
+                  IrodoriVoiceCompatibility.validHash(entry.sha256), isLowercaseHex(entry.sha256),
+                  entry.bytes > 0, entry.bytes <= 8 * 1024 * 1024 * 1024,
+                  entry.language == "ja", (18...99).contains(entry.minimumIOS), entry.gpuFamily == 7,
+                  entry.expectedLayout == 4 || entry.expectedLayout == 6,
+                  entry.license.kind == "MIT+Apache-2.0",
+                  !entry.license.title.isEmpty, entry.license.title.utf8.count <= 240,
+                  !entry.license.text.isEmpty, entry.license.text.utf8.count <= 8192,
+                  hasPinnedURL(entry.license.url, repository: repo, operation: "blob", revision: entry.revision, filename: nil)
+            else { throw ModelFailure.invalidCatalog }
+        }
+        return catalog
+    }
+
+    private static func safeComponent(_ value: String) -> Bool {
+        !value.isEmpty && value.utf8.count <= 180 && !value.hasPrefix(".") &&
+        value.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || [45, 46, 95].contains($0) }
+    }
+
+    private static func isLowercaseHex(_ value: String) -> Bool {
+        value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private static func hasPinnedURL(_ raw: String, repository: [String], operation: String,
+                                     revision: String, filename: String?) -> Bool {
+        guard let url = IrodoriModelCatalog.publicHTTPS(raw),
+              url.host == "huggingface.co", url.query == nil, url.port == nil else { return false }
+        let parts = url.pathComponents
+        guard parts.count == 6, Array(parts.prefix(5)) == ["/"] + repository + [operation, revision],
+              let last = parts.last, safeComponent(last) else { return false }
+        return filename.map { last == $0 } ?? (last == "README.md" || last.hasPrefix("LICENSE"))
+    }
+
+    static func readEnvelope(_ url: URL) -> Data? {
+        guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size <= maximumEnvelopeBytes else { return nil }
+        return try? Data(contentsOf: url)
+    }
+
+    /// Fixed source, independent of the general (unsigned) RemoteConfig cache.
+    static func fetch() async -> Data? {
+        let config = URLSessionConfiguration.ephemeral
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.urlCache = nil
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 20
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+        do {
+            let (bytes, response) = try await session.bytes(from: source)
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  http.url == source, http.expectedContentLength <= Int64(maximumEnvelopeBytes) else { return nil }
+            var data = Data()
+            for try await byte in bytes {
+                guard data.count < maximumEnvelopeBytes else { return nil }
+                data.append(byte)
+            }
+            return data
+        } catch { return nil }
     }
 }
 

@@ -377,7 +377,7 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     /// 「未再生の貯金が何秒あるか」を数えるために使う。actorへ入らず参照できる。
     nonisolated func cachedWavByteCount(text: String, styleId: UInt32, voiceIdentifier: String? = nil) -> Int? {
         let cpu = styleId == IrodoriConfiguration.styleID && IrodoriRuntime.shared.usesCPUForPlayback
-        return audioProvider.memoryByteCount(key: VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu))
+        return audioProvider.memoryByteCount(key: VoicevoxDiskCacheStore.planningKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu))
     }
 
     nonisolated private func clearCache() {
@@ -1245,6 +1245,13 @@ actor VoicevoxCore: VoicevoxSynthesisEngine {
     nonisolated func schedulePrefetch(blockIndex: Int, text: String, styleId: UInt32, voiceIdentifier: String? = nil, session: VoicevoxSynthesisSession? = nil) -> Bool {
         let session = session ?? newSynthesisSession()
         let cpu = styleId == IrodoriConfiguration.styleID && IrodoriRuntime.shared.usesCPUForPlayback
+        if styleId == IrodoriConfiguration.styleID {
+            let planningKey = VoicevoxDiskCacheStore.planningKey(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
+            if audioProvider.isAvailable(key: planningKey) { return false }
+            // Existing entries already carry a verified key. Preserve promotion
+            // for a nearer duplicate without using the planning key for new audio.
+            if scheduler.promoteExistingPrefetch(key: planningKey, blockIndex: blockIndex, session: session) { return false }
+        }
         let key = VoicevoxDiskCacheStore.key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier, irodoriCPU: cpu)
         // 既に出来ている物は積まない。ここを見ないと、事前生成しておいたのに
         // 再生の度に先行合成が走り、ディスクキャッシュがあってもCPUを使ってしまう。

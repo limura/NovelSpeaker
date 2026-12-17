@@ -10,6 +10,7 @@
 //
 
 import XCTest
+import RealmSwift
 @testable import NovelSpeaker
 
 class VoicevoxCacheGenerationProgressTest: XCTestCase {
@@ -366,5 +367,71 @@ extension DownloadGenerationPauseTest {
         task.cancel()
         await task.value
         XCTAssertTrue(holder.hasDownloadWork)
+    }
+}
+
+final class LockedFillPreparationMemoTest: XCTestCase {
+    func testSameEpochKeepsPreparedPagesAcrossFillPassesAndNewEpochDiscardsAll() {
+        var memo = VoicevoxCacheGenerator.LockedFillPreparationMemo<String>(byteLimit: 24, pageLimit: 2)
+        let epoch = UUID()
+        XCTAssertTrue(memo.begin(epoch: epoch))
+        XCTAssertNil(memo.page(1))
+        memo.store("old page one", chapter: 1, cost: 12)
+        memo.store("old page two", chapter: 2, cost: 12)
+        XCTAssertFalse(memo.begin(epoch: epoch))
+        XCTAssertEqual(memo.page(1), "old page one")
+        XCTAssertEqual(memo.page(2), "old page two")
+        XCTAssertTrue(memo.begin(epoch: UUID()))
+        XCTAssertNil(memo.page(1))
+        XCTAssertNil(memo.page(2))
+    }
+
+    func testEvictsOlderPagesAndDoesNotRetainOversizedPages() {
+        var memo = VoicevoxCacheGenerator.LockedFillPreparationMemo<String>(byteLimit: 20, pageLimit: 2)
+        _ = memo.begin(epoch: UUID())
+        memo.store("one", chapter: 1, cost: 10)
+        memo.store("two", chapter: 2, cost: 10)
+        _ = memo.page(1)
+        memo.store("three", chapter: 3, cost: 10)
+        XCTAssertEqual(memo.page(1), "one")
+        XCTAssertNil(memo.page(2))
+        XCTAssertEqual(memo.page(3), "three")
+        memo.store("oversized", chapter: 4, cost: 21)
+        XCTAssertNil(memo.page(4))
+    }
+}
+
+final class LockedFillPreparationObservationTest: XCTestCase {
+    @MainActor func testReadingProgressKeepsEpochButDictionaryEditInvalidatesIt() async throws {
+        let realm = try Realm(configuration: .init(inMemoryIdentifier: UUID().uuidString))
+        let novel = RealmNovel()
+        novel.novelID = "locked-fill-fixture"
+        let globals = RealmGlobalState()
+        let rule = RealmSpeechModSetting()
+        rule.before = "fixture"
+        rule.after = "first"
+        try realm.write {
+            realm.add(novel)
+            realm.add(globals)
+            realm.add(rule)
+        }
+        let observer = VoicevoxCacheGenerator.lockedPreparationObserverForTesting()
+        let session = VoicevoxSynthesisSession(generation: 1, playbackID: UUID())
+        let fill = LockedIrodoriPlaybackFill(novelID: novel.novelID, chapterNumber: 1, session: session, revision: 1)
+        _ = observer.lockedPreparationEpochForTesting(fill, realm: realm)
+        // Let every collection deliver its initial callback before comparing epochs.
+        try await Task.sleep(nanoseconds: 150_000_000)
+        let first = observer.lockedPreparationEpochForTesting(fill, realm: realm)
+        let nextPass = LockedIrodoriPlaybackFill(novelID: novel.novelID, chapterNumber: 2, session: session, revision: 1)
+        XCTAssertEqual(observer.lockedPreparationEpochForTesting(nextPass, realm: realm), first)
+        try realm.write { novel.lastReadDate = Date() }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(observer.lockedPreparationEpochForTesting(nextPass, realm: realm), first)
+        try realm.write { rule.after = "changed" }
+        for _ in 0..<30 {
+            if observer.lockedPreparationEpochForTesting(nextPass, realm: realm) != first { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTFail("The Realm change must invalidate retained page plans")
     }
 }

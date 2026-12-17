@@ -73,9 +73,10 @@ enum VoicevoxCacheBlockSource {
 
     typealias Target=(blockIndex:Int,text:String,styleId:UInt32,key:String,voiceIdentifier:String?)
     static func synthesisTargets(prepared: StoryTextClassifier.PreparedStorySpeech,
-        requiresReadyDialogue:Bool=false,bookmark:(blockIndex:Int,displayOffset:Int)?=nil) -> [Target] {
+        requiresReadyDialogue:Bool=false,bookmark:(blockIndex:Int,displayOffset:Int)?=nil,
+        planningOnly: Bool = false) -> [Target] {
         let playbackBlocks=blocks(prepared:prepared)
-        let targets=synthesisTargets(blocks:playbackBlocks)
+        let targets=synthesisTargets(blocks:playbackBlocks, planningOnly: planningOnly)
         guard requiresReadyDialogue else{return targets}
         let content=prepared.story.content
         let ready=Set((prepared.manualSnapshot?.intervals ?? []).map{NSRange($0.range,in:content)})
@@ -128,7 +129,7 @@ enum VoicevoxCacheBlockSource {
             withMoreSplitTargets:splitTargets,moreSplitMinimumLetterCount:minimumSplitLength))
     }
 
-    private static func synthesisTargets(blocks: [CombinedSpeechBlock]) -> [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] {
+    static func synthesisTargets(blocks: [CombinedSpeechBlock], planningOnly: Bool = false) -> [Target] {
         var result: [(blockIndex: Int, text: String, styleId: UInt32, key: String, voiceIdentifier: String?)] = []
         for (index, block) in blocks.enumerated() {
             guard IrodoriConfiguration.isBufferedEngine(block.type) else { continue }
@@ -136,7 +137,10 @@ enum VoicevoxCacheBlockSource {
             if text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
             if hasNoSpeakableCharacter(text) { continue }
             let styleId = block.type == "IRODORI" ? IrodoriConfiguration.styleID : VoicevoxCore.styleId(fromVoiceIdentifier: block.voiceIdentifier)
-            result.append((index, text, styleId, VoicevoxDiskCacheStore.foregroundKey(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier), block.voiceIdentifier))
+            let key = planningOnly
+                ? VoicevoxDiskCacheStore.planningKey(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier, irodoriCPU: VoicevoxDiskCacheStore.usesIrodoriCPUInForeground)
+                : VoicevoxDiskCacheStore.foregroundKey(text: text, styleId: styleId, voiceIdentifier: block.voiceIdentifier)
+            result.append((index, text, styleId, key, block.voiceIdentifier))
         }
         return result
     }

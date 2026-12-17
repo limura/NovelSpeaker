@@ -8,6 +8,10 @@ import RealmSwift
 struct IrodoriSettingsView: View {
     @State private var config = IrodoriConfiguration.current
     @State private var modelName = ""
+    #if DEBUG
+    @AppStorage(IrodoriRuntime.prefetchLogProbeEnabledKey) private var prefetchLogProbeEnabled = false
+    @AppStorage(IrodoriRuntime.prefetchDetailLogDisabledKey) private var prefetchDetailLogDisabled = false
+    #endif
     @State private var activeLayout: UInt64?
     @State private var policyVisible = false
     @State private var avoidSleep = false
@@ -73,6 +77,19 @@ struct IrodoriSettingsView: View {
                 })).accessibilityIdentifier("IrodoriAvoidSleep")
                 Text("IrodoriUI_AvoidSleepHelp").font(.caption).fixedSize(horizontal: false, vertical: true)
             }
+            #if DEBUG
+            Section("先読みログのCPU負荷（計測用）") {
+                Toggle("ロック中のCPU時間を計測", isOn: $prefetchLogProbeEnabled)
+                    .accessibilityIdentifier("IrodoriPrefetchLogProbeEnabled")
+                Toggle("先読みの詳細ログを記録", isOn: Binding(
+                    get: { !prefetchDetailLogDisabled },
+                    set: { prefetchDetailLogDisabled = !$0 }
+                ))
+                .accessibilityIdentifier("IrodoriPrefetchDetailLogEnabled")
+                Text("詳細ログをオフにしても先読みの動作は変わりません。計測値はロック解除時に記録します。")
+                    .font(.caption)
+            }
+            #endif
             Section("PreGeneratedAudio_Title") {
                 TabSafeNavigationLink(LocalizedStringKey("PreGeneratedAudio_Settings")) { PreGeneratedAudioSettingsScreen().navigationTitle("PreGeneratedAudio_Settings") }
                 Text("PreGeneratedAudio_Scope").font(.caption)

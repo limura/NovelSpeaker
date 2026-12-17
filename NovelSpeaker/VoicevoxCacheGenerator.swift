@@ -211,6 +211,9 @@ final class VoicevoxCacheGenerator {
     }
 
     func stopLockedIrodoriFill() {
+        #if !targetEnvironment(macCatalyst)
+        releaseLockedPreparationObservationWhenIdle()
+        #endif
         commandLock.lock(); defer { commandLock.unlock() }
         guard lockedIrodoriFill != nil else { return }
         stop(reason: .stoppedAutomatically(NSLocalizedString("IrodoriL10n_Irodori_background_transition", comment: "")))
@@ -270,15 +273,12 @@ final class VoicevoxCacheGenerator {
         lockedIrodoriFill = lockedFill
         boundedDialogueRevision=initialDialogueRevision
         // 前回の小説の物が残っていると、鍵が食い違って全部作り直しになる。
-        pagePreparationLock.lock()
-        preparedPages.removeAll()
-        loadedStoriesRevision = UUID()
-        speechSettings = nil
-        speechSettingsNovelID = nil
-        speakerCache = StoryTextClassifier.SpeakerSettingCache()
-        loadedStories.removeAll()
-        loadedStoriesNovelID = nil
-        pagePreparationLock.unlock()
+        if lockedFill == nil {
+            pagePreparationLock.lock()
+            resetPagePreparation()
+            lockedPageMemo.clear()
+            pagePreparationLock.unlock()
+        }
         if throughChapter==nil {VoicevoxCacheGenerationState.shared.setEnabled(true, novelID: novelID)}
         // 前の生成がまだ止まりきっていない事がある。必ず打ち切っておく。
         task?.cancel()
@@ -287,6 +287,8 @@ final class VoicevoxCacheGenerator {
         let serial = runSerialUnsafe
         runningNovelIDUnsafe = novelID
         runningModeUnsafe = mode
+        progressUnsafe = nil
+        lastChapterNumberUnsafe = nil
         lastStopReasonUnsafe = nil
         lock.unlock()
         #if DEBUG && !targetEnvironment(macCatalyst)
@@ -302,22 +304,20 @@ final class VoicevoxCacheGenerator {
             setIdleTimerDisabled(true)
         }
 
-        // 最初の1ブロックが出来るまで進捗が空だと、押した直後に
-        // 「生成中」としか出ず「本当に動いているのか」が分からない
-        //(1ブロックに数十秒かかる端末があるので、その間ずっと不安になる)。
-        // 先に 0% の進捗を出しておく。
-        observeManualSettings(novelID:novelID,serial:serial)
-        if throughChapter == nil {publishInitialProgress(novelID: novelID, throughChapter: nil)}
+        // UI sees the running state immediately. The worker publishes the
+        // first page's counts before synthesis, from its own prepared targets.
+        if lockedFill == nil { observeManualSettings(novelID:novelID,serial:serial) }
+        notifyProgressChanged()
 
         task = Task(priority: .utility) { [weak self] in
             guard let self = self else { return }
             var stats=AfterAIStats()
             let reason: StopReason
             #if !targetEnvironment(macCatalyst)
-            if let lockedFill { reason = await self.runLockedIrodoriFill(lockedFill) }
-            else { reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter, stats: &stats, report: report) }
+            if let lockedFill { reason = await self.runLockedIrodoriFill(lockedFill, serial: serial) }
+            else { reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter, serial: serial, stats: &stats, report: report) }
             #else
-            reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter, stats: &stats, report: report)
+            reason = await self.run(novelID: novelID, session: session, throughChapter: throughChapter, serial: serial, stats: &stats, report: report)
             #endif
             let effective=self.finish(reason: reason, serial: serial,reportInLegacyLog:report==nil)
             if let report {
@@ -363,6 +363,9 @@ final class VoicevoxCacheGenerator {
     /// 利用者が明示的に始めた生成は、読み上げを止めても続ける。
     /// - Parameter reason: なぜ止めるのか(ログに残る)。
     func stopIfFollowingPlayback(reason: String) {
+        #if !targetEnvironment(macCatalyst)
+        releaseLockedPreparationObservationWhenIdle()
+        #endif
         commandLock.lock();defer{commandLock.unlock()}
         guard runningNovelID != nil, runningMode == .followingPlayback else { return }
         stop(reason: .stoppedAutomatically(reason))
@@ -436,19 +439,216 @@ final class VoicevoxCacheGenerator {
         }
     }
 
+    /// Keeps only a small set of immutable page plans. Scope transitions also
+    /// reset the generator's larger settings and loaded-story preparation.
+    struct LockedFillPreparationMemo<Page> {
+        private let byteLimit: Int
+        private let pageLimit: Int
+        private var epoch: UUID?
+        private var pages: [(chapter: Int, page: Page, cost: Int)] = []
+        init(byteLimit: Int = 2 * 1024 * 1024, pageLimit: Int = 4) {
+            self.byteLimit = byteLimit
+            self.pageLimit = pageLimit
+        }
+        mutating func begin(epoch: UUID) -> Bool {
+            guard self.epoch != epoch else { return false }
+            clear()
+            self.epoch = epoch
+            return true
+        }
+        mutating func clear() {
+            epoch = nil
+            pages.removeAll()
+        }
+        mutating func page(_ chapter: Int) -> Page? {
+            guard let index = pages.firstIndex(where: { $0.chapter == chapter }) else { return nil }
+            let hit = pages.remove(at: index)
+            pages.append(hit)
+            return hit.page
+        }
+        mutating func store(_ page: Page, chapter: Int, cost: Int) {
+            guard pageLimit > 0, cost <= byteLimit else { return }
+            pages.removeAll { $0.chapter == chapter }
+            while !pages.isEmpty && (pages.count >= pageLimit || pages.reduce(0, { $0 + $1.cost }) > byteLimit - cost) {
+                pages.removeFirst()
+            }
+            pages.append((chapter, page, cost))
+        }
+    }
+
     #if !targetEnvironment(macCatalyst)
-    private func runLockedIrodoriFill(_ fill: LockedIrodoriPlaybackFill) async -> StopReason {
+    private struct LockedPreparationScope: Equatable {
+        let novelID: String
+        let playbackSession: VoicevoxSynthesisSession
+        let routeRevision: UInt64
+        let speechConfiguration: String
+        let splitTargets: [String]
+        let minimumSplitLength: Int
+        let allowsOptionalFeatures: Bool
+    }
+
+    /// Realm observation lives on the main thread across the 15-second
+    /// passes, not on a worker or inside a single generator task.
+    private final class LockedPreparationObservation {
+        let scope: LockedPreparationScope
+        let realm: Realm
+        var epoch = UUID()
+        var tokens: [NotificationToken] = []
+        var failed = false
+
+        init(scope: LockedPreparationScope, realm: Realm) {
+            self.scope = scope
+            self.realm = realm
+        }
+    }
+
+    @MainActor private var lockedPreparationObservation: LockedPreparationObservation?
+
+    private func releaseLockedPreparationObservationWhenIdle() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, IrodoriRuntime.shared.canGenerate || !StorySpeaker.shared.isPlayng else { return }
+            self.lockedPreparationObservation = nil
+        }
+    }
+
+    @MainActor private func lockedPreparationTicket(_ fill: LockedIrodoriPlaybackFill, realm: Realm) -> (UUID, LockedPreparationScope) {
+        let scope = LockedPreparationScope(novelID: fill.novelID, playbackSession: fill.session, routeRevision: fill.revision,
+            speechConfiguration: IrodoriConfiguration.current.revision, splitTargets: VoicevoxCacheBlockSource.withMoreSplitTargets,
+            minimumSplitLength: VoicevoxCacheBlockSource.moreSplitMinimumLetterCount,
+            allowsOptionalFeatures: StorefrontFeaturePolicy.allowsOptionalFeatures)
+        if let current = lockedPreparationObservation, current.scope == scope, current.realm == realm {
+            // If this thread advances to a new version here, don't reuse a
+            // snapshot while collection notifications are still catching up.
+            if realm.refresh() { current.epoch = UUID() }
+            return (current.failed ? UUID() : current.epoch, scope)
+        }
+
+        let observed = LockedPreparationObservation(scope: scope, realm: realm)
+        lockedPreparationObservation = observed
+
+        let changedOnMain: @MainActor (Bool, Bool) -> Void = { [weak self, weak observed] stopCurrentPass, failed in
+            guard let self, let observed else { return }
+            guard self.lockedPreparationObservation === observed else { return }
+            observed.epoch = UUID()
+            if failed { observed.failed = true }
+            guard stopCurrentPass else { return }
+            self.commandLock.lock(); defer { self.commandLock.unlock() }
+            guard let fill = self.lockedIrodoriFill, fill.novelID == scope.novelID,
+                  fill.session == scope.playbackSession, fill.revision == scope.routeRevision else { return }
+            self.stop(reason: .stoppedAutomatically(NSLocalizedString("IrodoriL10n_Character_or_dialogue_assignments_changed", comment: "")))
+        }
+
+        // All these Realm observers are registered on the main thread
+        // with no delivery queue, so Realm invokes them on that run loop.
+        let changed: (Bool, Bool) -> Void = { stop, failed in
+            MainActor.assumeIsolated { changedOnMain(stop, failed) }
+        }
+
+        func watch<T: Object>(_ results: Results<T>) -> NotificationToken {
+            results.observe { change in
+                // The first notification can include a write made since registration.
+                switch change {
+                case .initial: changed(false, false)
+                case .update: changed(true, false)
+                case .error: changed(true, true)
+                }
+            }
+        }
+
+        let novelID = scope.novelID
+        observed.tokens = [
+            watch(realm.objects(RealmSpeechModSetting.self)),
+            watch(realm.objects(RealmSpeechWaitConfig.self)),
+            watch(realm.objects(RealmSpeechSectionConfig.self)),
+            watch(realm.objects(RealmSpeakerSetting.self)),
+            watch(realm.objects(RealmStoryBulk.self).filter("novelID = %@", novelID)),
+            watch(realm.objects(RealmManualDialoguePerson.self).filter("novelID = %@", novelID))
+        ]
+        if FixedChapterDialogueAssignments.available(realm) {
+            observed.tokens.append(watch(realm.objects(RealmManualDialogueChapterAssignments.self).filter("novelID = %@", novelID)))
+        }
+
+        // Do not invalidate for reading-position writes to the novel or
+        // unrelated global settings. Only these fields affect preparation.
+        if let novel = RealmNovel.SearchNovelWith(realm: realm, novelID: novelID) {
+            observed.tokens.append(novel.observe { (change: ObjectChange<RealmNovel>) in
+                switch change {
+                case .change(_, let fields):
+                    if fields.contains(where: { ["defaultSpeakerID", "dialogueDetectionRuleRaw", "isDeleted"].contains($0.name) }) {
+                        changed(true, false)
+                    }
+                case .deleted: changed(true, false)
+                case .error: changed(true, true)
+                }
+            })
+        } else { observed.failed = true }
+        if let globals = RealmGlobalState.GetInstanceWith(realm: realm) {
+            let relevant: Set<String> = ["defaultSpeakerID", "isSpeechWaitSettingUseExperimentalWait",
+                "isEscapeAboutSpeechPositionDisplayBugOniOS12Enabled", "isOverrideRubyIsEnabled",
+                "notRubyCharactorStringArray", "isIgnoreURIStringSpeechEnabled", "isDisableNarouRuby"]
+            observed.tokens.append(globals.observe { (change: ObjectChange<RealmGlobalState>) in
+                switch change {
+                case .change(_, let fields):
+                    if fields.contains(where: { relevant.contains($0.name) }) { changed(true, false) }
+                case .deleted: changed(true, true)
+                case .error: changed(true, true)
+                }
+            })
+        } else { observed.failed = true }
+        return (observed.epoch, scope)
+    }
+
+
+    #if DEBUG
+    @MainActor static func lockedPreparationObserverForTesting() -> VoicevoxCacheGenerator { .init() }
+
+    @MainActor func lockedPreparationEpochForTesting(_ fill: LockedIrodoriPlaybackFill, realm: Realm) -> UUID {
+        lockedPreparationTicket(fill, realm: realm).0
+    }
+    #endif
+
+    private func lockedPreparedPage(novelID: String, chapter: Int, epoch: UUID, scope: LockedPreparationScope,
+                                   serial: Int) -> LockedPreparedPage? {
+        pagePreparationLock.lock(); defer { pagePreparationLock.unlock() }
+        guard !Task.isCancelled, ownsObserverRun(novelID: novelID, serial: serial) else { return nil }
+        if lockedPageMemo.begin(epoch: epoch) { resetPagePreparation() }
+        if let hit = lockedPageMemo.page(chapter) { return hit }
+        guard let prepared = preparedPage(novelID: novelID, chapterNumber: chapter) else { return nil }
+        let blocks = StoryTextClassifier.CategorizeStoryText(prepared: prepared, withMoreSplitTargets: scope.splitTargets,
+            moreSplitMinimumLetterCount: scope.minimumSplitLength, allowsOptionalFeatures: scope.allowsOptionalFeatures)
+        let result = LockedPreparedPage(story: prepared.story, blocks: blocks)
+        let cost = prepared.story.content.utf8.count * 4 + blocks.reduce(0) {
+            $0 + 160 + ($1.displayText.utf8.count + $1.speechText.utf8.count) * 4
+        }
+        lockedPageMemo.store(result, chapter: chapter, cost: cost)
+        return result
+    }
+
+    private func runLockedIrodoriFill(_ fill: LockedIrodoriPlaybackFill, serial: Int) async -> StopReason {
         let core = VoicevoxCore.shared
         let modelUse = core.beginModelUse()
         defer { withExtendedLifetime(modelUse) {} }
         guard let end = Self.lastChapterNumber(novelID: fill.novelID), fill.chapterNumber <= end else { return .finished }
+        guard setLastChapter(end, novelID: fill.novelID, serial: serial) else { return .stoppedByUser }
+        let (preparationEpoch, scope) = await MainActor.run {
+            RealmUtil.RealmBlock { self.lockedPreparationTicket(fill, realm: $0) }
+        }
         var lead = LockedFillLead()
         for chapter in fill.chapterNumber...end {
             guard !Task.isCancelled, await core.lockedFillPlaybackIndex(fill) != nil else { return .stoppedByUser }
             let onCurrentPage = chapter == fill.chapterNumber
             // A missing page is a real hole; don't spend CPU past it.
-            guard let prepared = preparedPage(novelID: fill.novelID, chapterNumber: chapter) else { return .finished }
-            let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared: prepared)
+            guard let prepared = lockedPreparedPage(novelID: fill.novelID, chapter: chapter,
+                epoch: preparationEpoch, scope: scope, serial: serial) else { return Task.isCancelled ? .stoppedByUser : .finished }
+            // Recompute these cheap keys from current model/voice and audio
+            // cache identity; only the classified block plan is retained.
+            let targets = VoicevoxCacheBlockSource.synthesisTargets(blocks: prepared.blocks, planningOnly: true)
+            if onCurrentPage {
+                guard !Task.isCancelled, let position = await core.lockedFillPlaybackIndex(fill) else { return .stoppedByUser }
+                let passed = targets.count { $0.blockIndex < position }
+                updateProgress(novelID: fill.novelID, story: prepared.story, generatedCount: passed,
+                               totalCount: targets.count, expectedSerial: serial)
+            }
             for target in targets {
                 guard !Task.isCancelled, let position = await core.lockedFillPlaybackIndex(fill) else { return .stoppedByUser }
                 lead.dropThrough(position)
@@ -485,7 +685,7 @@ final class VoicevoxCacheGenerator {
 
     // MARK: - 本体
 
-    private func run(novelID: String, session: VoicevoxSynthesisSession, throughChapter:Int?,stats:inout AfterAIStats,report:(@MainActor (AfterAIEvent)->Void)?) async -> StopReason {
+    private func run(novelID: String, session: VoicevoxSynthesisSession, throughChapter:Int?,serial:Int,stats:inout AfterAIStats,report:(@MainActor (AfterAIEvent)->Void)?) async -> StopReason {
         // 文章間・章間・一時待機も同じ生成バッチ。stop要求後も実処理が抜けるまで返却しない。
         let modelUse = VoicevoxCore.shared.beginModelUse()
         defer { withExtendedLifetime(modelUse) {} }
@@ -503,12 +703,11 @@ final class VoicevoxCacheGenerator {
         }
         let lastChapterNumber=min(bookLastChapter,throughChapter ?? bookLastChapter)
         guard start.chapterNumber<=lastChapterNumber else{return .finished}
-        lock.lock()
-        lastChapterNumberUnsafe = lastChapterNumber
-        lock.unlock()
+        guard setLastChapter(lastChapterNumber, novelID: novelID, serial: serial) else { return .stoppedByUser }
 
         var chapterNumber = start.chapterNumber
         var blockIndex = start.blockIndex
+        var needsInitialProgress = true
 
         while chapterNumber <= lastChapterNumber {
             if Task.isCancelled { return .stoppedByUser }
@@ -535,7 +734,11 @@ final class VoicevoxCacheGenerator {
             let targets = VoicevoxCacheBlockSource.synthesisTargets(prepared:prepared,
                 requiresReadyDialogue:throughChapter != nil,bookmark:bookmark)
             var generatedCount = targets.filter { $0.blockIndex < blockIndex }.count
-            if throughChapter != nil {updateProgress(novelID:novelID,story:story,generatedCount:generatedCount,totalCount:targets.count)}
+            if needsInitialProgress || throughChapter != nil {
+                updateProgress(novelID: novelID, story: story, generatedCount: generatedCount,
+                               totalCount: targets.count, expectedSerial: serial)
+                needsInitialProgress = false
+            }
 
             let failuresBeforePage=stats.failed
             let eligibleTargets=targets.filter {$0.blockIndex>=blockIndex}
@@ -667,8 +870,16 @@ final class VoicevoxCacheGenerator {
         }
     }
 
+    private func setLastChapter(_ chapter: Int, novelID: String, serial: Int) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard serial == runSerialUnsafe, runningNovelIDUnsafe == novelID, !Task.isCancelled else { return false }
+        lastChapterNumberUnsafe = chapter
+        return true
+    }
+
     private func updateProgress(novelID: String, story: Story, generatedCount: Int, totalCount: Int,
-                                isPausedByBackground: Bool = false, isPausedByDownload: Bool = false) {
+                                isPausedByBackground: Bool = false, isPausedByDownload: Bool = false,
+                                expectedSerial: Int? = nil) {
         let summary = VoicevoxDiskCacheStore.shared.summary(novelID: novelID)
         let generatedChapterCount = VoicevoxDiskCacheStore.shared.chapterNumbers(novelID: novelID).count
         lock.lock()
@@ -686,43 +897,13 @@ final class VoicevoxCacheGenerator {
             isPausedByDownload: isPausedByDownload
         )
         lock.lock()
+        if let expectedSerial, expectedSerial != runSerialUnsafe || runningNovelIDUnsafe != novelID || Task.isCancelled {
+            lock.unlock()
+            return
+        }
         progressUnsafe = progress
         lock.unlock()
         notifyProgressChanged()
-    }
-
-    /// 開始直後に出す進捗。
-    /// 最初の1ブロックが出来るまで何も出ないと、押した直後に「本当に動いているのか」が
-    /// 分からない(1ブロックに数十秒かかる端末がある)。
-    private func publishInitialProgress(novelID: String,throughChapter:Int?) {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            guard let start = self.startPosition(novelID: novelID,throughChapter:throughChapter) else {
-                self.notifyProgressChanged()
-                return
-            }
-            let lastChapterNumber = Self.lastChapterNumber(novelID:novelID).map{min($0,throughChapter ?? $0)}
-            guard lastChapterNumber.map({start.chapterNumber<=$0}) ?? false else{return}
-            self.lock.lock()
-            self.lastChapterNumberUnsafe = lastChapterNumber
-            self.lock.unlock()
-            // 進捗表示と生成本体は並行して動く。生成側の可変キャッシュを共有しない。
-            let initial = RealmUtil.RealmBlock { realm -> (Story, StoryTextClassifier.StorySpeechSettings)? in
-                guard let story = RealmStoryBulk.SearchStoryWith(realm: realm, novelID: novelID,
-                                                                chapterNumber: start.chapterNumber) else { return nil }
-                return (story, StoryTextClassifier.GatherStorySpeechSettings(realm: realm, novelID: novelID))
-            }
-            guard let (story, settings) = initial else {
-                self.notifyProgressChanged()
-                return
-            }
-            let targets = VoicevoxCacheBlockSource.synthesisTargets(
-                prepared: StoryTextClassifier.PrepareStorySpeech(story:story,settings:settings),
-                requiresReadyDialogue:throughChapter != nil,
-                bookmark:throughChapter == nil ? nil : (start.blockIndex,start.displayOffset))
-            let generatedCount = targets.filter { $0.blockIndex < start.blockIndex }.count
-            self.updateProgress(novelID: novelID, story: story, generatedCount: generatedCount, totalCount: targets.count)
-        }
     }
 
     // MARK: - 開始位置
@@ -816,11 +997,24 @@ final class VoicevoxCacheGenerator {
     /// ページごとにやり直すと、ページ数に比例して無駄に重くなる。
     private let pagePreparationLock = NSRecursiveLock()
     private let preparedPages = ManualDialoguePreparedPageCache()
+    private struct LockedPreparedPage { let story: Story; let blocks: [CombinedSpeechBlock] }
+    private var lockedPageMemo = LockedFillPreparationMemo<LockedPreparedPage>()
     private var loadedStoriesRevision = UUID()
     private var manualSettingTokens: [NotificationToken] = []
     private var speechSettings: StoryTextClassifier.StorySpeechSettings?
     private var speechSettingsNovelID: String?
     private var speakerCache = StoryTextClassifier.SpeakerSettingCache()
+
+    // Caller owns pagePreparationLock.
+    private func resetPagePreparation() {
+        preparedPages.removeAll()
+        loadedStoriesRevision = UUID()
+        speechSettings = nil
+        speechSettingsNovelID = nil
+        speakerCache = StoryTextClassifier.SpeakerSettingCache()
+        loadedStories.removeAll()
+        loadedStoriesNovelID = nil
+    }
 
     private func preparedPage(novelID: String, chapterNumber: Int) -> StoryTextClassifier.PreparedStorySpeech? {
         pagePreparationLock.lock(); defer { pagePreparationLock.unlock() }

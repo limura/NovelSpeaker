@@ -84,7 +84,7 @@ enum IrodoriGGUF {
         guard try r.bytes(4) == Data("GGUF".utf8), [2,3].contains(try r.number(4)) else { throw IrodoriAssetFailure(code: "format") }
         let tensors = try r.number(8), count = try r.number(8)
         guard count <= 100000, tensors > 0, tensors <= (voice ? 4 : 100000) else { throw IrodoriAssetFailure(code: "format") }
-        let wanted: Set<String> = ["general.architecture", "general.source.url", "general.alignment", "speech.layout", "speech.requires", "irodori-tts.codec.sha256", "irodori-tts-voice.source", "irodori-tts-voice.codec_sha256", "irodori-tts-voice.model"]
+        let wanted: Set<String> = ["general.architecture", "general.source.url", "general.alignment", "speech.layout", "speech.requires", "irodori-tts.flow", "irodori-tts.sampler.default_steps", "irodori-tts.codec.sha256", "irodori-tts-voice.source", "irodori-tts-voice.codec_sha256", "irodori-tts-voice.model"]
         var result = Metadata()
         for _ in 0..<count {
             try autoreleasepool {
@@ -255,6 +255,7 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         let signature: String
         let isV5: Bool
         let playbackSteps: Int64
+        var pdd = false
     }
     private struct FileRecord { let stamp: String; let hash: String; let metadata: IrodoriGGUF.Metadata; let validatedVoice: Bool }
     private let lock = NSLock()
@@ -372,12 +373,17 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
             values[record.id] = Snapshot(record: record, url: url, identityValid: valid)
         }
         lock.lock(); snapshots = values; initialized = true; lock.unlock()
+        IrodoriVoiceIdentity.invalidatePlanningSignatures()
     }
     func startObserving() {
         RealmObserverHandler.shared.AddDelegate(delegate: self)
         RestartObservers()
     }
-    func StopObservers() { token?.invalidate(); token = nil; lock.lock(); initialized = false; snapshots.removeAll(); lock.unlock() }
+    func StopObservers() {
+        token?.invalidate(); token = nil
+        lock.lock(); initialized = false; snapshots.removeAll(); lock.unlock()
+        IrodoriVoiceIdentity.invalidatePlanningSignatures()
+    }
     func RestartObservers() {
         guard Thread.isMainThread else { DispatchQueue.main.async { self.RestartObservers() }; return }
         token?.invalidate()
@@ -447,10 +453,14 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         guard model.metadata.strings["general.architecture"] == "irodori-tts" else { throw IrodoriAssetFailure(code: "model") }
         if let binding, !binding.accepts(model: model.metadata, runtime: Self.runtimeVersion) { throw IrodoriAssetFailure(code: "incompatible") }
         let layout = model.metadata.integers["speech.layout"]
-        let playbackSteps = IrodoriConfiguration.playbackSteps(modelLayout: layout, v5Steps: configuration.v5Steps)
-        let fields = [Self.runtimeVersion, model.hash, voiceHash, configuration.instructions, "steps=\(playbackSteps)", "seed=1", "wav24k16-v1", IrodoriTextChunker.policyVersion, IrodoriSentencePause.policyVersion]
-        let signature = IrodoriNovelSpeechText.modelSignature(Self.digest(try JSONEncoder().encode(fields)), isV5: layout == 4 || layout == 5)
-        return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature, isV5: layout == 4 || layout == 5, playbackSteps: playbackSteps)
+        let fixedSteps = model.metadata.integers["irodori-tts.sampler.default_steps"]
+        let pddSteps = layout == 6 && (fixedSteps == 2 || fixedSteps == 4) ? fixedSteps : nil
+        let isV5 = layout == 4 || layout == 5 || pddSteps != nil
+        let playbackSteps = pddSteps.map(Int64.init) ?? IrodoriConfiguration.playbackSteps(modelLayout: layout, v5Steps: configuration.v5Steps)
+        var fields = [Self.runtimeVersion, model.hash, voiceHash, configuration.instructions, "steps=\(playbackSteps)", "seed=1", "wav24k16-v1", IrodoriTextChunker.policyVersion, IrodoriSentencePause.policyVersion]
+        if pddSteps != nil { fields.append("decoder=" + IrodoriRuntime.pddDecoder) }
+        let signature = IrodoriNovelSpeechText.modelSignature(Self.digest(try JSONEncoder().encode(fields)), isV5: isV5)
+        return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature, isV5: isV5, playbackSteps: playbackSteps, pdd: pddSteps != nil)
     }
     func signatureIfPrepared(voiceIdentifier: String? = nil, configuration: IrodoriConfiguration = .current) -> String? {
         try? resolve(voiceIdentifier: voiceIdentifier, configuration: configuration, cachedOnly: true).signature
@@ -787,6 +797,7 @@ extension IrodoriVoiceAssetStore {
         try FileManager.default.createDirectory(at: deletionURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(ids).write(to: deletionURL, options: .atomic)
         deletionIDsCache = ids
+        IrodoriVoiceIdentity.invalidatePlanningSignatures()
     }
     final class UseLease {
         private var release: (() -> Void)?

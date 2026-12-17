@@ -305,7 +305,14 @@ class SpeechBlockSpeaker: NSObject, SpeakRangeDelegate {
             VoicevoxCore.shared.cachedWavByteCount(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
         }
         if speechBlockArray.indices.contains(currentSpeechBlockIndex), speechBlockArray[currentSpeechBlockIndex].type == "IRODORI" {
-            IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: ["event": "prefetch_lead", "block_index": currentSpeechBlockIndex, "memory_lead_audio_seconds": currentLead])
+            #if DEBUG && !os(watchOS) && !targetEnvironment(macCatalyst)
+            let recordPrefetchDetail = !UserDefaults.standard.bool(forKey: IrodoriRuntime.prefetchDetailLogDisabledKey)
+            #else
+            let recordPrefetchDetail = true
+            #endif
+            if recordPrefetchDetail {
+                IrodoriPlaybackMetrics.record(style: IrodoriConfiguration.styleID, values: ["event": "prefetch_lead", "block_index": currentSpeechBlockIndex, "memory_lead_audio_seconds": currentLead])
+            }
         }
         #if !os(watchOS)
         // 貯めてある音声が心細くなってきたら、読み上げの裏で作り足す。

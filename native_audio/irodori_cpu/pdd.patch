@@ -1,0 +1,381 @@
+diff --git a/src/codec.cpp b/src/codec.cpp
+--- a/src/codec.cpp
++++ b/src/codec.cpp
+@@ -19,7 +19,9 @@
+ 
+ }  // namespace
+ 
+-Codec::Codec(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels) {
++Codec::Codec(const Gguf & model, const Kernels & kernels)
++    : m_(model), k_(kernels),
++      prefix_(model.str("irodori-tts.flow") == "pdd" ? "codec.distilled.w384-48k." : "codec.dec.") {
+     latent_dim_ = (int) m_.u64("irodori-tts.latent_dim");
+     hop_ = (int) m_.u64("irodori-tts.codec.hop_length");
+     sample_rate_ = (int) m_.u64("speech.sample_rate");
+@@ -30,26 +32,26 @@
+         product *= r;
+     }
+     if (product != hop_) throw std::runtime_error("the decoder's rates do not multiply to its hop");
+-    add_conv("codec.dec.in_proj");
+-    add_conv("codec.dec.conv_in");
++    add_conv(prefix_ + "in_proj");
++    add_conv(prefix_ + "conv_in");
+     for (size_t b = 0; b < rates_.size(); b++) {
+-        const std::string blk = "codec.dec.blk." + std::to_string(b);
++        const std::string blk = prefix_ + "blk." + std::to_string(b);
+         add_conv(blk + ".up");
+         for (int j = 0; j < kResidualUnits; j++) {
+             add_conv(blk + ".res." + std::to_string(j) + ".conv1");
+             add_conv(blk + ".res." + std::to_string(j) + ".conv2");
+         }
+     }
+-    add_conv("codec.dec.conv_out");
++    add_conv(prefix_ + "conv_out");
+ 
+     // From the last layer to the first, the samples beyond a frame's own that a layer's output depends on: a convolution
+     // of width k and dilation d adds (k - 1) d / 2, and a transposed convolution of stride s, which gives each half of an
+     // output frame from its input frame and one neighbour, turns r samples into ceil((r + s / 2) / s) input frames.
+     halo_in_.resize(rates_.size() + 1);
+-    int64_t reach = (conv("codec.dec.conv_out").k - 1) / 2;
++    int64_t reach = (conv(prefix_ + "conv_out").k - 1) / 2;
+     halo_in_[rates_.size()] = reach;
+     for (size_t b = rates_.size(); b-- > 0;) {
+-        const std::string blk = "codec.dec.blk." + std::to_string(b);
++        const std::string blk = prefix_ + "blk." + std::to_string(b);
+         for (int j = 0, dilation = 1; j < kResidualUnits; j++, dilation *= 3) {
+             reach += (conv(blk + ".res." + std::to_string(j) + ".conv1").k - 1) * dilation / 2;
+             reach += (conv(blk + ".res." + std::to_string(j) + ".conv2").k - 1) / 2;
+@@ -57,7 +59,7 @@
+         reach = (reach + rates_[b] / 2 + rates_[b] - 1) / rates_[b];
+         halo_in_[b] = reach;
+     }
+-    reach_ = (int) (reach + (conv("codec.dec.conv_in").k - 1) / 2 + (conv("codec.dec.in_proj").k - 1) / 2);
++    reach_ = (int) (reach + (conv(prefix_ + "conv_in").k - 1) / 2 + (conv(prefix_ + "in_proj").k - 1) / 2);
+     // The last blocks (blk.2, blk.3, conv_out and tanh on v5, 76% of the codec's time and about 18 MB of float32
+     // activations a second of speech) run in time chunks that stay in the cache, from the first block whose upsampling
+     // to the end is at most 32 and whose halo is at most 16 frames (idunafu, Ryzen 9 9950X, 2026-12-14).
+@@ -70,10 +72,11 @@
+             break;
+         }
+     }
+-    m_.release({"codec.dec."});
++    m_.release({prefix_.c_str()});
+ }
+ 
+ void Codec::add_conv(const std::string & name) {
++    reader::checkpoint("codec_pack");
+     const Tensor & w = m_.tensor(name + ".weight");
+     if (w.ne.size() != 3) throw std::runtime_error(name + ".weight is not [in, out, k]");
+     Conv & c = convs_[name];
+@@ -98,14 +101,14 @@
+     if (latent.size() % latent_dim_ != 0) throw std::runtime_error("the latent is not whole frames");
+     int64_t t = (int64_t) latent.size() / latent_dim_;
+     if (t == 0) return {};
+-    const Conv & in_proj = conv("codec.dec.in_proj");
+-    if (in_proj.in != latent_dim_) throw std::runtime_error("codec.dec.in_proj does not read the latent");
+-    const Conv & conv_in = conv("codec.dec.conv_in");
++    const Conv & in_proj = conv(prefix_ + "in_proj");
++    if (in_proj.in != latent_dim_) throw std::runtime_error(prefix_ + "in_proj does not read the latent");
++    const Conv & conv_in = conv(prefix_ + "conv_in");
+     const size_t prefix_blocks = (!stage && split_block_ < rates_.size()) ? split_block_ : rates_.size();
+     int64_t most = t * std::max(in_proj.out, conv_in.out);
+     for (size_t b = 0, s = 1; b < prefix_blocks; b++) {
+         s *= rates_[b];
+-        most = std::max(most, t * (int64_t) s * conv("codec.dec.blk." + std::to_string(b) + ".up").out);
++        most = std::max(most, t * (int64_t) s * conv(prefix_ + "blk." + std::to_string(b) + ".up").out);
+     }
+     // Two buffers of the largest unchunked layer's output, reused by every layer and left uninitialized, since each
+     // kernel writes all of its output: a zero-filled vector for each layer took 23% of the codec's time at int8 under
+@@ -137,7 +140,7 @@
+     report("codec_conv_in", x, c);
+ 
+     for (size_t b = 0; b < prefix_blocks; b++) {
+-        const std::string blk = "codec.dec.blk." + std::to_string(b);
++        const std::string blk = prefix_ + "blk." + std::to_string(b);
+         const Conv & up = conv(blk + ".up");
+         if (up.in != c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
+         count_macs((double) t * rates_[b] * 2 * c * up.out);
+@@ -157,11 +160,11 @@
+         report(("codec_block" + std::to_string(b)).c_str(), x, c);
+     }
+ 
+-    const Conv & out = conv("codec.dec.conv_out");
+-    if (out.out != 1) throw std::runtime_error("codec.dec.conv_out does not give one channel");
++    const Conv & out = conv(prefix_ + "conv_out");
++    if (out.out != 1) throw std::runtime_error(prefix_ + "conv_out does not give one channel");
+     if (prefix_blocks == rates_.size()) {
+         std::vector<float> samples((size_t) t);
+-        snake_run(snake("codec.dec.out_snake"), out, x, x, samples.data());
++        snake_run(snake(prefix_ + "out_snake"), out, x, x, samples.data());
+         k_.tanh(samples.data(), t);
+         return samples;
+     }
+@@ -176,7 +179,7 @@
+     std::vector<SuffixBlock> suffix;
+     int64_t suffix_t = t, suffix_c = c;
+     for (size_t b = prefix_blocks; b < rates_.size(); b++) {
+-        const std::string blk = "codec.dec.blk." + std::to_string(b);
++        const std::string blk = prefix_ + "blk." + std::to_string(b);
+         const Conv & up = conv(blk + ".up");
+         if (up.in != suffix_c || up.k != 2 * rates_[b]) throw std::runtime_error(blk + ".up does not fit its input or its rate");
+         count_macs((double) suffix_t * rates_[b] * 2 * suffix_c * up.out);
+@@ -192,7 +195,7 @@
+         suffix.push_back(sb);
+     }
+     count_macs((double) suffix_t * out.in * out.out * out.k);
+-    const Snake out_snake = snake("codec.dec.out_snake");
++    const Snake out_snake = snake(prefix_ + "out_snake");
+ 
+     // Choose a time chunk in prefix_blocks' output frames that keeps all threads' working buffers inside L3 while
+     // keeping halo overlap small, and round the chunk count to a multiple of threads() so every thread gets the same
+diff --git a/src/codec.h b/src/codec.h
+--- a/src/codec.h
++++ b/src/codec.h
+@@ -42,6 +42,7 @@
+ 
+     const Gguf & m_;
+     const Kernels & k_;
++    std::string prefix_;
+     int latent_dim_, hop_, sample_rate_, reach_ = 0;
+     std::vector<int64_t> rates_;
+     size_t split_block_ = 0;
+diff --git a/src/dit.cpp b/src/dit.cpp
+--- a/src/dit.cpp
++++ b/src/dit.cpp
+@@ -41,8 +41,10 @@
+ 
+ Dit::Dit(const Gguf & model, const Kernels & kernels) : m_(model), k_(kernels), linears_(model, kernels, kernels.precision) {
+     const std::string flow = m_.str("irodori-tts.flow");
+-    if (flow != "meanflow" && flow != "rf_velocity") throw std::runtime_error("irodori-tts.flow is " + flow + "; only meanflow and rf_velocity are supported");
+     meanflow_ = flow == "meanflow";
++    pdd_ = flow == "pdd";
++    if (!meanflow_ && !pdd_ && flow != "rf_velocity") throw std::runtime_error("unsupported irodori-tts.flow");
++
+     dim_ = (int64_t) m_.u64("irodori-tts.dit.dim");
+     heads_ = (int64_t) m_.u64("irodori-tts.dit.num_heads");
+     layers_ = (int64_t) m_.u64("irodori-tts.dit.num_layers");
+@@ -57,7 +59,30 @@
+         if (meanflow_) linears_.add("dit.delta_cond." + std::to_string(i));
+     }
+     linears_.add("dit.in_proj.weight", "dit.in_proj.bias");
+-    linears_.add("dit.out_proj.weight", "dit.out_proj.bias");
++    if (pdd_) {
++        // One output head per fixed PDD step. Slice before packing to compute only the selected head.
++        const auto steps = m_.u64("irodori-tts.sampler.default_steps");
++        const auto &w = m_.tensor("dit.out_proj.weight"), &b = m_.tensor("dit.out_proj.bias");
++        if ((steps != 2 && steps != 4) || latent_dim_ <= 0 || latent_dim_ > INT64_MAX / 4 ||
++            w.ne.size() != 2 || w.ne[0] != dim_ || w.ne[1] != (int64_t) steps * latent_dim_ ||
++            b.ne.size() != 1 || b.ne[0] != w.ne[1] || w.bytes % steps || b.bytes % steps) {
++            throw std::runtime_error("invalid PDD output heads");
++        }
++        const auto split = [steps](Tensor t, int i) {
++            t.name += "." + std::to_string(i);
++            t.ne.back() /= (int64_t) steps;
++            t.bytes /= steps;
++            t.data = static_cast<const uint8_t *>(t.data) + i * t.bytes;
++            return t;
++        };
++        for (int i = 0; i < (int) steps; ++i) {
++            const auto weight = split(w, i), bias = split(b, i);
++            linears_.add(weight, &bias);
++            output_heads_.push_back(weight.name);
++        }
++    } else {
++        linears_.add("dit.out_proj.weight", "dit.out_proj.bias");
++    }
+     for (int64_t i = 0; i < layers_; i++) {
+         const std::string b = "dit.blk." + std::to_string(i) + ".";
+         for (const char * w : {"attn_q", "attn_k", "attn_v", "attn_o", "attn_gate", "attn_k_text", "attn_v_text", "attn_k_speaker",
+@@ -190,7 +215,7 @@
+ }
+ 
+ std::vector<float> Dit::velocity(const std::vector<float> & x_in, int64_t s, float t, float delta, const Prepared & p,
+-                                 const std::vector<Branch> & branches, const SpeakerScale & scale, const Block & block, const std::vector<Span> *spans) {
++                                 const std::vector<Branch> & branches, const SpeakerScale & scale, const Block & block, const std::vector<Span> *spans, int output_head) {
+     if ((int64_t) x_in.size() != s * latent_dim_) throw std::logic_error("the latent is not [frames, latent_dim]");
+     const std::vector<Modulation> & mods = modulation(t, delta);
+     const int64_t head_dim = dim_ / heads_, half = heads_ / 2, nb = (int64_t) branches.size(), rows_all = nb * s;
+@@ -301,6 +326,7 @@
+         rms_norm(xr, 1, dim_, eps_);
+         for (int64_t c = 0; c < dim_; c++) xr[c] *= out_norm[c];
+     });
++    if (pdd_) return linears_.apply(output_heads_.at((size_t) output_head), x, rows_all);
+     return linears_.apply("dit.out_proj.weight", x, rows_all);
+ }
+ 
+diff --git a/src/dit.h b/src/dit.h
+--- a/src/dit.h
++++ b/src/dit.h
+@@ -53,6 +53,7 @@
+     Dit(const Gguf & model, const Kernels & kernels);
+ 
+     bool meanflow() const { return meanflow_; }
++    bool pdd() const { return pdd_; }
+ 
+     /** A sentence's keys and values of each condition in every block, which no step changes. */
+     struct Prepared {
+@@ -82,7 +83,7 @@
+      */
+     std::vector<float> velocity(const std::vector<float> & x, int64_t frames, float t, float delta, const Prepared & p,
+                                 const std::vector<Branch> & branches, const SpeakerScale & scale = {}, const Block & block = nullptr,
+-                                const std::vector<Span> * spans = nullptr);
++                                const std::vector<Span> * spans = nullptr, int output_head = 0);
+ 
+     /** The time condition, [3 * dim], for checks. */
+     std::vector<float> condition(float t, float delta) const;
+@@ -105,7 +106,8 @@
+ 
+     const Gguf & m_;
+     const Kernels & k_;
+-    bool meanflow_;
++    bool meanflow_, pdd_;
++    std::vector<std::string> output_heads_;
+     int64_t dim_, heads_, layers_, timestep_dim_, latent_dim_;
+     float eps_, theta_;
+     Linears linears_;
+diff --git a/src/linear.cpp b/src/linear.cpp
+--- a/src/linear.cpp
++++ b/src/linear.cpp
+@@ -1,4 +1,5 @@
+ #include "linear.h"
++#include "kernels/reader-progress.h"
+ 
+ #include <stdexcept>
+ 
+@@ -24,14 +25,18 @@
+ }
+ 
+ void Linears::add(const std::string & weight, const std::string & bias) {
+-    const Tensor & w = m_.tensor(weight);
+-    if (w.ne.size() != 2) throw std::runtime_error(weight + " is not [in, out]");
+-    Layer & l = layers_[weight];
++    add(m_.tensor(weight), bias.empty() ? nullptr : &m_.tensor(bias));
++}
++
++void Linears::add(const Tensor & w, const Tensor * bias) {
++    reader::checkpoint("pack");
++    if (w.ne.size() != 2) throw std::runtime_error(w.name + " is not [in, out]");
++    Layer & l = layers_[w.name];
+     l.in = w.ne[0];
+     l.out = w.ne[1];
+-    k_.pack({w.type, w.data, l.in, l.out, 1}, format_for(precision_, w.type, weight), l.w);
+-    l.bias = bias.empty() ? std::vector<float>((size_t) l.out, 0.0f) : to_f32(m_.tensor(bias));
+-    if ((int64_t) l.bias.size() != l.out) throw std::runtime_error(bias + " does not fit " + weight);
++    k_.pack({w.type, w.data, l.in, l.out, 1}, format_for(precision_, w.type, w.name), l.w);
++    l.bias = bias ? to_f32(*bias) : std::vector<float>((size_t) l.out, 0.0f);
++    if ((int64_t) l.bias.size() != l.out) throw std::runtime_error(bias->name + " does not fit " + w.name);
+ }
+ 
+ const Linears::Layer & Linears::get(const std::string & weight) const {
+diff --git a/src/linear.h b/src/linear.h
+--- a/src/linear.h
++++ b/src/linear.h
+@@ -17,6 +17,7 @@
+ 
+     /** The layer whose weight, ne = [in, out], is the tensor `weight`, with the tensor `bias` or none. */
+     void add(const std::string & weight, const std::string & bias = "");
++    void add(const Tensor & weight, const Tensor * bias);
+ 
+     /** y[rows, out] = x[rows, in] W^T + bias, for the layer added by its weight's name. */
+     std::vector<float> apply(const std::string & weight, const std::vector<float> & x, int64_t rows) const;
+diff --git a/src/sampler.cpp b/src/sampler.cpp
+--- a/src/sampler.cpp
++++ b/src/sampler.cpp
+@@ -43,6 +43,13 @@
+ 
+ Sampler::Sampler(Dit & dit, const Gguf & m) : dit_(dit) {
+     default_steps_ = (int) m.u64("irodori-tts.sampler.default_steps");
++    if (dit.pdd()) {
++        const auto intervals = m.u64("irodori-tts.sampler.pdd_intervals");
++        if (!intervals || intervals > INT32_MAX || intervals % default_steps_ != 0)
++            throw std::runtime_error("invalid PDD intervals");
++        pdd_intervals_ = (int) intervals;
++        return;
++    }
+     if (dit.meanflow()) return;
+     const std::string p = "irodori-tts.sampler.";
+     auto f32 = [&](const std::string & key) { return (float) m.f64(key); };
+@@ -166,6 +173,16 @@
+ }
+ 
+ std::vector<float> Sampler::schedule(int steps, float sway) const {
++    if (dit_.pdd()) {
++        if (steps != default_steps_) throw std::logic_error("PDD takes one step per output head");
++        std::vector<float> t((size_t) steps + 1);
++        t.front() = 1.0f;
++        t.back() = 0.0f;
++        constexpr double pi = 3.141592653589793;
++        for (int i = 1; i < steps; ++i)
++            t[i] = (float) std::cos(i * (pdd_intervals_ / steps) * pi / (2.0 * pdd_intervals_));
++        return t;
++    }
+     if (dit_.meanflow()) return linspace(1.0f, 0.0f, (int64_t) steps + 1);
+     // Sway Sampling (F5-TTS) as the runtime bends the linear schedule, in float32; RF then starts just short of pure noise.
+     std::vector<float> t = linspace(0.0f, 1.0f, (int64_t) steps + 1);
+@@ -192,7 +209,7 @@
+ std::vector<Branch> Sampler::branches(int step, float t, const Guidance & g, bool tags, std::vector<float> * scales) const {
+     std::vector<Branch> out(1);
+     if (scales) scales->clear();
+-    if (dit_.meanflow()) return out;
++    if (dit_.meanflow() || dit_.pdd()) return out;
+     enum class Condition { Text, Speaker, Caption, Style, Tag };
+     struct Guide {
+         Condition condition;
+@@ -254,7 +271,7 @@
+     const float t = times[(size_t) step], t_next = times[(size_t) step + 1];
+     std::vector<float> scales;
+     const std::vector<Branch> b = branches(step, t, g, tags, &scales);
+-    std::vector<float> v = dit_.velocity(x, frames, t, t - t_next, p, b, speaker_scale(g, times, step));
++    std::vector<float> v = dit_.velocity(x, frames, t, t - t_next, p, b, speaker_scale(g, times, step), nullptr, nullptr, step);
+     if (out) *out = v;
+     const size_t n = x.size();
+     if (b.size() > 1) {
+diff --git a/src/sampler.h b/src/sampler.h
+--- a/src/sampler.h
++++ b/src/sampler.h
+@@ -91,6 +91,7 @@
+ 
+     Dit & dit_;
+     int default_steps_;
++    int pdd_intervals_ = 0;
+     Guidance guidance_;
+ };
+ 
+diff --git a/src/synthesizer.cpp b/src/synthesizer.cpp
+--- a/src/synthesizer.cpp
++++ b/src/synthesizer.cpp
+@@ -95,7 +95,7 @@
+ Synthesizer::PreparedRequest Synthesizer::prepare_with_text(const Request &r,const Voice &voice,const float *features,int64_t tokens) {
+     // The request's settings, checked as speech.cpp's Synthesizer::check() checks them, before any work.
+     const bool reference = voice.tokens > 0;
+-    if (r.guidance && meanflow()) throw std::logic_error("a MeanFlow model takes no guidance");
++    if (r.guidance && (meanflow() || pdd())) throw std::logic_error("a MeanFlow or PDD model takes no guidance");
+     const std::string caption = has_caption() ? caption_text(r.caption, caption_prefix_) : "";
+     if (caption.empty() && !caption_text(r.caption, "").empty()) {
+         throw RequestError("unsupported", "this model was not trained with voice captions; choose the voice with a reference, or leave out voice_caption",
+@@ -115,11 +115,12 @@
+         if (idle) throw RequestError("invalid_argument", std::string("keep_tail leaves the tail uncut, so ") + idle + " has no effect; leave out one of them", idle);
+     }
+     const int steps = r.steps > 0 ? r.steps : sampler_.default_steps();
++    if (pdd() && steps != default_steps()) throw std::logic_error("PDD takes one step per output head");
+     duration_.check(r.length);
+     const std::string normalized = normalize_text(r.text);
+     if (normalized.empty()) throw RequestError("invalid_argument", "the text is empty after normalization; give a text to speak", "text");
+-    const std::optional<std::string> untagged = !meanflow() && tags_ ? strip_tags(normalized) : std::nullopt;
+-    const Guidance guidance = meanflow() ? Guidance{} : sampler_.check(r.guidance ? *r.guidance : sampler_.guidance(), steps,
++    const std::optional<std::string> untagged = !meanflow() && !pdd() && tags_ ? strip_tags(normalized) : std::nullopt;
++    const Guidance guidance = (meanflow() || pdd()) ? Guidance{} : sampler_.check(r.guidance ? *r.guidance : sampler_.guidance(), steps,
+                                                                        {reference, !caption.empty(), !style.empty(), untagged.has_value()});
+ 
+     Result out;
+diff --git a/src/synthesizer.h b/src/synthesizer.h
+--- a/src/synthesizer.h
++++ b/src/synthesizer.h
+@@ -94,6 +94,7 @@
+ 
+     int sample_rate() const { return codec_.sample_rate(); }
+     bool meanflow() const { return dit_.meanflow(); }
++    bool pdd() const { return dit_.pdd(); }
+     bool has_caption() const { return text_.has(Condition::Caption); }
+     bool has_style() const { return text_.has(Condition::Style); }
+     bool has_tags() const { return tags_; }

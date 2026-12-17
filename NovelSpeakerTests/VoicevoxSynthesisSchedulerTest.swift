@@ -459,6 +459,22 @@ class VoicevoxSynthesisSchedulerTest: XCTestCase {
         XCTAssertEqual(sessions, [session, session])
     }
 
+    func testAdvisoryKeyPromotesVerifiedEntryButNeverQueuesUnknownAudio() async throws {
+        engine.gate(text: "now")
+        let active = Task { try await scheduler.resultForPlayback(request: request("now")) }
+        await waitUntil { self.engine.synthesizedTexts == ["now"] }
+        let session = scheduler.newSession()
+        let far = VoicevoxSynthesisScheduler.Request(key: "verified", text: "promoted", styleId: 1, session: session)
+        XCTAssertTrue(scheduler.enqueuePrefetch(blockIndex: 6, request: far))
+        XCTAssertTrue(scheduler.enqueuePrefetch(blockIndex: 4, request: request("other")))
+        XCTAssertFalse(scheduler.promoteExistingPrefetch(key: "unknown", blockIndex: 1, session: session))
+        XCTAssertTrue(scheduler.promoteExistingPrefetch(key: far.key, blockIndex: 2, session: session))
+        engine.openGate(text: "now")
+        _ = try await active.value
+        await scheduler.waitUntilDrained()
+        XCTAssertEqual(engine.synthesizedTexts, ["now", "promoted", "other"])
+    }
+
     func testLockedNextPageFillFollowsCurrentPrefetchAndCommitsCPUAudioToNextPage() async throws {
         let guardText = "now"
         engine.gate(text: guardText)

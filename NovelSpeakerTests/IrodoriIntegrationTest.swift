@@ -54,9 +54,77 @@ final class IrodoriIntegrationTest: XCTestCase {
         let context = IrodoriModelCatalog.Context(runtime: catalog.requirements.runtime,
             commit: catalog.requirements.speechCommit, iosMajor: 18, gpuFamily: 0, isMFCPUProbe: true)
         XCTAssertNoThrow(try catalog.validate(context: context))
-        XCTAssertEqual(catalog.models.filter { context.canSelectForPlayback($0) }.map(\.sha256), [IrodoriRuntime.mfCPUModelSHA256])
+        XCTAssertEqual(catalog.models.filter { context.canSelectForPlayback($0) }.map(\.sha256),
+                       [IrodoriRuntime.pdd4CPUModelSHA256, IrodoriRuntime.pdd2CPUModelSHA256, IrodoriRuntime.mfCPUModelSHA256])
         XCTAssertEqual(catalog.models.filter { context.isVoiceDesignOnly($0) && context.canUse($0) }.map(\.sha256),
                        [IrodoriRuntime.captionCPUModelSHA256])
+    }
+
+    func testPDDModelChoicesKeepLegacyMFUsableWithoutOfferingIt() throws {
+        let catalog = IrodoriModelCatalog.embedded
+        let a13 = IrodoriModelCatalog.Context(runtime: catalog.requirements.runtime,
+            commit: catalog.requirements.speechCommit, iosMajor: 18, gpuFamily: 0, isMFCPUProbe: true)
+        let gpu = IrodoriModelCatalog.Context(runtime: catalog.requirements.runtime,
+            commit: catalog.requirements.speechCommit, iosMajor: 18, gpuFamily: 7, isMFCPUProbe: false)
+        let pdd = ["irodori-small-pdd4-v5-q8_0", "irodori-small-pdd2-v5-q8_0"]
+        XCTAssertEqual(catalog.models.filter { a13.canOfferNewDownload($0) }.map(\.id), pdd)
+        XCTAssertEqual(catalog.models.filter { gpu.canOfferNewDownload($0) }.map(\.id), pdd + ["irodori-small-v5-q4_k"])
+        let mf = try XCTUnwrap(catalog.models.first { $0.sha256 == IrodoriRuntime.mfCPUModelSHA256 })
+        XCTAssertFalse(mf.isListedForNewDownload)
+        XCTAssertTrue(a13.canSelectForPlayback(mf))
+        XCTAssertTrue(gpu.canSelectForPlayback(mf))
+        XCTAssertEqual(catalog.models.filter { $0.pddSteps != nil }.map(\.expectedLayout), [6, 6])
+        XCTAssertNoThrow(try IrodoriRuntime.validateSE2CaptionParameters(.init(caption: "明るい声", steps: 2), pddSteps: 2))
+        XCTAssertThrowsError(try IrodoriRuntime.validateSE2CaptionParameters(.init(caption: "明るい声", steps: 4), pddSteps: 2))
+    }
+
+    func testPDDRealCPUVoiceDesignRegisterAndReadWithEitherModel() throws {
+        let root = URL(fileURLWithPath: "/tmp/koto-pdd-port/native-fixtures")
+        let pdd4 = root.appendingPathComponent("pdd4.gguf")
+        let pdd2 = root.appendingPathComponent("pdd2.gguf")
+        guard FileManager.default.isReadableFile(atPath: pdd4.path),
+              FileManager.default.isReadableFile(atPath: pdd2.path) else { throw XCTSkip("Local PDD Q8_0 fixtures required") }
+        let caps = try IrodoriVoiceCapabilities.inspect(model: pdd4)
+        XCTAssertTrue(caps.caption && caps.withoutReference)
+        XCTAssertEqual(caps.fixedSteps, 4)
+        XCTAssertFalse(caps.steps)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        func render(_ engine: OpaquePointer?, _ plan: OpaquePointer?) throws -> [Float] {
+            var samples: UnsafeMutablePointer<Float>?
+            var count = 0
+            defer { nsirodori_cpu_free_pcm(samples) }
+            XCTAssertEqual(nsirodori_cpu_render(engine, plan, nil, nil, &samples, &count), NSIrodoriCPUOK)
+            let data = Array(UnsafeBufferPointer(start: try XCTUnwrap(samples), count: count))
+            XCTAssertGreaterThan(count, 0)
+            XCTAssertTrue(data.contains { abs($0) > 0.001 })
+            return data
+        }
+        let audio: [Float] = try {
+            var engine: OpaquePointer?
+            var plan: OpaquePointer?
+            defer { nsirodori_cpu_discard(plan); nsirodori_cpu_close(engine) }
+            XCTAssertEqual(nsirodori_cpu_open(pdd4.path, &engine), NSIrodoriCPUOK)
+            XCTAssertEqual(nsirodori_cpu_prepare_caption(engine, "明るく落ち着いた声", "窓の外に海が見えました。", 42, 0, nil, nil, &plan), NSIrodoriCPUOK)
+            return try render(engine, plan)
+        }()
+        let reference = tmp.appendingPathComponent("reference.wav")
+        let voice = tmp.appendingPathComponent("voice.gguf")
+        try IrodoriRuntime.referenceWav(audio, rate: 48_000).write(to: reference)
+        XCTAssertEqual(nsirodori_cpu_make_voice(pdd4.path, reference.path, voice.path, nil, nil), NSIrodoriCPUOK)
+        let voiceMetadata = try IrodoriVoiceCompatibility(metadata: IrodoriGGUF.read(voice, voice: true))
+        for model in [pdd4, pdd2] {
+            XCTAssertTrue(voiceMetadata.accepts(model: try IrodoriGGUF.read(model), runtime: IrodoriVoiceAssetStore.runtimeVersion))
+            var engine: OpaquePointer?
+            var plan: OpaquePointer?
+            defer { nsirodori_cpu_discard(plan); nsirodori_cpu_close(engine) }
+            XCTAssertEqual(nsirodori_cpu_open(model.path, &engine), NSIrodoriCPUOK)
+            XCTAssertEqual(nsirodori_cpu_prepare(engine, voice.path, nil, "けさの電車は時間通りに来ました。", "", 42, 0, nil, nil, &plan, nil), NSIrodoriCPUInvalidInput)
+            var frames: Int32 = 0
+            XCTAssertEqual(nsirodori_cpu_prepare(engine, voice.path, nil, "けさの電車は時間通りに来ました。", "", 42, 0, nil, nil, &plan, &frames), NSIrodoriCPUOK)
+            _ = try render(engine, plan)
+        }
     }
 
     func testSE2CaptionProbeDoesNotAcceptUnsupportedGenerationOptions() throws {
@@ -1086,9 +1154,9 @@ final class IrodoriAllocationTraceTest: XCTestCase {
 #if !os(watchOS) && !targetEnvironment(macCatalyst)
 extension IrodoriAllocationTraceTest {
     func testUpgradedLibraryMatchesHeaderAndReturnsInvalidLoad() {
-        XCTAssertEqual(String(cString: speech_version()), "0.18.0")
+        XCTAssertEqual(String(cString: speech_version()), "0.19.0")
         XCTAssertEqual(speech_api_version_major(), 4)
-        XCTAssertEqual(speech_api_version_minor(), 6)
+        XCTAssertEqual(speech_api_version_minor(), 7)
         var model: OpaquePointer? = OpaquePointer(bitPattern: 1)
         let status = speech_model_load(nil, nil, &model)
         XCTAssertNotEqual(status, SPEECH_OK)

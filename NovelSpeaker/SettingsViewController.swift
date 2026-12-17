@@ -33,6 +33,7 @@ final class CreditPageViewController: UIViewController {
             NSLocalizedString("Credits_IrodoriHeading", comment: "Irodori-TTS credits heading"),
             "Irodori-TTS (Aratako)\nhttps://github.com/Aratako/Irodori-TTS",
             "speech.cpp\nhttps://github.com/nyosegawa/speech.cpp",
+            NSLocalizedString("Credits_IrodoriPDD", comment: "DeNA PDD model and codec attribution") + "\nhttps://huggingface.co/dena-ai",
             NSLocalizedString("Credits_IrodoriCPU", comment: "Irodori-TTS CPU runtime attribution") + "\nhttps://github.com/nyosegawa/irodori-cpu",
             "ggml\nhttps://github.com/ggml-org/ggml",
             models

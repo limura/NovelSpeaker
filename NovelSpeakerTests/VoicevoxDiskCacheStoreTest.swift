@@ -20,6 +20,7 @@
 //
 
 import XCTest
+import CryptoKit
 @testable import NovelSpeaker
 
 class VoicevoxDiskCacheStoreTest: XCTestCase {
@@ -329,5 +330,21 @@ class VoicevoxDiskCacheStoreTest: XCTestCase {
             _ = self.store.load(novelID: "novel-A", chapterNumber: 1, key: "key\(i / 2)")
         }
         XCTAssertEqual(store.summary(novelID: "novel-A", chapterNumber: 1).entryCount, 100)
+    }
+}
+
+final class VoicevoxDiskCacheHexCompatibilityTest: XCTestCase {
+    func testLegacyHexRemainsExactlyTheSameForCPUAndGPUKeys() {
+        func oldHex(_ input: String) -> String {
+            SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
+        }
+        for n in 0..<256 {
+            let text = "\(n)::日本語。  <注記> 🐈\n\(n)"
+            let signature = "test-signature-\(n % 7)"
+            let gpu = oldHex(IrodoriNovelSpeechText.cachePayload(text: text, modelSignature: signature))
+            let cpu = oldHex("irodori-cpu-pdd-apple-v1::" + gpu)
+            XCTAssertEqual(VoicevoxDiskCacheStore.key(text: text, preparedIrodoriSignature: signature), gpu)
+            XCTAssertEqual(VoicevoxDiskCacheStore.key(text: text, preparedIrodoriSignature: signature, irodoriCPU: true), cpu)
+        }
     }
 }

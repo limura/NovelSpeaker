@@ -43,6 +43,13 @@ private final class IrodoriModelTransfer: NSObject, URLSessionDataDelegate, @unc
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping(URLRequest?)->Void) {
         redirects += 1
         guard redirects <= 8,let url=request.url,IrodoriModelCatalog.publicHTTPS(url.absoluteString) != nil else {failure=ModelFailure.invalidCatalog;completionHandler(nil);task.cancel();return}
+        if entry.id.hasPrefix("signed-"), let host = url.host?.lowercased(),
+           host != "huggingface.co", !host.hasSuffix(".huggingface.co"), !host.hasSuffix(".hf.co") {
+            failure = ModelFailure.invalidCatalog
+            completionHandler(nil)
+            task.cancel()
+            return
+        }
         var next=request;next.setValue(nil,forHTTPHeaderField:"Authorization");next.setValue(nil,forHTTPHeaderField:"Cookie");next.setValue("identity",forHTTPHeaderField:"Accept-Encoding")
         if offset > 0 {next.setValue("bytes=\(offset)-",forHTTPHeaderField:"Range")}
         completionHandler(next)
@@ -98,20 +105,132 @@ actor IrodoriModelInstaller {
     private let configuration: URLSessionConfiguration
     private let fileValidator: @Sendable(URL)throws->Void
     private var busy=false
+    private let signingKey: Data
+    private var checkedSignedCatalog = false
+    private var activeSignedCatalog: (catalog: IrodoriSignedModelAdditions, envelope: Data)?
+    private var lastSignedFetch: Date?
     init(root: URL = IrodoriConfiguration.directory, context: IrodoriModelCatalog.Context = .current, approved: [IrodoriModelCatalog.Entry] = IrodoriModelCatalog.embedded.models, configuration: URLSessionConfiguration = .ephemeral,
-         fileValidator: @escaping @Sendable(URL)throws->Void = IrodoriModelInstaller.validateNativeFile) {
-        self.root=root;self.context=context;self.approved=approved;self.configuration=configuration;self.fileValidator=fileValidator
+         fileValidator: @escaping @Sendable(URL)throws->Void = IrodoriModelInstaller.validateNativeFile,
+         signingKey: Data = IrodoriSignedModelAdditions.publicKey) {
+        self.root=root;self.context=context;self.approved=approved;self.configuration=configuration;self.fileValidator=fileValidator;self.signingKey=signingKey
         configuration.httpCookieStorage=nil;configuration.urlCredentialStorage=nil;configuration.urlCache=nil;configuration.httpShouldSetCookies=false
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData;configuration.timeoutIntervalForRequest=60;configuration.timeoutIntervalForResource=3600
     }
     static func validateNativeFile(_ url: URL) throws {
         let info=try IrodoriGGUF.read(url)
-        guard info.strings["general.architecture"] == "irodori-tts",[2, 4, 5].contains(info.integers["speech.layout"] ?? 0) else {throw ModelFailure.format}
+        guard info.strings["general.architecture"] == "irodori-tts",
+              let layout = info.integers["speech.layout"],
+              IrodoriModelCatalog.supportedMainModelLayouts.contains(layout) else { throw ModelFailure.format }
         try IrodoriVoiceCapabilities.validateMainModel(url)
     }
+    private var signedIndexURL: URL { root.appendingPathComponent("Catalog/signed-additions-v1.json") }
+    private func signedProofURL(_ hash: String) -> URL { root.appendingPathComponent("ModelApprovals/" + hash + ".json") }
+    private func decodeSigned(_ bytes: Data) throws -> IrodoriSignedModelAdditions {
+        try IrodoriSignedModelAdditions.verified(bytes, key: signingKey, context: context, builtIn: approved)
+    }
+    private func activeSigned() -> (catalog: IrodoriSignedModelAdditions, envelope: Data)? {
+        if !checkedSignedCatalog {
+            checkedSignedCatalog = true
+            if let bytes = IrodoriSignedModelAdditions.readEnvelope(signedIndexURL), let catalog = try? decodeSigned(bytes) {
+                activeSignedCatalog = (catalog, bytes)
+            }
+        }
+        return activeSignedCatalog
+    }
+    private func archivedSignedEntry(_ hash: String) -> (IrodoriModelCatalog.Entry, Data)? {
+        guard IrodoriVoiceCompatibility.validHash(hash),
+              let bytes = IrodoriSignedModelAdditions.readEnvelope(signedProofURL(hash)),
+              let catalog = try? decodeSigned(bytes),
+              let entry = catalog.models.first(where: { $0.sha256 == hash }), installed(entry) != nil else { return nil }
+        return (entry, bytes)
+    }
+    private func archivedSignedEntries() -> [IrodoriModelCatalog.Entry] {
+        let files = (try? FileManager.default.contentsOfDirectory(atPath: receipts.path)) ?? []
+        return files.sorted().compactMap { name in
+            guard name.hasSuffix(".json") else { return nil }
+            return archivedSignedEntry(String(name.dropLast(5)))?.0
+        }
+    }
+    func signedEntries() -> (available: [IrodoriModelCatalog.Entry], installed: [IrodoriModelCatalog.Entry]) {
+        (activeSigned()?.catalog.models ?? [], archivedSignedEntries())
+    }
+    private func signedProof(for entry: IrodoriModelCatalog.Entry) -> Data? {
+        if let active = activeSigned(), active.catalog.models.contains(entry) { return active.envelope }
+        if let (archived, bytes) = archivedSignedEntry(entry.sha256), archived == entry { return bytes }
+        return nil
+    }
+    func signedPlaybackEntry(forHash hash: String, selectedPath: String) -> IrodoriModelCatalog.Entry? {
+        let entry = activeSigned()?.catalog.models.first(where: { $0.sha256 == hash }) ?? archivedSignedEntry(hash)?.0
+        guard let entry, context.canSelectForPlayback(entry), let url = installed(entry),
+              (try? relativePath(for: url)) == selectedPath else { return nil }
+        return entry
+    }
+    func selectedPDDEntry(path: String) -> IrodoriModelCatalog.Entry? {
+        let local = approved.filter { $0.pddSteps != nil }
+        let selectedHash = URL(fileURLWithPath: path).lastPathComponent.prefix(64)
+        if let signed = signedPlaybackEntry(forHash: String(selectedHash), selectedPath: path), signed.pddSteps != nil {
+            return signed
+        }
+        return local.first { entry in
+            guard let file = installed(entry) else { return false }
+            return (try? relativePath(for: file)) == path
+        }
+    }
+
+    @discardableResult func acceptSignedAdditions(_ bytes: Data?) -> Bool {
+        guard !busy, let bytes, let candidate = try? decodeSigned(bytes) else { return false }
+        let active = activeSigned()
+        if let active, candidate.sequence <= active.catalog.sequence { return active.catalog == candidate }
+        let known = (active?.catalog.models ?? []) + archivedSignedEntries()
+        guard !candidate.models.contains(where: { fresh in
+            known.contains { previous in
+                (previous.id == fresh.id || previous.sha256 == fresh.sha256) && previous != fresh
+            }
+        }) else { return false }
+        do {
+            try prepareRoot()
+            try FileManager.default.createDirectory(at: signedIndexURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try bytes.write(to: signedIndexURL, options: .atomic)
+            activeSignedCatalog = (candidate, bytes)
+            return true
+        } catch { return false }
+    }
+    func refreshSignedAdditions(force: Bool) async -> Bool {
+        guard context.iosMajor >= 18, !busy else { return false }
+        if !force, let lastSignedFetch, Date().timeIntervalSince(lastSignedFetch) < 900 { return false }
+        lastSignedFetch = Date()
+        return acceptSignedAdditions(await IrodoriSignedModelAdditions.fetch())
+    }
+
+    /// A signed declaration is not enough. Verify the installed artifact has the
+    /// sampler, weight type, and voice/codec capabilities this binary can use.
+    static func validateSignedFile(_ url: URL, entry: IrodoriModelCatalog.Entry) throws {
+        let metadata = try IrodoriGGUF.read(url)
+        let pdd = entry.pddSteps
+        guard metadata.integers["speech.layout"] == entry.expectedLayout,
+              metadata.strings["irodori-tts.flow"] == (pdd == nil ? "rf_velocity" : "pdd"),
+              metadata.strings["irodori-tts.codec.sha256"] == "67cb1a241c3b75d7c5f46c966fca711e7962422da98f7f32ee2863d39dbe794d",
+              pdd == nil || metadata.integers["irodori-tts.sampler.default_steps"] == pdd.map(UInt64.init)
+        else { throw ModelFailure.format }
+        var info: OpaquePointer?
+        guard speech_model_info_open(url.path, &info) == SPEECH_OK, let info else { throw ModelFailure.format }
+        defer { speech_model_info_free(info) }
+        guard speech_model_info_sample_rate(info) == 48000,
+              String(cString: speech_model_info_weight_type(info)) == (pdd == nil ? "Q4_K" : "Q8_0"),
+              speech_model_info_takes(info, SPEECH_OPT_VOICE_CAPTION) != 0,
+              (0..<speech_model_info_voice_count(info)).contains(where: {
+                  String(cString: speech_model_info_voice_name(info, $0)) == "none"
+              }) else { throw ModelFailure.format }
+        if pdd != nil {
+            guard (0..<speech_model_info_option_choice_count(info, SPEECH_OPT_CODEC_DECODER)).contains(where: {
+                String(cString: speech_model_info_option_choice(info, SPEECH_OPT_CODEC_DECODER, $0)) == IrodoriRuntime.pddDecoder
+            }) else { throw ModelFailure.format }
+        }
+    }
+
     private func validate(_ entry: IrodoriModelCatalog.Entry) throws {
         let catalog=IrodoriModelCatalog(version:IrodoriModelCatalog.catalogVersion,requirements:IrodoriModelCatalog.embedded.requirements,models:[entry])
-        try catalog.validate(context:context,approved:approved)
+        if signedProof(for: entry) == nil { try catalog.validate(context:context,approved:approved) }
         guard context.canUse(entry) else { throw ModelFailure.format }
     }
     private func prepareRoot() throws {
@@ -143,12 +262,14 @@ actor IrodoriModelInstaller {
     func verifyInstalled(_ entry: IrodoriModelCatalog.Entry) throws -> URL {
         try validate(entry);guard hasConsent(entry) else {throw ModelFailure.consent}
         guard let url=installed(entry),try IrodoriVoiceAssetStore.streamHash(url,maximum:entry.bytes) == entry.sha256 else {throw ModelFailure.hash}
-        try fileValidator(url);return url
+        try fileValidator(url)
+        if entry.id.hasPrefix("signed-") { try Self.validateSignedFile(url, entry: entry) }
+        return url
     }
     /// Receipt-backed display only: no whole-model hashing on a settings redraw.
     func displayName(for model: String) -> String {
         guard !model.isEmpty else { return NSLocalizedString("IrodoriSettings_NoModel", comment: "") }
-        for entry in approved {
+        for entry in approved + (activeSigned()?.catalog.models ?? []) + archivedSignedEntries() {
             if let url = installed(entry), (try? relativePath(for: url)) == model { return entry.name }
         }
         let url = root.appendingPathComponent(model).resolvingSymlinksInPath()
@@ -201,6 +322,7 @@ actor IrodoriModelInstaller {
         try await IrodoriRuntime.shared.removeModelFileIfUnused(model, sha256: entry.sha256) {
             guard IrodoriConfiguration.current.model != receipt.filename else { throw ModelFailure.busy }
             try FileManager.default.removeItem(at: model)
+            IrodoriVoiceIdentity.invalidatePlanningSignatures()
             try FileManager.default.removeItem(at: receiptFile)
             if FileManager.default.fileExists(atPath: partial.path) { try FileManager.default.removeItem(at: partial) }
         }
@@ -208,6 +330,7 @@ actor IrodoriModelInstaller {
     func download(_ entry: IrodoriModelCatalog.Entry, selectIfUnconfigured: Bool = false, progress: @escaping @Sendable(UInt64)->Void = {_ in}) async throws -> URL {
         try StorefrontFeaturePolicy.requireOptionalFeatures()
         try validate(entry);guard hasConsent(entry) else {throw ModelFailure.consent};guard !busy else {throw ModelFailure.busy};busy=true;defer {busy=false}
+        let proof = signedProof(for: entry)
         let maySelectFirst = selectIfUnconfigured && context.canSelectForPlayback(entry) && IrodoriConfiguration.current.model.isEmpty
         if installed(entry) != nil,let existing=try? verifyInstalled(entry) {
             try Task.checkCancellation()
@@ -248,12 +371,19 @@ actor IrodoriModelInstaller {
             }
             guard let expectedLayout = entry.expectedLayout,
                   try IrodoriGGUF.read(checked).integers["speech.layout"] == expectedLayout else { throw ModelFailure.format }
-            try fileValidator(checked);try Task.checkCancellation();try StorefrontFeaturePolicy.requireOptionalFeatures()
+            try fileValidator(checked)
+            if proof != nil { try Self.validateSignedFile(checked, entry: entry) }
+            try Task.checkCancellation();try StorefrontFeaturePolicy.requireOptionalFeatures()
             let folder=root.appendingPathComponent("DownloadedModels",isDirectory:true);try fm.createDirectory(at:folder,withIntermediateDirectories:true)
             let target=folder.appendingPathComponent(entry.sha256+"-"+UUID().uuidString+".gguf")
             try fm.moveItem(at:checked,to:target)
             do {
                 try fm.createDirectory(at:receipts,withIntermediateDirectories:true)
+                if let proof {
+                    let approval = signedProofURL(entry.sha256)
+                    try fm.createDirectory(at: approval.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try proof.write(to: approval, options: .atomic)
+                }
                 let receipt=Receipt(sha256:entry.sha256,filename:try relativePath(for:target))
                 try JSONEncoder().encode(receipt).write(to:receiptURL(entry),options:.atomic)
             } catch {try? fm.removeItem(at:target);throw error}
@@ -274,7 +404,10 @@ actor IrodoriModelInstaller {
     @Published var entries:[IrodoriModelCatalog.Entry]=[]
     @Published var downloaded:Set<String>=[]
     var downloadedEntries: [IrodoriModelCatalog.Entry] { entries.filter { downloaded.contains($0.id) } }
-    var availableEntries: [IrodoriModelCatalog.Entry] { entries.filter { $0.isListedForNewDownload && !downloaded.contains($0.id) } }
+    private var signedOfferIDs = Set<String>()
+    var availableEntries: [IrodoriModelCatalog.Entry] {
+        entries.filter { context.canOfferNewDownload($0) && !downloaded.contains($0.id) && (!$0.id.hasPrefix("signed-") || signedOfferIDs.contains($0.id)) }
+    }
     @Published var busy=false
     @Published var selectedID: String?
     @Published var downloadingID: String?
@@ -294,12 +427,27 @@ actor IrodoriModelInstaller {
     }
     private var work:Task<Void,Never>?
     private var operationID=UUID()
-    func load() {Task {let value=await store.catalog();do {try value.validate(context:context,approved:approved);entries=entriesPreservingLegacyModels(value.models);await updateInstalled()} catch {status="";failure=error.localizedDescription;entries=[]}}}
-    private func entriesPreservingLegacyModels(_ remote: [IrodoriModelCatalog.Entry]) -> [IrodoriModelCatalog.Entry] {
-        let listed = Set(remote.map(\.id))
-        // Retain the receipt/selection identities even if a remote catalog now lists only v5.
-        let all = remote + approved.filter { !$0.isListedForNewDownload && !listed.contains($0.id) }
-        return all.filter { context.canUse($0) }
+    func load() {
+        Task {
+            await loadCurrentCatalog()
+            #if DEBUG
+            if IrodoriConfiguration.isRegistrationUITesting { return }
+            #endif
+            if await installer.refreshSignedAdditions(force: false), !busy { await loadCurrentCatalog() }
+        }
+    }
+    private func loadCurrentCatalog() async {
+        let value = await store.catalog()
+        do {
+            try value.validate(context: context, approved: approved)
+            let signed = await installer.signedEntries()
+            signedOfferIDs = Set(signed.available.map(\.id))
+            let listed = Set(value.models.map(\.id))
+            var all = value.models + approved.filter { !$0.isListedForNewDownload && !listed.contains($0.id) }
+            all += signed.available + signed.installed.filter { !signedOfferIDs.contains($0.id) }
+            entries = all.filter { context.canUse($0) }
+            await updateInstalled()
+        } catch { status = ""; failure = error.localizedDescription; entries = [] }
     }
     private func updateInstalled() async {
         #if DEBUG
@@ -325,13 +473,13 @@ actor IrodoriModelInstaller {
             let config=await NovelSpeakerUtility.GetNovelSpeakerRemoteConfigAsync()
             guard !Task.isCancelled else {return}
             let accepted=await store.accept(config.irodoriModelCatalogData)
-            let value=await store.catalog()
-            do {try value.validate(context:context,approved:approved);entries=entriesPreservingLegacyModels(value.models);await updateInstalled()} catch {entries=[];status="";failure=error.localizedDescription;return}
-            status=accepted ? NSLocalizedString("IrodoriUI_CatalogUpdated", comment: "") : NSLocalizedString("IrodoriUI_UsingKnownCatalog", comment: "")
+            let acceptedSigned = await installer.refreshSignedAdditions(force: true)
+            await loadCurrentCatalog()
+            status=(accepted || acceptedSigned) ? NSLocalizedString("IrodoriUI_CatalogUpdated", comment: "") : NSLocalizedString("IrodoriUI_UsingKnownCatalog", comment: "")
         }
     }
     func download(_ entry:IrodoriModelCatalog.Entry,agree:Bool) {
-        guard !busy, entry.isListedForNewDownload else {return};busy=true;canPause=true;downloadingID=entry.id;received=0;expected=entry.bytes;status=NSLocalizedString("IrodoriUI_Downloading", comment: "")
+        guard !busy, context.canOfferNewDownload(entry) else {return};busy=true;canPause=true;downloadingID=entry.id;received=0;expected=entry.bytes;status=NSLocalizedString("IrodoriUI_Downloading", comment: "")
         let operation=UUID();operationID=operation
         work=Task {
             defer {busy=false;work=nil;downloadingID=nil}
@@ -460,7 +608,7 @@ private struct IrodoriModelTermsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 20) {
                     Text(entry.name).font(.headline)
-                    Text(entry.license.title).font(.headline)
+                    Text(entry.displayedLicenseTitle).font(.headline)
                     Text(entry.license.text)
                     Link("IrodoriUI_PinnedLicense", destination: URL(string: entry.license.url)!)
                     Button("IrodoriUI_AgreeDownload") { dismiss(); onAgree() }.accessibilityIdentifier("IrodoriModelAgreeDownload")
@@ -481,6 +629,11 @@ private struct IrodoriModelPurposeNote: View {
             Text("IrodoriSE2VoiceDesignOnly")
                 .font(.footnote)
                 .foregroundStyle(.red)
+                .fixedSize(horizontal: false, vertical: true)
+        } else if let steps = entry.pddSteps {
+            Text(LocalizedStringKey(steps == 4 ? "IrodoriPDD4Purpose" : "IrodoriPDD2Purpose"))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
         } else if entry.expectedLayout == 4 {
             Text("IrodoriV5StandardModelPurpose")
@@ -521,7 +674,7 @@ private struct IrodoriModelDetailsView: View {
                         Text(String(format: NSLocalizedString("IrodoriUI_ModelRequirements", comment: ""), entry.minimumIOS))
                     }
                     Text(String(format: NSLocalizedString("IrodoriUI_ModelSource", comment: ""), URL(string: entry.url)?.host ?? ""))
-                    Text(entry.license.title)
+                    Text(entry.displayedLicenseTitle)
                     Link("IrodoriUI_PinnedLicense", destination: URL(string: entry.license.url)!)
                 }
                 if entry.isListedForNewDownload {

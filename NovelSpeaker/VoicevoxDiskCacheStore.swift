@@ -152,6 +152,16 @@ final class VoicevoxDiskCacheStore {
         return irodoriCPU && styleId == IrodoriConfiguration.styleID ? cpuKey(fromGPUKey: base) : base
     }
 
+    /// Use only for checking availability or counting planned work. A real
+    /// playback or synthesis request must still obtain a freshly validated key.
+    static func planningKey(text: String, styleId: UInt32, voiceIdentifier: String?, irodoriCPU: Bool) -> String {
+        guard styleId == IrodoriConfiguration.styleID else {
+            return key(text: text, styleId: styleId, voiceIdentifier: voiceIdentifier)
+        }
+        return key(text: text, preparedIrodoriSignature: IrodoriVoiceIdentity.planningSignature(voiceIdentifier: voiceIdentifier),
+                   irodoriCPU: irodoriCPU)
+    }
+
     static var usesIrodoriCPUInForeground: Bool {
         #if !os(watchOS) && !targetEnvironment(macCatalyst)
         return IrodoriRuntime.isCPUOnlyPlaybackDevice
@@ -170,12 +180,20 @@ final class VoicevoxDiskCacheStore {
     }
 
     static func cpuKey(fromGPUKey key: String) -> String {
-        sha256Hex("irodori-cpu-0.1.7-trim-v1::" + key)
+        sha256Hex("irodori-cpu-pdd-apple-v1::" + key)
     }
+
+    private static let lowercaseHexDigits = Array("0123456789abcdef".utf8)
 
     private static func sha256Hex(_ string: String) -> String {
         let digest = SHA256.hash(data: Data(string.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        var hex = [UInt8]()
+        hex.reserveCapacity(64) // SHA-256: 32 bytes, two digits per byte.
+        for byte in digest {
+            hex.append(lowercaseHexDigits[Int(byte >> 4)])
+            hex.append(lowercaseHexDigits[Int(byte & 0x0f)])
+        }
+        return String(decoding: hex, as: UTF8.self)
     }
 
     /// 小説IDはURL等でファイル名に使えない文字を含み得るので、そのまま使わない。
