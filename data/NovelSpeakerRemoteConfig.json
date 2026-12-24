@@ -22,5 +22,10 @@
     "t.co"
   ],
   "voicevoxVoiceModelCatalogURL": "https://raw.githubusercontent.com/limura/NovelSpeaker/gh-pages/data/VoicevoxVoiceModelCatalog.json",
-  "latestVersion": "2.14.3"
+  "lexibitYomi": {
+    "enabled": true,
+    "dictionaryURL": "https://huggingface.co/sizumita/lexibit-yomi/resolve/ac6cfde9934783454336e2fcd4140cc0d0b019bf/dictionary.lyx",
+    "modelURL": "https://huggingface.co/sizumita/lexibit-yomi/resolve/ac6cfde9934783454336e2fcd4140cc0d0b019bf/lexibit-runtime/lexibit-yomi-fast.lbq"
+  },
+  "latestVersion": "2.15.0"
 }
