@@ -472,7 +472,7 @@ final class IrodoriVoiceAssetStore: RealmObserverResetDelegate, @unchecked Senda
         let isV5 = layout == 4 || layout == 5 || pddSteps != nil
         let playbackSteps = pddSteps.map(Int64.init) ?? IrodoriConfiguration.playbackSteps(modelLayout: layout, v5Steps: configuration.v5Steps)
         var fields = [Self.runtimeVersion, model.hash, voiceHash, configuration.instructions, "steps=\(playbackSteps)", "seed=1", "wav24k16-v1", IrodoriTextChunker.policyVersion, IrodoriSentencePause.policyVersion]
-        if pddSteps != nil { fields.append("decoder=" + IrodoriRuntime.pddDecoder) }
+        if pddSteps != nil { fields.append("decoder=" + IrodoriConfiguration.pddDecoder) }
         let signature = IrodoriNovelSpeechText.modelSignature(Self.digest(try JSONEncoder().encode(fields)), isV5: isV5)
         return Input(model: modelURL, modelSHA256: model.hash, voice: voiceURL, voiceSHA256: voiceHash, instructions: configuration.instructions, signature: signature, isV5: isV5, playbackSteps: playbackSteps, pdd: pddSteps != nil)
     }

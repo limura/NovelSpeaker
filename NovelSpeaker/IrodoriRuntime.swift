@@ -3,6 +3,8 @@ import Foundation
 import Metal
 #endif
 
+struct IrodoriFailure: LocalizedError { let message: String; var errorDescription: String? { message } }
+
 /// Novel text is data, not an instruction to the v5 text/tag encoder.
 enum IrodoriNovelSpeechText {
     private static let v5SignaturePrefix = "v5:"
@@ -128,6 +130,7 @@ enum IrodoriSentencePause {
 }
 
 struct IrodoriConfiguration {
+    static let pddDecoder = "w384-48k"
     static let styleID = UInt32.max
     static var isRegistrationUITesting: Bool {
         #if DEBUG && targetEnvironment(simulator)
@@ -428,8 +431,6 @@ enum IrodoriAllocationTrace {
 
 struct IrodoriBackgroundAudioExhausted: LocalizedError { var errorDescription: String? { NSLocalizedString("IrodoriSettings_Exhausted", comment: "") } }
 
-struct IrodoriFailure: LocalizedError { let message: String; var errorDescription: String? { message } }
-
 private func irodoriChecked(_ status: speech_status) throws {
     if status == SPEECH_CANCELLED { throw CancellationError() }
     if status != SPEECH_OK { throw IrodoriFailure(message: String(cString: speech_last_error())) }
@@ -604,7 +605,7 @@ final class IrodoriRuntime: @unchecked Sendable {
     static let mfCPUModelSHA256 = "4f490910588f6ca63165a397c822f7435d438830bbcbb68b36682c96b163d507"
     static let pdd4CPUModelSHA256 = "33b87bec3b9bcc7d777b7ecdaebd2b987584883098e119949f9aaf40cb3ad25d"
     static let pdd2CPUModelSHA256 = "de80a83609274d9808ea59ddcafdf5ec6208b5e7c73aa273493a7b4250f59976"
-    static let pddDecoder = "w384-48k"
+    static let pddDecoder = IrodoriConfiguration.pddDecoder
     static func pddSteps(modelSHA256: String) -> Int? {
         switch modelSHA256 {
         case pdd4CPUModelSHA256: return 4

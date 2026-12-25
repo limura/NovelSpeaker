@@ -1686,6 +1686,9 @@ final class VoicevoxCore {
     static func setUpFromBundleIfNeeded() async {}
     static func currentVoiceModelFilePaths() -> [String] { return [] }
     static func reloadStyleCatalogFromCurrentFiles() {}
+    func reloadStyleCatalog(voiceModelFilePaths: [String], force: Bool = false) async throws {
+        throw VoicevoxCoreError.notSetUp
+    }
 
     func synthesize(text: String, styleId: UInt32, voiceIdentifier: String? = nil, session: VoicevoxSynthesisSession? = nil) async throws -> Data {
         throw VoicevoxCoreError.notSetUp
